@@ -3581,7 +3581,7 @@ async def _send_otp_destination(
         try:
             sent = await bot.send_message(
                 chat_id=chat_id, text=text, parse_mode="HTML",
-                reply_markup=reply_markup,
+                reply_markup=reply_markup, disable_notification=False,
             )
             return getattr(sent, "message_id", None)
         except RetryAfter as first_exc:
@@ -3592,7 +3592,7 @@ async def _send_otp_destination(
                 await asyncio.sleep(max(0.0, float(retry_after)))
                 sent = await bot.send_message(
                     chat_id=chat_id, text=text, parse_mode="HTML",
-                    reply_markup=reply_markup,
+                    reply_markup=reply_markup, disable_notification=False,
                 )
                 return getattr(sent, "message_id", None)
             except Exception as retry_exc:
@@ -3607,7 +3607,7 @@ async def _send_otp_destination(
                     await asyncio.sleep(delay)
                     sent = await bot.send_message(
                         chat_id=chat_id, text=text, parse_mode="HTML",
-                        reply_markup=reply_markup,
+                        reply_markup=reply_markup, disable_notification=False,
                     )
                     logger.info(
                         "OTP notification recovered after network retry %s for %s",
@@ -3627,7 +3627,7 @@ async def _send_otp_destination(
             try:
                 sent = await bot.send_message(
                     chat_id=chat_id, text=notification_fallback_text(text),
-                    reply_markup=reply_markup,
+                    reply_markup=reply_markup, disable_notification=False,
                 )
                 logger.warning("OTP notification HTML fallback used for %s (%s)",
                                str(chat_id), type(first_exc).__name__)
@@ -3663,33 +3663,28 @@ async def deliver_otp_notifications(
             if isinstance(result, int):
                 user_sent_msg_ids.setdefault(user_id, []).append(result)
 
-    # The alert group is secondary. Telegram rate limits or a slow group
-    # response must never delay the user's OTP DM or hold the Firebase cursor.
+    # The alert channel is part of the notification contract. Previously it was
+    # fire-and-forget, so task cancellation or a Telegram error could silently
+    # lose the only visible alert while the Firebase cursor advanced. Await it
+    # and keep only the failed destination pending for the next poll.
     if not state.get("alert", False):
-        state["alert"] = True
-        async def send_alert_in_background() -> None:
-            # The DM has already been awaited above. Keep the channel strictly
-            # secondary and yield once so the next user-facing OTP DM gets the
-            # first chance to use the Telegram connection pool.
-            await asyncio.sleep(0.15)
-            result = await _send_otp_destination(
-                bot, alert_chat_id, group_text, reply_markup,
-                semaphore=otp_alert_send_semaphore)
-            if isinstance(result, BaseException):
-                log_error_metric(
-                    f"OTP alert channel delivery failed ({type(result).__name__})")
-                logger.warning(
-                    "OTP alert channel delivery failed for user %s/message %s (%s)",
-                    user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                    type(result).__name__)
+        result = await _send_otp_destination(
+            bot, alert_chat_id, group_text, reply_markup,
+            semaphore=otp_alert_send_semaphore)
+        if isinstance(result, BaseException):
+            log_error_metric(
+                f"OTP alert channel delivery failed ({type(result).__name__})")
+            logger.warning(
+                "OTP alert channel delivery failed for user %s/message %s (%s)",
+                user_id, delivery_key.rsplit(":", 1)[-1][:32],
+                type(result).__name__)
+        else:
+            state["alert"] = True
 
-        asyncio.create_task(send_alert_in_background())
-
-    # The user's DM is the required destination for advancing the Firebase
-    # cursor. An unavailable/misconfigured alert channel must not hold the
-    # same SMS forever and prevent all later messages from being processed.
-    # If the DM itself fails, keep the cursor pending so the DM is retried.
-    complete = bool(state.get("dm"))
+    # Advance the Firebase cursor only after both the user's DM and the alert
+    # channel have been confirmed. A failed channel is retried without sending
+    # the already-confirmed destination again.
+    complete = bool(state.get("dm") and state.get("alert"))
     if complete:
         otp_notification_delivery_state.pop(delivery_key, None)
     return complete
@@ -14028,9 +14023,12 @@ async def background_sms_checker(
                             if matched and extracted_otp:
                                 service_name = custom_app_name
                             else:
-                                # A custom app may still receive ordinary
-                                # (non-OTP) SMS; use its name for display but
-                                # do not discard the message.
+                                # Custom rules may be incomplete or sender IDs
+                                # may vary. Never let a valid OTP fall back to
+                                # raw SMS delivery just because the app rule did
+                                # not match; retain the app name for display and
+                                # use the safe generic OTP parser as a fallback.
+                                extracted_otp = extract_otp_from_message(text_body)
                                 service_name = custom_app_name
                         else:
                             extracted_otp = extract_otp_from_message(text_body)

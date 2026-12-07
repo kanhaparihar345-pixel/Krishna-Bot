@@ -13981,15 +13981,6 @@ async def background_sms_checker(
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
-                        if is_sms_keyword_ignored(text_body):
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "matched_admin_ignored_sms_keyword")
-                            return
-
                         # BigCity reward/status texts must reach users even when
                         # they do not contain an OTP in general sessions. A selected
                         # custom app still applies its strict rules to every SMS.
@@ -14043,6 +14034,23 @@ async def background_sms_checker(
                                 service_name = custom_app_name
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
+
+                        # OTP detection must take precedence over the admin-side
+                        # ignored-SMS list. The list is intended for noisy status
+                        # messages, but an OTP body can contain one of those words
+                        # (for example "code", "verify", or a provider label).
+                        # Classify first so an automatically ignored keyword never
+                        # makes a real OTP disappear before delivery.
+                        otp_detected = bool(
+                            extracted_otp or message_has_otp_code(text_body))
+                        if is_sms_keyword_ignored(text_body) and not otp_detected:
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                latest_token)
+                            last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "matched_admin_ignored_sms_keyword")
+                            return
 
                         if message_has_otp_code(text_body):
                             active_obj["last_otp_ms"] = (
@@ -14127,12 +14135,36 @@ async def background_sms_checker(
                                 "exempt_time_access",
                             }
                             if not charge_allowed:
+                                # A transient billing/database failure must not
+                                # suppress an incoming OTP or replay the same
+                                # Firebase message forever. Preserve the existing
+                                # insufficient-balance policy, but deliver the SMS
+                                # as a normal notification when the charge itself
+                                # failed unexpectedly. No false charge is recorded.
+                                if charge_status != "failed":
+                                    logger.error(
+                                        "OTP held before delivery for user %s: charge_status=%s",
+                                        user_id, charge_status)
+                                    if new_number_claim:
+                                        await release_user_otp_number_claim(
+                                            user_id, str(active_obj.get("sim", "")), claim_event_key)
+                                    return
                                 logger.error(
-                                    "OTP held before delivery for user %s: charge_status=%s",
-                                    user_id, charge_status)
-                                if new_number_claim:
-                                    await release_user_otp_number_claim(
-                                        user_id, str(active_obj.get("sim", "")), claim_event_key)
+                                    "OTP charge failed; delivering SMS without charge for user %s/message %s",
+                                    user_id, str(latest_key)[:32])
+                                notified = await deliver_session_sms_notification(
+                                    context, user_id, active_obj, latest_key,
+                                    latest_val, service_name=service_name)
+                                if not notified:
+                                    logger.warning(
+                                        "OTP fallback notification pending for user %s/device %s/message %s; cursor held for retry",
+                                        user_id, str(num_key)[:32], str(latest_key)[:32])
+                                    return
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                logger.warning(
+                                    "OTP delivered as fallback SMS after charge failure for user %s/device %s/message %s",
+                                    user_id, str(num_key)[:32], str(latest_key)[:32])
                                 return
                             if live_charge_succeeded:
                                 # Reconciliation can repair this marker after a

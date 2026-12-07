@@ -1328,6 +1328,51 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
         return False
 
 
+def schedule_referral_user_persist(user_id: str,
+                                   user_data: Dict[str, Any]) -> None:
+    """Persist /start state without letting Mongo latency block updates."""
+    existing = referral_persist_tasks.get(user_id)
+    if existing is not None and not existing.done():
+        return
+    snapshot = copy.deepcopy(user_data)
+
+    async def persist_with_retry() -> None:
+        async with referral_persist_semaphore:
+            for attempt, delay in enumerate((0.0, 1.0, 3.0), start=1):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    saved = await asyncio.wait_for(
+                        persist_referral_user_entry(user_id, snapshot),
+                        timeout=5.0,
+                    )
+                    if saved:
+                        return
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Referral save attempt %s timed out for /start user %s",
+                        attempt, user_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Referral save attempt %s failed for /start user %s (%s)",
+                        attempt, user_id, type(exc).__name__)
+            logger.error(
+                "Referral state is not durable after bounded retries for /start user %s",
+                user_id)
+
+    task = asyncio.create_task(
+        persist_with_retry(), name=f"persist_referral_{user_id}")
+    referral_persist_tasks[user_id] = task
+
+    def clear_finished(done: asyncio.Task) -> None:
+        if referral_persist_tasks.get(user_id) is done:
+            referral_persist_tasks.pop(user_id, None)
+
+    task.add_done_callback(clear_finished)
+
+
 # In-Memory State Cache
 servers_data: Dict[str, List[str]] = {"Server 1": []}
 admin_users: List[int] = [OWNER_ID]
@@ -2191,6 +2236,10 @@ otp_processed_message_keys: Dict[str, set] = {}
 sms_skip_log_seen: set = set()
 user_search_state: Dict[int, Optional[str]] = {}
 pending_referrals: Dict[int, str] = {}
+# A burst of duplicate /start updates must not create one Mongo write task per
+# update. Keep one bounded worker per user instead.
+referral_persist_tasks: Dict[str, asyncio.Task] = {}
+referral_persist_semaphore = asyncio.Semaphore(8)
 user_number_otp_checked: Dict[int, bool] = {}
 user_initial_msg_count: Dict[int, int] = {}
 user_active_server_name: Dict[int, str] = {}
@@ -6654,15 +6703,23 @@ def get_remaining_session_time(user_id: int) -> str:
 async def reply_start_message_with_retry(
     message: Any, text: str, **kwargs: Any) -> Any:
     """Retry /start once for a short-lived Telegram/network failure."""
+    async def send_once() -> Any:
+        # A stuck Telegram request must not hold one update worker forever.
+        return await asyncio.wait_for(
+            message.reply_text(text, **kwargs), timeout=8.0)
+
     try:
-        return await message.reply_text(text, **kwargs)
+        return await send_once()
     except RetryAfter as exc:
         retry_after = exc.retry_after
         if isinstance(retry_after, timedelta):
             retry_after = retry_after.total_seconds()
-        await asyncio.sleep(max(0.0, float(retry_after)) + random.uniform(0.05, 0.2))
+        # Do not let a malformed/large server hint stall the whole update
+        # pipeline. The next /start remains available to the user.
+        await asyncio.sleep(min(5.0, max(0.0, float(retry_after)))
+                         + random.uniform(0.05, 0.2))
         try:
-            return await message.reply_text(text, **kwargs)
+            return await send_once()
         except Forbidden:
             # The user blocked the bot or deleted the private chat. This is a
             # permanent per-chat delivery state, not a bot outage.
@@ -6670,6 +6727,11 @@ async def reply_start_message_with_retry(
         except Exception as retry_exc:
             log_error_metric(
                 f"/start reply retry failed ({type(retry_exc).__name__})")
+    except BadRequest as exc:
+        # Invalid formatting or an unavailable chat is not recoverable by
+        # retrying the same request and should never produce a retry storm.
+        log_error_metric(f"/start reply rejected ({type(exc).__name__})")
+        return None
     except Forbidden:
         # Telegram returns Forbidden when a user has blocked the bot, deleted
         # the chat, or otherwise made the private chat unavailable. Do not
@@ -6679,8 +6741,10 @@ async def reply_start_message_with_retry(
         log_error_metric(f"/start transient reply failure ({type(exc).__name__})")
         await asyncio.sleep(0.1)
         try:
-            return await message.reply_text(text, **kwargs)
+            return await send_once()
         except Forbidden:
+            return None
+        except BadRequest:
             return None
         except Exception as retry_exc:
             log_error_metric(
@@ -7769,39 +7833,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 pass
 
     if is_new_user or username_changed or profile_changed or user_id in pending_referrals:
-        persist_user = persist_referral_user_entry(
-            user_str, copy.deepcopy(referral_data["users"][user_str]))
-        if user_id in pending_referrals:
-            # Do not hold the user's first /start on a slow MongoDB write.
-            try:
-                # Equivalent of the old ``await persist_user`` path, now bounded.
-                persisted = await asyncio.wait_for(persist_user, timeout=2.0)
-            except asyncio.TimeoutError:
-                persisted = False
-                logger.warning(
-                    "Pending referral save timed out for /start user %s; retrying in background",
-                    user_id)
-                asyncio.create_task(persist_referral_user_entry(
-                    user_str, copy.deepcopy(referral_data["users"][user_str])))
-            if not persisted:
-                logger.error(
-                    "Pending referral for /start user %s is not durable yet; keeping it in memory for retry",
-                    user_id)
-        else:
-            asyncio.create_task(persist_user)
+        # Never await MongoDB from /start. The worker is deduplicated per user
+        # and retries only a bounded number of times during a short outage.
+        schedule_referral_user_persist(
+            user_str, referral_data["users"][user_str])
 
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
     if is_maintenance_active() and not is_admin(user_id):
         sent = await reply_start_message_with_retry(
             update.message,
-            fancy(title_case("bot is currently under maintenance. please try again later!")),
-            parse_mode="Markdown")
+            "Bot is currently under maintenance. Please try again later.")
         if sent is None:
             logger.error("Maintenance /start notice could not be delivered for user %s", user_id)
-            await reply_start_message_with_retry(
-                update.message,
-                "Bot is currently under maintenance. Please try again later.")
         return
 
     menu_delivered = False

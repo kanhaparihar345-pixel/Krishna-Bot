@@ -12165,19 +12165,45 @@ async def handle_incoming_text_or_file(
                     user_search_state[user_id] = None
                     context.user_data.pop("deposit_request_id", None)
                     try:
-                        new_balance = int(deposit_requests.get(request_id, {}).get("new_balance", 0))
+                        completed_info = deposit_requests.get(request_id, {})
+                        topup_type = (
+                            "time" if str(completed_info.get("topup_type", "points")).casefold()
+                            == "time" else "points"
+                        )
+                        new_balance = int(completed_info.get("new_balance", 0))
                         credited_amount = int(float(payment.get("amount", info.get("amount", 0))))
                         transaction_id = str(payment.get("transaction_id", info.get("transaction_id", "")))
-                        success_text = (
-                            f'{payment_premium_emoji("payment_received")} '
-                            f"<b>{fancy('Payment Received')} · ₹{credited_amount}</b>\n\n"
-                            f'{payment_premium_emoji("points_added")} '
-                            f"<b>{fancy('Points Added')}:</b> +{credited_amount}\n"
-                            f'{payment_premium_emoji("new_balance")} '
-                            f"<b>{fancy('New Balance')}:</b> {new_balance}\n"
-                            f'{payment_premium_emoji("transaction")} '
-                            f"<b>{fancy('Transaction ID')}:</b> <code>{html.escape(transaction_id)}</code>"
-                        )
+                        if topup_type == "time":
+                            time_minutes = get_deposit_time_minutes(completed_info)
+                            new_access_until = float(
+                                completed_info.get("new_access_until", 0) or 0)
+                            expiry_display = (
+                                datetime.fromtimestamp(
+                                    new_access_until, tz=LEADERBOARD_IST
+                                ).strftime("%d-%m-%Y %H:%M IST")
+                                if new_access_until > 0 else "confirmed"
+                            )
+                            success_text = (
+                                f'{payment_premium_emoji("payment_received")} '
+                                f"<b>{fancy('Payment Received')} · ₹{credited_amount}</b>\n\n"
+                                f'<tg-emoji emoji-id="6239892722883236473">➡️</tg-emoji> '
+                                f"<b>{fancy('Free Bot-use Time Added')}:</b> +{format_time_duration_minutes(time_minutes)}\n"
+                                f'<tg-emoji emoji-id="5039534051816375152">🗓</tg-emoji> '
+                                f"<b>{fancy('Access Valid Until')}:</b> {expiry_display}\n"
+                                f'{payment_premium_emoji("transaction")} '
+                                f"<b>{fancy('Transaction ID')}:</b> <code>{html.escape(transaction_id)}</code>"
+                            )
+                        else:
+                            success_text = (
+                                f'{payment_premium_emoji("payment_received")} '
+                                f"<b>{fancy('Payment Received')} · ₹{credited_amount}</b>\n\n"
+                                f'{payment_premium_emoji("points_added")} '
+                                f"<b>{fancy('Points Added')}:</b> +{credited_amount}\n"
+                                f'{payment_premium_emoji("new_balance")} '
+                                f"<b>{fancy('New Balance')}:</b> {new_balance}\n"
+                                f'{payment_premium_emoji("transaction")} '
+                                f"<b>{fancy('Transaction ID')}:</b> <code>{html.escape(transaction_id)}</code>"
+                            )
                         await status_message.edit_text(
                             success_text,
                             parse_mode="HTML",

@@ -479,6 +479,14 @@ metrics_telemetry = {
     "sms_poller_skipped_cycles": 0,
     "sms_poller_cycle_ms": [],
     "dashboard_ticker_active_workers": 0,
+    "dashboard_ticker_last_tick_at": None,
+    "dashboard_ticker_edit_attempts": 0,
+    "dashboard_ticker_edit_successes": 0,
+    "dashboard_ticker_edit_failures": 0,
+    "dashboard_ticker_screen_skips": 0,
+    "dashboard_ticker_lock_skips": 0,
+    "sms_poller_last_cycle_started_at": None,
+    "sms_poller_last_cycle_finished_at": None,
 }
 event_loop_lag_expected_at: Optional[float] = None
 
@@ -8174,6 +8182,17 @@ async def status_command(
         f">500 ms events: {metrics_telemetry['event_loop_lag_over_500ms']}"
         if event_loop_lag_max is not None else "waiting for samples"
     )
+    ticker_last_tick = metrics_telemetry.get("dashboard_ticker_last_tick_at") or "never"
+    poller_last_start = metrics_telemetry.get("sms_poller_last_cycle_started_at") or "never"
+    poller_last_finish = metrics_telemetry.get("sms_poller_last_cycle_finished_at") or "never"
+    status_job_queue = getattr(context, "job_queue", None)
+    ticker_job_registered = bool(
+        status_job_queue
+        and status_job_queue.get_jobs_by_name("live_ticker_background_job"))
+    sms_job_active = bool(
+        metrics_telemetry["sms_poller_active_workers"]
+        or (status_job_queue
+            and status_job_queue.get_jobs_by_name("continuous_sms_loop")))
 
     status_text = (
         f"🛡 <b>SentinelCore Diagnostics &amp; Health</b>\n"
@@ -8200,6 +8219,14 @@ async def status_command(
         f"   <b>Force-join / menu-send p95:</b> <code>{recent_p95_text('force_join_latency_ms')} / {recent_p95_text('main_menu_send_latency_ms')}</code>; "
         f"force-join budget hits: <code>{metrics_telemetry['force_join_deadline_hits']}</code>\n"
         f"🧭 <b>Event-loop delay:</b> <code>{event_loop_lag_summary}</code>\n"
+        f"⏲ <b>Session loops:</b> jobs ticker/SMS <code>{ticker_job_registered}/{sms_job_active}</code>; "
+        f"ticker tick <code>{ticker_last_tick}</code>; "
+        f"edits <code>{metrics_telemetry['dashboard_ticker_edit_successes']}/"
+        f"{metrics_telemetry['dashboard_ticker_edit_attempts']}</code> succeeded, "
+        f"<code>{metrics_telemetry['dashboard_ticker_edit_failures']}</code> failed; "
+        f"screen skips <code>{metrics_telemetry['dashboard_ticker_screen_skips']}</code>; "
+        f"lock skips <code>{metrics_telemetry['dashboard_ticker_lock_skips']}</code>; "
+        f"SMS poll <code>{poller_last_start} → {poller_last_finish}</code>\n"
         f"⚠️ <b>Membership-check failures:</b> <code>{metrics_telemetry['membership_check_failures']}</code> (<code>{membership_failure_summary}</code>)\n\n"
         f"🛑 <b>Recent Errors:</b>\n"
     )
@@ -10419,9 +10446,10 @@ async def live_ticker_background_job(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
 ) -> None:
-    if is_service_paused():
-        return
+    metrics_telemetry["dashboard_ticker_last_tick_at"] = time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.localtime())
     if ticker_lock.locked() and only_user_id is None:
+        metrics_telemetry["dashboard_ticker_lock_skips"] += 1
         return
     try:
         async with ticker_lock:
@@ -10444,6 +10472,7 @@ async def live_ticker_background_job(
                     return
 
                 if user_current_screen.get(user_id) != "dashboard":
+                    metrics_telemetry["dashboard_ticker_screen_skips"] += 1
                     return
                 if (user_selection_mode.get(user_id) == "multiple"
                         and user_id in user_multiple_numbers
@@ -10482,10 +10511,13 @@ async def live_ticker_background_job(
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
                     ])
                     try:
+                        metrics_telemetry["dashboard_ticker_edit_attempts"] += 1
                         await context.bot.edit_message_text(
                             chat_id=user_id, message_id=msg_id, text=multiple_text,
                             reply_markup=multiple_keyboard, parse_mode="HTML")
+                        metrics_telemetry["dashboard_ticker_edit_successes"] += 1
                     except Exception as exc:
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(
                             "Live timer dashboard edit failed for user %s (%s: %s)",
                             user_id, type(exc).__name__, str(exc)[:300])
@@ -10577,6 +10609,7 @@ async def live_ticker_background_job(
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     try:
+                        metrics_telemetry["dashboard_ticker_edit_attempts"] += 1
                         await context.bot.edit_message_text(
                             chat_id=user_id,
                             message_id=msg_id,
@@ -10584,7 +10617,9 @@ async def live_ticker_background_job(
                             reply_markup=InlineKeyboardMarkup(keyboard),
                             parse_mode="HTML"
                         )
+                        metrics_telemetry["dashboard_ticker_edit_successes"] += 1
                     except Exception as exc:
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(
                             "Live timer dashboard edit failed for user %s (%s: %s)",
                             user_id, type(exc).__name__, str(exc)[:300])
@@ -13553,8 +13588,10 @@ async def search_and_connect_device(
                 user_sent_msg_ids[user_id] = []
             user_sent_msg_ids[user_id].append(sent_msg.message_id)
             user_active_dashboard_msg[user_id] = sent_msg.message_id
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error(
+                "Dashboard message send/register failed for user %s (%s: %s)",
+                user_id, type(exc).__name__, str(exc)[:300])
     else:
         try:
             await reply_target.reply_text(fancy(title_case(f"target query not found: {query_str}")), parse_mode="Markdown")
@@ -13566,15 +13603,13 @@ async def background_sms_checker(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
 ) -> None:
-    if is_service_paused():
-        return
-    if not servers_data:
-        return
     if sms_checker_lock.locked():
         metrics_telemetry["sms_poller_skipped_cycles"] += 1
         return
     async with sms_checker_lock:
         current_time = time.time()
+        metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime())
         session = await get_http_session()
         poll_cycle_candidate_cache: Dict[str, Any] = {}
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
@@ -14038,6 +14073,8 @@ async def background_sms_checker(
             poll_samples.append(round((time.monotonic() - poll_cycle_started) * 1000, 1))
             if len(poll_samples) > 200:
                 del poll_samples[:-200]
+            metrics_telemetry["sms_poller_last_cycle_finished_at"] = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
@@ -21863,17 +21900,19 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         name="event_loop_lag_probe",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 5})
     job_queue.run_once(
-        continuous_sms_loop_job,
-        when=0.25,
-        name="continuous_sms_loop",
-        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60})
-    job_queue.run_once(
         cached_node_health_scheduler_job,
         when=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
 async def post_init(application: ApplicationBuilder) -> None:
     global automatic_scan_job_queue, application_stopping, verification_application
+    job_queue = application.job_queue
+    if job_queue is None:
+        logger.critical(
+            "Startup blocked: python-telegram-bot JobQueue is unavailable; "
+            "install requirements.txt including python-telegram-bot[job-queue]")
+        raise RuntimeError(
+            "JobQueue is required for SMS polling and live session timers")
     verification_application = application
     application_stopping = False
     startup_started = time.monotonic()
@@ -21940,25 +21979,32 @@ async def post_init(application: ApplicationBuilder) -> None:
                 time.monotonic() - startup_started)
     await start_verification_web_server()
 
-    job_queue = application.job_queue
-    if job_queue:
-        automatic_scan_job_queue = job_queue
-        # Keep a persistent ticker independent of startup/bootstrap work.
-        job_queue.run_repeating(
-            live_ticker_background_job,
-            interval=1.0,
-            first=1.0,
-            name="live_ticker_background_job",
-            job_kwargs={"max_instances": 1, "coalesce": True,
-                        "misfire_grace_time": 60},
-        )
-        job_queue.run_once(
-            startup_bootstrap_job,
-            when=0.0,
-            name="startup_bootstrap",
-            job_kwargs={"max_instances": 1, "coalesce": True,
-                        "misfire_grace_time": 30},
-        )
+    automatic_scan_job_queue = job_queue
+    # Arm the two session-critical loops independently of bootstrap scans and
+    # maintenance jobs: active sessions continue to count down and poll their
+    # own saved Firebase URL/key even while the device pool is being scanned.
+    job_queue.run_repeating(
+        live_ticker_background_job,
+        interval=1.0,
+        first=1.0,
+        name="live_ticker_background_job",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 60},
+    )
+    job_queue.run_once(
+        continuous_sms_loop_job,
+        when=0.25,
+        name="continuous_sms_loop",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 60},
+    )
+    job_queue.run_once(
+        startup_bootstrap_job,
+        when=0.0,
+        name="startup_bootstrap",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 30},
+    )
 
 
 async def post_stop(application: ApplicationBuilder) -> None:

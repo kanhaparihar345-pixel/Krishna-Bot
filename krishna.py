@@ -3376,8 +3376,14 @@ def _collect_pending_session_candidates(messages: Any, cache_key: str):
         # Match baseline fingerprints across Firebase key changes only when
         # the row cannot be a post-session arrival.
         if fingerprint in baseline_fingerprint_values and not is_since_session:
+            log_sms_skip_once(
+                cache_key, "session-baseline",
+                "pre_session_message_matches_existing_baseline")
             continue
         if started_ms is not None and not is_since_session:
+            log_sms_skip_once(
+                cache_key, "session-baseline",
+                "message_timestamp_predates_session_start")
             continue
         body = firebase_message_text(entry)
         if not str(body or "").strip():
@@ -21347,8 +21353,12 @@ async def button_handler(
         # poll, while the same per-number fingerprint state prevents duplicates.
         await background_sms_checker(context, only_user_id=user_id)
         session = await get_http_session()
+        history_feed_url = (
+            f"{str(url).rstrip('/')}/messages/"
+            f"{quote(str(num_key), safe='')}.json"
+        )
         msgs = await fetch_json_async(
-            session, f"{url}/messages/{num_key}.json", timeout=0.8,
+            session, history_feed_url, timeout=0.8,
             source="user.sms_history")
         if isinstance(msgs, (dict, list)) or active_obj:
             all_msgs = ([m for m in msgs.values() if isinstance(m, dict)]

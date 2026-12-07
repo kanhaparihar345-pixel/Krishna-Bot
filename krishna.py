@@ -491,6 +491,19 @@ def log_error_metric(err_msg: str) -> None:
         metrics_telemetry["recent_errors"].pop(0)
 
 
+def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
+    """Print one actionable reason for each session/message skip, not every poll."""
+    log_key = (str(cache_key), str(message_key), str(reason))
+    if log_key in sms_skip_log_seen:
+        return
+    if len(sms_skip_log_seen) >= 10_000:
+        sms_skip_log_seen.clear()
+    sms_skip_log_seen.add(log_key)
+    logger.warning(
+        "SMS not notified: session=%s message=%s reason=%s",
+        str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
+
+
 async def event_loop_lag_probe_job(context: Any) -> None:
     """Measure delayed event-loop wakeups to distinguish loop stalls from slow I/O."""
     global event_loop_lag_expected_at
@@ -2144,6 +2157,7 @@ otp_session_initial_keys: Dict[str, set] = {}
 otp_session_initial_fingerprints: Dict[str, Dict[str, str]] = {}
 otp_session_baseline_pending: set = set()
 otp_processed_message_keys: Dict[str, set] = {}
+sms_skip_log_seen: set = set()
 user_search_state: Dict[int, Optional[str]] = {}
 pending_referrals: Dict[int, str] = {}
 user_number_otp_checked: Dict[int, bool] = {}
@@ -3294,9 +3308,10 @@ def session_baseline_cursor(messages: Any, session_started_ms: Optional[float]) 
 def otp_message_fingerprint(entry: Any) -> str:
     if not isinstance(entry, dict):
         return ""
-    body = str(entry.get("message", entry.get("text", "")))
-    stamp = str(entry.get("dateTime", entry.get("date", "")))
-    sender = str(entry.get("sender", entry.get("from", "")))
+    body = firebase_message_text(entry)
+    stamp = str(entry.get("dateTime") or entry.get("date")
+                or entry.get("timestamp") or "")
+    sender = firebase_message_sender(entry)
     return hashlib.sha256(f"{sender}|{stamp}|{body}".encode()).hexdigest()
 
 
@@ -3364,8 +3379,10 @@ def _collect_pending_session_candidates(messages: Any, cache_key: str):
             continue
         if started_ms is not None and not is_since_session:
             continue
-        body = entry.get("message", entry.get("text", ""))
+        body = firebase_message_text(entry)
         if not str(body or "").strip():
+            processed.add(message_token)
+            log_sms_skip_once(cache_key, key, "firebase_message_body_empty_or_unsupported")
             continue
         # Unknown timestamps are ordered after timestamped candidates but
         # remain eligible when their Firebase key is new.
@@ -3543,11 +3560,11 @@ async def deliver_otp_notifications(
         result = await pending[0][2]
         if isinstance(result, BaseException):
             log_error_metric(
-                f"OTP user DM delivery failed ({type(result).__name__})")
+                f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
             logger.warning(
-                "OTP user DM delivery failed for user %s/message %s (%s)",
+                "SMS/OTP not notified: user DM failed for user %s/message %s (%s: %s)",
                 user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                type(result).__name__)
+                type(result).__name__, str(result)[:240])
         else:
             state["dm"] = True
             if isinstance(result, int):
@@ -8391,6 +8408,10 @@ async def fetch_json_async(
     last_status = None
     last_transient_failure = False
 
+    def log_poll_failure(reason: str) -> None:
+        if source == "otp.poller":
+            logger.error("Firebase SMS feed read failed: %s", reason)
+
     def record_request_latency() -> None:
         latency_by_source = metrics_telemetry.setdefault(
             "http_latency_ms_by_source", {})
@@ -8404,6 +8425,8 @@ async def fetch_json_async(
         try:
             async with session.get(url, timeout=timeout, ssl=False) as resp:
                 last_status = resp.status
+                if resp.status != 200:
+                    log_poll_failure(f"HTTP status {resp.status}")
                 if resp.status == 200:
                     data = await decode_firebase_json_response(resp, source)
                     record_request_latency()
@@ -8426,28 +8449,33 @@ async def fetch_json_async(
                     return None
         except asyncio.CancelledError:
             raise
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             _record_http_failure("timeout", source)
+            log_poll_failure(f"request timed out after {timeout}s ({type(exc).__name__})")
             retryable = True
             last_status = None
             last_transient_failure = True
-        except aiohttp.ContentTypeError:
+        except aiohttp.ContentTypeError as exc:
             _record_http_failure("invalid JSON/content type", source)
+            log_poll_failure(f"invalid response content type ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
-        except aiohttp.ClientError:
+        except aiohttp.ClientError as exc:
             _record_http_failure("HTTP client/connection error", source)
+            log_poll_failure(f"HTTP connection error ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             _record_http_failure("invalid JSON/content", source)
+            log_poll_failure(f"invalid JSON response ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
-        except Exception:
+        except Exception as exc:
             _record_http_failure("other exception", source)
+            log_poll_failure(f"unexpected exception ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
@@ -13562,7 +13590,10 @@ async def background_sms_checker(
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
 
         async def check_user_sms(user_id, active_obj):
+            session_log_key = f"{user_id}_{active_obj.get('key', '')}"
             if user_id in blocked_user_ids:
+                log_sms_skip_once(
+                    session_log_key, "session", "user_blocked_by_admin")
                 user_active_number.pop(user_id, None)
                 user_multiple_numbers.pop(user_id, None)
                 user_session_expiry.pop(user_id, None)
@@ -13570,6 +13601,8 @@ async def background_sms_checker(
                 user_custom_app_session.pop(user_id, None)
                 return
             if is_blocked_phone_number(active_obj.get("sim")):
+                log_sms_skip_once(
+                    session_log_key, "session", "phone_number_blocked_by_admin")
                 return
             # An already-selected active session must continue delivering its
             # Firebase SMS even when the balance reaches zero. New number
@@ -13577,6 +13610,8 @@ async def background_sms_checker(
             # excluded from this notification path.
 
             if user_id in user_session_expiry and current_time > user_session_expiry[user_id]:
+                log_sms_skip_once(
+                    session_log_key, "session", "session_expired_before_poll")
                 was_multiple_session = bool(user_multiple_numbers.get(user_id))
                 user_active_number.pop(user_id, None)
                 user_multiple_numbers.pop(user_id, None)
@@ -13599,6 +13634,8 @@ async def background_sms_checker(
             num_key = active_obj["key"]
             url = active_obj["url"]
             if not url:
+                log_sms_skip_once(
+                    session_log_key, "feed", "missing_firebase_database_url")
                 return
 
             feed_url = (
@@ -13607,7 +13644,18 @@ async def background_sms_checker(
             )
             msgs = await fetch_poll_cycle_message_snapshot(
                 session, feed_url, poll_cycle_feed_tasks)
+            if msgs is None:
+                logger.error(
+                    "SMS not notified: session=%s reason=firebase_feed_read_failed (check otp.poller HTTP error/timeout logs)",
+                    session_log_key[:80])
+                return
+            if not isinstance(msgs, (dict, list)):
+                log_sms_skip_once(
+                    session_log_key, "feed", "firebase_response_not_a_message_object")
+                return
             if is_blocked_phone_number(active_obj.get("sim")):
+                log_sms_skip_once(
+                    session_log_key, "session", "phone_number_blocked_by_admin")
                 return
             cache_key = f"{user_id}_{num_key}"
             pending_sms = next_pending_session_message(
@@ -13624,9 +13672,9 @@ async def background_sms_checker(
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.info(
-                                "Silently ignored SMS for user %s/device %s/message %s by admin keyword",
-                                user_id, str(num_key)[:32], str(latest_key)[:32])
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "matched_admin_ignored_sms_keyword")
                             return
 
                         # BigCity reward/status texts must reach users even when
@@ -13732,9 +13780,9 @@ async def background_sms_checker(
                         if not claim_allowed:
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.info(
-                                "Suppressed OTP for number already used in a prior session (user %s/number %s)",
-                                user_id, str(num_key)[:32])
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "otp_number_already_claimed_in_prior_session")
                             return
 
                         # Charge once per selected number session. All OTPs in

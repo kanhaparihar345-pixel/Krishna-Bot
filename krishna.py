@@ -10463,8 +10463,10 @@ async def live_ticker_background_job(
                         await context.bot.edit_message_text(
                             chat_id=user_id, message_id=msg_id, text=multiple_text,
                             reply_markup=multiple_keyboard, parse_mode="HTML")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Live timer dashboard edit failed for user %s (%s)",
+                            user_id, type(exc).__name__)
                     return
                 if user_id in user_active_number and user_id in user_session_expiry:
                     if current_time > user_session_expiry[user_id]:
@@ -10575,8 +10577,10 @@ async def live_ticker_background_job(
                             reply_markup=InlineKeyboardMarkup(keyboard),
                             parse_mode="HTML"
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Live timer dashboard edit failed for user %s (%s)",
+                            user_id, type(exc).__name__)
 
             ticker_items = list(user_active_dashboard_msg.items())
             if only_user_id is not None:
@@ -21827,13 +21831,6 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         when=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
-    job_queue.run_once(
-        live_ticker_scheduler_job,
-        when=1.0,
-        name="live_ticker_background_job",
-        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 60})
-
-
 async def post_init(application: ApplicationBuilder) -> None:
     global automatic_scan_job_queue, application_stopping, verification_application
     verification_application = application
@@ -21905,6 +21902,14 @@ async def post_init(application: ApplicationBuilder) -> None:
     job_queue = application.job_queue
     if job_queue:
         automatic_scan_job_queue = job_queue
+        # Start the dashboard timer independently of startup/bootstrap work.
+        job_queue.run_once(
+            live_ticker_scheduler_job,
+            when=1.0,
+            name="live_ticker_background_job",
+            job_kwargs={"max_instances": 1, "coalesce": True,
+                        "misfire_grace_time": 60},
+        )
         job_queue.run_once(
             startup_bootstrap_job,
             when=0.0,

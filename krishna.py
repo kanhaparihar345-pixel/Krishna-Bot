@@ -268,11 +268,13 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
-# Poll only after the previous cycle completes. A short cache window keeps
-# detection responsive without issuing a fresh RTDB request for every 150ms
-# scheduler tick while the previous request is still in flight.
-OTP_POLL_INTERVAL_SECONDS = 0.25
-OTP_POLL_CACHE_TTL_SECONDS = 0.60
+# Poll only after the previous cycle completes. Keep the interval deliberately
+# conservative: a failed/slow Firebase feed must not create a tight retry loop
+# that floods logs, consumes HTTP slots, and starves Telegram updates.
+OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
+    "OTP_POLL_INTERVAL_SECONDS", 10.0, 1.0, 60.0)
+OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
+    "OTP_POLL_CACHE_TTL_SECONDS", 8.0, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # Poll the complete active-device feed. A fixed recent-window limit can silently
@@ -512,6 +514,22 @@ def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
     logger.warning(
         "SMS not notified: session=%s message=%s reason=%s",
         str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
+
+
+def log_firebase_feed_failure_once(session_key: str) -> None:
+    """Log a transient feed failure at most once per session cooldown."""
+    now = time.monotonic()
+    previous = sms_poll_failure_log_last.get(session_key)
+    if (previous is not None
+            and now - previous < SMS_POLL_FAILURE_LOG_COOLDOWN_SECONDS):
+        return
+    if len(sms_poll_failure_log_last) >= 10_000:
+        sms_poll_failure_log_last.clear()
+    sms_poll_failure_log_last[session_key] = now
+    logger.error(
+        "SMS not notified: session=%s reason=firebase_feed_read_failed "
+        "(check otp.poller HTTP error/timeout logs)",
+        str(session_key)[:80])
 
 
 async def event_loop_lag_probe_job(context: Any) -> None:
@@ -2212,6 +2230,8 @@ firebase_message_failure_cache: Dict[str, float] = {}
 firebase_message_inflight: Dict[str, asyncio.Task] = {}
 firebase_message_cache_last_cleanup = 0.0
 FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS = 5.0
+SMS_POLL_FAILURE_LOG_COOLDOWN_SECONDS = 30.0
+sms_poll_failure_log_last: Dict[str, float] = {}
 
 
 FIREBASE_URL_PATTERN = re.compile(
@@ -10706,15 +10726,9 @@ async def continuous_sms_loop_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         # still running, which produces max_instances warnings and wasted
         # scheduler work even though sms_checker_lock drops the overlap.
         if should_schedule_next and not application_stopping:
-            # Do not use a fixed 150ms cadence: allow a little breathing room
-            # after a long cycle so Firebase and the event loop can recover.
-            cycle_ms = metrics_telemetry.get("sms_poller_cycle_ms", [])
-            last_cycle_seconds = (float(cycle_ms[-1]) / 1000.0
-                                  if cycle_ms else 0.0)
-            next_delay = max(
-                OTP_POLL_INTERVAL_SECONDS,
-                min(1.0, last_cycle_seconds * 0.10),
-            )
+            # Always wait for the configured interval after a completed cycle.
+            # A failed Firebase read must never become a tight retry loop.
+            next_delay = OTP_POLL_INTERVAL_SECONDS
             context.job_queue.run_once(
                 continuous_sms_loop_job,
                 when=next_delay,
@@ -13708,9 +13722,10 @@ async def background_sms_checker(
             msgs = await fetch_poll_cycle_message_snapshot(
                 session, feed_url, poll_cycle_feed_tasks)
             if msgs is None:
-                logger.error(
-                    "SMS not notified: session=%s reason=firebase_feed_read_failed (check otp.poller HTTP error/timeout logs)",
-                    session_log_key[:80])
+                # None means the read was indeterminate (timeout/HTTP failure),
+                # not that the feed is empty. Keep the session alive and retry
+                # on the next 10-second cycle without tight logging.
+                log_firebase_feed_failure_once(session_log_key)
                 return
             if not isinstance(msgs, (dict, list)):
                 log_sms_skip_once(

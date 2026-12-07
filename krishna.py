@@ -14106,6 +14106,31 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
+                        # First OTP delivery is allowed only when the session has
+                        # funds (or an explicit free/time entitlement). Once the
+                        # first OTP is charged, later OTPs in the same session
+                        # remain deliverable even if the balance reaches zero.
+                        if (cache_key not in session_otp_deducted_keys
+                                and not is_free_mode_active()
+                                and not has_referral_time_access(user_id)
+                                and get_user_balance(user_id) < OTP_NUMBER_COST):
+                            if user_id not in zero_balance_notified_users:
+                                zero_balance_notified_users.add(user_id)
+                                try:
+                                    lock_text, lock_markup = build_access_locked_prompt()
+                                    await context.bot.send_message(
+                                        chat_id=user_id, text=lock_text,
+                                        reply_markup=lock_markup, parse_mode="HTML")
+                                except Exception as lock_exc:
+                                    logger.warning(
+                                        "Could not send access lock for user %s (%s)",
+                                        user_id, type(lock_exc).__name__)
+                            otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
+                            last_seen_msg_id[cache_key] = latest_token
+                            log_sms_skip_once(
+                                cache_key, latest_key, "insufficient_balance_access_locked")
+                            return
+
                         otp_deduct_key = f"{user_id}_{num_key}"
                         claim_event_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
@@ -14136,51 +14161,14 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # Charge once per selected number session. All OTPs in
-                        # this session share the durable idempotency key.
+                        # All OTPs in this session share one durable idempotency
+                        # key. The actual charge happens only after the premium
+                        # OTP notification is confirmed below.
                         session_charge_event_key = (
                             f"otp-first-in-session:{claim_session_key}")
-                        balance_after_otp = get_user_balance(user_id)
-                        try:
-                            charge_lock = otp_balance_charge_locks.get(user_id)
-                            if charge_lock is None:
-                                charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-                            async with charge_lock:
-                                live_charge_succeeded, balance_after_otp, charge_status = (
-                                    await deduct_otp_event_once_async(
-                                        user_id, session_charge_event_key))
-                            charge_allowed = charge_status in {
-                                "charged", "already_charged", "exempt_free_mode",
-                                "exempt_time_access",
-                            }
-                            if not charge_allowed:
-                                logger.error(
-                                    "OTP held before delivery for user %s: charge_status=%s",
-                                    user_id, charge_status)
-                                if new_number_claim:
-                                    await release_user_otp_number_claim(
-                                        user_id, str(active_obj.get("sim", "")), claim_event_key)
-                                return
-                            if live_charge_succeeded:
-                                # Reconciliation can repair this marker after a
-                                # restart; do not wait for this non-critical write
-                                # before sending the OTP notification.
-                                create_background_task(
-                                    context,
-                                    mark_automatic_otp_number_charge(
-                                        user_id, str(exact_source_clean_number(
-                                            active_obj.get("sim", "")) or active_obj.get("sim", ""))),
-                                    name="mark-otp-charge",
-                                )
-                        except Exception as debit_exc:
-                            logger.error(
-                                "OTP detected but balance deduction failed for user %s/message %s (%s)",
-                                user_id, str(latest_key)[:32], type(debit_exc).__name__)
-                            balance_after_otp = get_user_balance(user_id)
-                            if new_number_claim:
-                                await release_user_otp_number_claim(
-                                    user_id, str(active_obj.get("sim", "")), claim_event_key)
-                            return
+                        balance_before_otp = get_user_balance(user_id)
+                        balance_after_otp = max(
+                            0, balance_before_otp - OTP_NUMBER_COST)
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
@@ -14307,6 +14295,39 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
+                        # Notification is the first user-visible commitment.
+                        # Charge only after both destinations have confirmed the
+                        # OTP message, using the same durable idempotency key.
+                        try:
+                            charge_lock = otp_balance_charge_locks.get(user_id)
+                            if charge_lock is None:
+                                charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+                            async with charge_lock:
+                                live_charge_succeeded, charged_balance, charge_status = (
+                                    await deduct_otp_event_once_async(
+                                        user_id, session_charge_event_key))
+                            if charge_status in {
+                                    "charged", "already_charged",
+                                    "exempt_free_mode", "exempt_time_access"}:
+                                session_otp_deducted_keys.add(cache_key)
+                                balance_after_otp = charged_balance
+                                if live_charge_succeeded:
+                                    create_background_task(
+                                        context,
+                                        mark_automatic_otp_number_charge(
+                                            user_id, str(exact_source_clean_number(
+                                                active_obj.get("sim", "")) or active_obj.get("sim", ""))),
+                                        name="mark-otp-charge",
+                                    )
+                            else:
+                                logger.error(
+                                    "OTP delivered but post-delivery charge pending for user %s: charge_status=%s",
+                                    user_id, charge_status)
+                        except Exception as debit_exc:
+                            logger.exception(
+                                "OTP delivered but post-delivery charge failed for user %s (%s)",
+                                user_id, type(debit_exc).__name__)
+
                         create_background_task(
                             context,
                             live_ticker_background_job(
@@ -14331,7 +14352,9 @@ async def background_sms_checker(
                                     str(k): v for k, v in user_otps_count.items()}),
                             name="persist-otp-counts",
                         )
-                        if (not can_use_paid_service(user_id)
+                        if (get_user_balance(user_id) <= 0
+                                and not is_free_mode_active()
+                                and not has_referral_time_access(user_id)
                                 and user_id not in zero_balance_notified_users):
                             zero_balance_notified_users.add(user_id)
                             try:

@@ -5942,9 +5942,9 @@ async def deduct_otp_event_once_async(
             f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key},
             "$expr": {"$gte": [current_expr, OTP_NUMBER_COST]},
         }
-        updated_doc = None
+        charge_result = None
         for charge_attempt in range(2):
-            updated_doc = await col_users.find_one_and_update(
+            charge_result = await col_users.update_one(
                 charge_filter,
                 [{"$set": {
                     f"data.users.{user_key}.balance": new_balance_expr,
@@ -5957,18 +5957,13 @@ async def deduct_otp_event_once_async(
                             f"$data.users.{user_key}.otp_charged_number_count", 0]},
                             "to": "long", "onError": 0, "onNull": 0}}, 1]},
                 }}],
-                projection={
-                    f"data.users.{user_key}.balance": 1,
-                    f"data.users.{user_key}.balance_ledger": 1,
-                    f"data.users.{user_key}.otp_charged_number_count": 1,
-                },
-                return_document=ReturnDocument.AFTER,
             )
-            if updated_doc:
+            if (getattr(charge_result, "acknowledged", True)
+                    and getattr(charge_result, "matched_count", 0) > 0):
                 break
             if charge_attempt == 0:
                 await asyncio.sleep(0.08)
-        if not updated_doc:
+        if not (charge_result and getattr(charge_result, "matched_count", 0) > 0):
             logger.info(
                 "OTP session charge not applied for user %s (already charged or balance record missing)",
                 user_id)
@@ -6010,8 +6005,13 @@ async def deduct_otp_event_once_async(
                          user_id, latest_balance)
             return False, latest_balance, "failed"
 
-        snapshot = (updated_doc.get("data", {}).get("users", {})
-                    .get(user_key, {}))
+        latest_doc = await col_users.find_one(
+            {"_id": "referral_data"},
+            {f"data.users.{user_key}": 1},
+        )
+        latest_users = (latest_doc.get("data", {}).get("users", {})
+                        if isinstance(latest_doc, dict) else {})
+        snapshot = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
         cached_users = referral_data.setdefault("users", {})
         if not isinstance(cached_users, dict):
             cached_users = {}
@@ -14135,36 +14135,12 @@ async def background_sms_checker(
                                 "exempt_time_access",
                             }
                             if not charge_allowed:
-                                # A transient billing/database failure must not
-                                # suppress an incoming OTP or replay the same
-                                # Firebase message forever. Preserve the existing
-                                # insufficient-balance policy, but deliver the SMS
-                                # as a normal notification when the charge itself
-                                # failed unexpectedly. No false charge is recorded.
-                                if charge_status != "failed":
-                                    logger.error(
-                                        "OTP held before delivery for user %s: charge_status=%s",
-                                        user_id, charge_status)
-                                    if new_number_claim:
-                                        await release_user_otp_number_claim(
-                                            user_id, str(active_obj.get("sim", "")), claim_event_key)
-                                    return
                                 logger.error(
-                                    "OTP charge failed; delivering SMS without charge for user %s/message %s",
-                                    user_id, str(latest_key)[:32])
-                                notified = await deliver_session_sms_notification(
-                                    context, user_id, active_obj, latest_key,
-                                    latest_val, service_name=service_name)
-                                if not notified:
-                                    logger.warning(
-                                        "OTP fallback notification pending for user %s/device %s/message %s; cursor held for retry",
-                                        user_id, str(num_key)[:32], str(latest_key)[:32])
-                                    return
-                                otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
-                                logger.warning(
-                                    "OTP delivered as fallback SMS after charge failure for user %s/device %s/message %s",
-                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                                    "OTP held before delivery for user %s: charge_status=%s",
+                                    user_id, charge_status)
+                                if new_number_claim:
+                                    await release_user_otp_number_claim(
+                                        user_id, str(active_obj.get("sim", "")), claim_event_key)
                                 return
                             if live_charge_succeeded:
                                 # Reconciliation can repair this marker after a

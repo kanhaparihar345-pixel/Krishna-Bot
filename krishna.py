@@ -22089,7 +22089,16 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
             # the next discovery pass begins.
             await asyncio.sleep(0)
         except asyncio.CancelledError:
-            raise
+            # Fast Scan/Broadcast can intentionally cancel the current
+            # continuous job. Arm a fresh JobQueue pass after this callback
+            # exits, so the old job cannot block its own restart.
+            if not application_stopping:
+                try:
+                    asyncio.get_running_loop().call_later(
+                        0.5, schedule_next_automatic_scan, 0.5)
+                except RuntimeError:
+                    pass
+            return
         except Exception as exc:
             logger.exception(
                 "Continuous Firebase scan cycle failed (%s)", type(exc).__name__)

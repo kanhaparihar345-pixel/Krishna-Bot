@@ -275,10 +275,8 @@ OTP_POLL_INTERVAL_SECONDS = 0.25
 OTP_POLL_CACHE_TTL_SECONDS = 0.60
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
-# Firebase REST returns the complete message history unless explicitly capped.
-# OTP polling only needs a small recent window for already-added devices;
-# baselines and admin scans keep their larger scan window.
-OTP_POLL_RECENT_MESSAGE_LIMIT = 50
+# Poll the complete active-device feed. A fixed recent-window limit can silently
+# drop valid session messages if more SMS arrive than fit inside that window.
 
 scan_telemetry_status = {
     "deep_stats": {
@@ -3591,9 +3589,10 @@ async def deliver_session_sms_notification(
     context: Any, user_id: int, active_obj: Dict[str, Any],
     message_key: str, message: Dict[str, Any], service_name: str = "General",
 ) -> bool:
-    body = str(message.get("message", message.get("text", "")) or "")
-    sender = str(message.get("sender", message.get("from", "")) or "")
-    time_value = message.get("dateTime") or message.get("date")
+    body = firebase_message_text(message)
+    sender = firebase_message_sender(message)
+    time_value = (message.get("dateTime") or message.get("date")
+                  or message.get("timestamp"))
     if not time_value:
         time_value = datetime.now(
             timezone(timedelta(hours=5, minutes=30))
@@ -8547,18 +8546,8 @@ async def fetch_firebase_messages(
 
 
 async def fetch_poll_cycle_message_snapshot(session, target_url, cycle_tasks):
-    """Fetch one bounded recent device feed once per poll cycle.
-
-    Firebase's default response is the entire historical message tree. That
-    makes every OTP poll increasingly expensive as a device accumulates SMS.
-    The key-ordered recent window is sufficient for active-session delivery;
-    session baselines and discovery scans intentionally remain full-feed reads.
-    """
-    query_separator = "&" if "?" in target_url else "?"
-    poll_url = (
-        f"{target_url}{query_separator}orderBy=%22$key%22"
-        f"&limitToLast={OTP_POLL_RECENT_MESSAGE_LIMIT}"
-    )
+    """Fetch the full active-device feed once per poll cycle to avoid missed SMS."""
+    poll_url = target_url
     task = cycle_tasks.get(poll_url)
     if task is None:
         task = asyncio.create_task(fetch_firebase_messages(
@@ -13612,7 +13601,10 @@ async def background_sms_checker(
             if not url:
                 return
 
-            feed_url = f"{url}/messages/{num_key}.json"
+            feed_url = (
+                f"{str(url).rstrip('/')}/messages/"
+                f"{quote(str(num_key), safe='')}.json"
+            )
             msgs = await fetch_poll_cycle_message_snapshot(
                 session, feed_url, poll_cycle_feed_tasks)
             if is_blocked_phone_number(active_obj.get("sim")):
@@ -13624,9 +13616,8 @@ async def background_sms_checker(
                 latest_key, latest_val = pending_sms
                 latest_token = f"{latest_key}:{otp_message_fingerprint(latest_val)}"
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
-                        text_body = str(
-                            latest_val.get("message") or latest_val.get("text") or "")
-                        sender = str(latest_val.get("sender", latest_val.get("from", "")))
+                        text_body = firebase_message_text(latest_val)
+                        sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
                         if is_sms_keyword_ignored(text_body):
@@ -13706,14 +13697,24 @@ async def background_sms_checker(
                             )
 
                         if not extracted_otp:
-                            # Only valid OTP messages are notifications. Mark
-                            # ordinary SMS as consumed so they cannot be
-                            # repeatedly reconsidered on every poll cycle.
+                            # Every new SMS in an active session should reach
+                            # the user, including service/status messages that
+                            # do not contain an extractable OTP. Keep the feed
+                            # cursor pending if Telegram cannot deliver it so
+                            # the same message is retried on the next poll.
+                            notified = await deliver_session_sms_notification(
+                                context, user_id, active_obj, latest_key,
+                                latest_val, service_name=service_name)
+                            if not notified:
+                                logger.warning(
+                                    "SMS notification pending for user %s/device %s/message %s; cursor held for retry",
+                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.info(
-                                "Skipped non-OTP SMS for user %s/device %s/message %s",
+                                "Non-OTP SMS notification delivered for user %s/device %s/message %s",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 

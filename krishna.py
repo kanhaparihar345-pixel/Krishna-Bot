@@ -10614,7 +10614,7 @@ async def live_ticker_scheduler_job(
                 and getattr(context, "job_queue", None)):
             context.job_queue.run_once(
                 live_ticker_scheduler_job,
-                when=5.0,
+                when=1.0,
                 name="live_ticker_background_job",
                 job_kwargs={"max_instances": 1, "coalesce": True,
                             "misfire_grace_time": 60},

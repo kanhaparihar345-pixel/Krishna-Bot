@@ -2900,7 +2900,6 @@ def first_unblocked_phone_number(message: Any) -> Optional[str]:
         r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9][0-9]{9})',
         r'Number\s*[:-]\s*([6-9][0-9]{9})',
         r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9][0-9]{9})',
-        r'(\+91[-\s]?[6-9][0-9]{9})',
         r'(?:\b91)([6-9][0-9]{9})\b',
         r'(?:^|\s|:)([6-9][0-9]{9})(?:\s|$|\.)',
     )
@@ -2937,7 +2936,6 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
         ("mobile/contact label without country code", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
         ("generic Number label", r'Number\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
         ("registered number label", r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9][0-9]{9})', re.IGNORECASE),
-        ("+91 mobile pattern", r'(\+91[-\s]?[6-9][0-9]{9})', 0),
         ("91 mobile pattern", r'(?:\b91)([6-9][0-9]{9})\b', 0),
         ("standalone 10-digit mobile pattern", r'(?:^|\s|:)([6-9][0-9]{9})(?:\s|$|\.)', 0),
     )

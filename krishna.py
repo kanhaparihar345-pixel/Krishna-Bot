@@ -5829,9 +5829,11 @@ async def deduct_user_balance_async(
     user_id: int, cost_override: Optional[int] = None,
     require_sufficient_balance: bool = False,
     charge_event_key: Optional[str] = None,
+    allow_paused_active_session: bool = False,
 ) -> bool:
     """Atomically charge a balance event, optionally requiring full funds."""
-    if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
+    if ((is_service_paused() and not allow_paused_active_session)
+            or is_free_mode_active() or has_referral_time_access(user_id)):
         return False
     cost = int(cost_override if cost_override is not None else OTP_NUMBER_COST)
     if cost <= 0:
@@ -5906,8 +5908,6 @@ async def deduct_otp_event_once_async(
     Return the exact post-update balance so OTP UI does not wait for a read-back.
     Users with free mode or active time access remain uncharged by design.
     """
-    if is_service_paused():
-        return False, get_user_balance(user_id), "service_paused"
     if is_free_mode_active():
         return False, get_user_balance(user_id), "exempt_free_mode"
     if has_referral_time_access(user_id):
@@ -6012,7 +6012,8 @@ async def deduct_otp_event_once_async(
                          user_id, latest_balance)
             fallback_charged = await deduct_user_balance_async(
                 user_id, OTP_NUMBER_COST, require_sufficient_balance=True,
-                charge_event_key=event_key)
+                charge_event_key=event_key,
+                allow_paused_active_session=True)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None

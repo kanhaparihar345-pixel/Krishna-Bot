@@ -485,6 +485,8 @@ metrics_telemetry = {
     "dashboard_ticker_edit_failures": 0,
     "dashboard_ticker_screen_skips": 0,
     "dashboard_ticker_lock_skips": 0,
+    "dashboard_ticker_retry_after_events": 0,
+    "dashboard_ticker_throttled_skips": 0,
     "sms_poller_last_cycle_started_at": None,
     "sms_poller_last_cycle_finished_at": None,
 }
@@ -603,6 +605,8 @@ SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
     "SMS_POLL_MAX_CONCURRENCY", 32, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
+DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
+    "DASHBOARD_TICKER_INTERVAL_SECONDS", 8.0, 5.0, 10.0)
 rescan_lock = asyncio.Lock()
 manual_scan_pending = False
 fast_scan_active = False
@@ -2155,6 +2159,7 @@ zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
 user_full_names: Dict[int, str] = {}
 user_active_dashboard_msg: Dict[int, int] = {}
+dashboard_edit_retry_after_until: Dict[int, float] = {}
 user_current_screen: Dict[int, str] = {}
 last_seen_msg_id: Dict[str, str] = {}
 otp_notification_delivery_state: Dict[str, Dict[str, bool]] = {}
@@ -8226,6 +8231,9 @@ async def status_command(
         f"<code>{metrics_telemetry['dashboard_ticker_edit_failures']}</code> failed; "
         f"screen skips <code>{metrics_telemetry['dashboard_ticker_screen_skips']}</code>; "
         f"lock skips <code>{metrics_telemetry['dashboard_ticker_lock_skips']}</code>; "
+        f"Telegram cooldowns <code>{metrics_telemetry['dashboard_ticker_retry_after_events']}</code> "
+        f"(suppressed edits <code>{metrics_telemetry['dashboard_ticker_throttled_skips']}</code>); "
+        f"interval <code>{DASHBOARD_TICKER_INTERVAL_SECONDS:g}s</code>; "
         f"SMS poll <code>{poller_last_start} → {poller_last_finish}</code>\n"
         f"⚠️ <b>Membership-check failures:</b> <code>{metrics_telemetry['membership_check_failures']}</code> (<code>{membership_failure_summary}</code>)\n\n"
         f"🛑 <b>Recent Errors:</b>\n"
@@ -10442,6 +10450,26 @@ async def run_bounded_work(
     return worker_count
 
 
+def defer_dashboard_edit_after_retry_after(user_id: int, exc: RetryAfter) -> None:
+    retry_after = exc.retry_after
+    if isinstance(retry_after, timedelta):
+        retry_after = retry_after.total_seconds()
+    try:
+        delay = max(1.0, float(retry_after))
+    except (TypeError, ValueError, OverflowError):
+        delay = 30.0
+    # Add a one-second safety margin so the next scheduled edit does not land
+    # exactly on Telegram's flood-control boundary.
+    until = time.monotonic() + delay + 1.0
+    dashboard_edit_retry_after_until[user_id] = max(
+        until, dashboard_edit_retry_after_until.get(user_id, 0.0))
+    metrics_telemetry["dashboard_ticker_retry_after_events"] += 1
+    logger.warning(
+        "Dashboard timer edit throttled by Telegram for user %s; "
+        "suppressing edits for %.0f seconds",
+        user_id, delay + 1.0)
+
+
 async def live_ticker_background_job(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
@@ -10473,6 +10501,10 @@ async def live_ticker_background_job(
 
                 if user_current_screen.get(user_id) != "dashboard":
                     metrics_telemetry["dashboard_ticker_screen_skips"] += 1
+                    return
+                if time.monotonic() < dashboard_edit_retry_after_until.get(
+                        user_id, 0.0):
+                    metrics_telemetry["dashboard_ticker_throttled_skips"] += 1
                     return
                 if (user_selection_mode.get(user_id) == "multiple"
                         and user_id in user_multiple_numbers
@@ -10516,6 +10548,9 @@ async def live_ticker_background_job(
                             chat_id=user_id, message_id=msg_id, text=multiple_text,
                             reply_markup=multiple_keyboard, parse_mode="HTML")
                         metrics_telemetry["dashboard_ticker_edit_successes"] += 1
+                    except RetryAfter as exc:
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
+                        defer_dashboard_edit_after_retry_after(user_id, exc)
                     except Exception as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(
@@ -10618,6 +10653,9 @@ async def live_ticker_background_job(
                             parse_mode="HTML"
                         )
                         metrics_telemetry["dashboard_ticker_edit_successes"] += 1
+                    except RetryAfter as exc:
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
+                        defer_dashboard_edit_after_retry_after(user_id, exc)
                     except Exception as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(
@@ -21985,8 +22023,8 @@ async def post_init(application: ApplicationBuilder) -> None:
     # own saved Firebase URL/key even while the device pool is being scanned.
     job_queue.run_repeating(
         live_ticker_background_job,
-        interval=1.0,
-        first=1.0,
+        interval=DASHBOARD_TICKER_INTERVAL_SECONDS,
+        first=DASHBOARD_TICKER_INTERVAL_SECONDS,
         name="live_ticker_background_job",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 60},

@@ -5933,28 +5933,41 @@ async def deduct_otp_event_once_async(
             "note": "First OTP in session",
             "at": time.time(),
         }
-        updated_doc = await col_users.find_one_and_update(
-            {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True},
-             f"data.users.{user_key}.balance": {"$gte": OTP_NUMBER_COST},
-             f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key}},
-            [{"$set": {
-                f"data.users.{user_key}.balance": new_balance_expr,
-                f"data.users.{user_key}.balance_ledger": {"$slice": [
-                    {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
-                f"data.users.{user_key}.otp_charge_event_keys": {"$slice": [
-                    {"$concatArrays": [marker_expr, [charge_key]]}, -1000]},
-                f"data.users.{user_key}.otp_charged_number_count": {"$add": [
-                    {"$convert": {"input": {"$ifNull": [
-                        f"$data.users.{user_key}.otp_charged_number_count", 0]},
-                        "to": "long", "onError": 0, "onNull": 0}}, 1]},
-            }}],
-            projection={
-                f"data.users.{user_key}.balance": 1,
-                f"data.users.{user_key}.balance_ledger": 1,
-                f"data.users.{user_key}.otp_charged_number_count": 1,
-            },
-            return_document=ReturnDocument.AFTER,
-        )
+        # Use a numeric aggregation expression in the filter as well as in
+        # the update. Older user records can contain a string balance; a plain
+        # Mongo {$gte: 2} predicate does not reliably treat that as numeric.
+        charge_filter = {
+            "_id": "referral_data",
+            f"data.users.{user_key}": {"$exists": True},
+            f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key},
+            "$expr": {"$gte": [current_expr, OTP_NUMBER_COST]},
+        }
+        updated_doc = None
+        for charge_attempt in range(2):
+            updated_doc = await col_users.find_one_and_update(
+                charge_filter,
+                [{"$set": {
+                    f"data.users.{user_key}.balance": new_balance_expr,
+                    f"data.users.{user_key}.balance_ledger": {"$slice": [
+                        {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
+                    f"data.users.{user_key}.otp_charge_event_keys": {"$slice": [
+                        {"$concatArrays": [marker_expr, [charge_key]]}, -1000]},
+                    f"data.users.{user_key}.otp_charged_number_count": {"$add": [
+                        {"$convert": {"input": {"$ifNull": [
+                            f"$data.users.{user_key}.otp_charged_number_count", 0]},
+                            "to": "long", "onError": 0, "onNull": 0}}, 1]},
+                }}],
+                projection={
+                    f"data.users.{user_key}.balance": 1,
+                    f"data.users.{user_key}.balance_ledger": 1,
+                    f"data.users.{user_key}.otp_charged_number_count": 1,
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if updated_doc:
+                break
+            if charge_attempt == 0:
+                await asyncio.sleep(0.08)
         if not updated_doc:
             logger.info(
                 "OTP session charge not applied for user %s (already charged or balance record missing)",
@@ -5963,15 +5976,39 @@ async def deduct_otp_event_once_async(
             # session. Check it before balance: the first charge may have
             # reduced a 2-point wallet to zero, while later OTPs in the same
             # session remain intentionally free.
-            latest_record = (referral_data.get("users", {}).get(user_key, {})
-                             if isinstance(referral_data, dict) else {})
+            # Do not classify from the in-memory cache. A charge can race a
+            # profile refresh, and the cache may not contain the durable marker.
+            latest_record = {}
+            try:
+                latest_doc = await col_users.find_one(
+                    {"_id": "referral_data"},
+                    {f"data.users.{user_key}": 1},
+                )
+                latest_users = (latest_doc.get("data", {}).get("users", {})
+                                if isinstance(latest_doc, dict) else {})
+                latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
+            except Exception as read_exc:
+                logger.warning("OTP charge readback failed for user %s (%s)",
+                               user_id, type(read_exc).__name__)
             markers = latest_record.get("otp_charge_event_keys", []) if isinstance(latest_record, dict) else []
             if charge_key in markers:
-                return False, get_user_balance(user_id), "already_charged"
-            latest_balance = await _refresh_one_user_balance_cache(user_id)
-            if latest_balance is not None and latest_balance < OTP_NUMBER_COST:
+                return False, max(0, int(latest_record.get("balance", 0) or 0)), "already_charged"
+            try:
+                latest_balance = max(0, int(latest_record.get("balance", 0) or 0))
+            except (TypeError, ValueError, OverflowError):
+                latest_balance = 0
+            cached_record = _ensure_user_record(referral_data, user_id)
+            cached_record["balance"] = latest_balance
+            if latest_record:
+                if isinstance(latest_record.get("balance_ledger"), list):
+                    cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
+            if latest_balance < OTP_NUMBER_COST:
+                logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
+                               user_id, latest_balance, OTP_NUMBER_COST)
                 return False, latest_balance, "insufficient_balance"
-            return False, get_user_balance(user_id), "failed"
+            logger.error("OTP charge update matched no document for user %s despite balance=%s",
+                         user_id, latest_balance)
+            return False, latest_balance, "failed"
 
         snapshot = (updated_doc.get("data", {}).get("users", {})
                     .get(user_key, {}))

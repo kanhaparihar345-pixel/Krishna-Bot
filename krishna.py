@@ -13997,27 +13997,6 @@ async def background_sms_checker(
                         sender = firebase_message_sender(latest_val)
                         custom_app_name = user_custom_app_session.get(user_id)
 
-                        # BigCity reward/status texts must reach users even when
-                        # they do not contain an OTP in general sessions. A selected
-                        # custom app still applies its strict rules to every SMS.
-                        if ("team bigcity" in text_body.casefold()
-                                and not custom_app_name):
-                            notified = await deliver_session_sms_notification(
-                                context, user_id, active_obj, latest_key,
-                                latest_val, service_name="BigCity Reward")
-                            if not notified:
-                                logger.warning(
-                                    "BigCity SMS notification pending for user %s/device %s/message %s; cursor held for retry",
-                                    user_id, str(num_key)[:32], str(latest_key)[:32])
-                                return
-                            otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
-                            logger.info(
-                                "BigCity SMS notification delivered for user %s/device %s/message %s",
-                                user_id, str(num_key)[:32], str(latest_key)[:32])
-                            return
-
                         # Active sessions deliver every newly detected OTP;
                         # phone-number blocks are rechecked before delivery.
                         extracted_otp = None

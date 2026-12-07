@@ -8919,19 +8919,6 @@ async def check_device_ping(
     return round((time.monotonic() - start_time) * 1000, 2)
 
 
-async def check_assignment_device_ping(
-    session: aiohttp.ClientSession, item: Dict[str, Any]) -> Optional[float]:
-    """Validate reachability only at the moment a user requests a number."""
-    try:
-        latency = await check_device_ping(
-            session, str(item.get("url", "")), str(item.get("key", "")))
-    except Exception:
-        return None
-    if latency is None or latency == float("inf"):
-        return None
-    return latency
-
-
 async def fetch_json(session: aiohttp.ClientSession, url: str,
                      timeout_sec: int = 5,
                      source: str = "discovery.devices") -> Dict[str, Any]:
@@ -9012,13 +8999,21 @@ async def inspect_firebase_for_node(
     raw_ping_time = dev_val.get("pingTime") or dev_val.get("timestamp")
     ping_time_ms = _parse_firebase_ping_ms(raw_ping_time)
 
-    # Discovery must not discard a device just because its current heartbeat
-    # is stale/offline. The number is extracted and retained in the pool;
-    # live reachability is checked only when a user requests that number.
-    is_online = bool(is_status_true)
-    if ping_time_ms is not None and ping_time_ms > 0:
-        is_online = is_online and (time.time() * 1000 - ping_time_ms) < 300000
-    ping_latency = None
+    is_online = False
+    if is_status_true:
+        if ping_time_ms is not None and ping_time_ms > 0:
+            if (time.time() * 1000 - ping_time_ms) < 300000:
+                is_online = True
+        else:
+            is_online = True
+
+    if not is_online:
+        return scan_diagnostic("offline", False)
+    ping_latency = await check_device_ping(session, clean_url, dev_id)
+    if ping_latency == float("inf"):
+        return scan_diagnostic("offline", False)
+    if ping_latency is None:
+        return scan_diagnostic("ping_unavailable", True)
     extracted_num = None
     matched_operator = "Unknown"
     source_sender = "Firebase device field"
@@ -9195,7 +9190,7 @@ async def inspect_firebase_for_node(
     return {
         "url": clean_url,
         "key": dev_id.strip(),
-        "_scan_online": is_online,
+        "_scan_online": True,
         "_scan_reason": "eligible_30_plus",
         "_scan_eligible": True,
         "sim": extracted_num,
@@ -9663,6 +9658,10 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         if is_blocked_phone_number(node.get("sim")):
                             scan_stats["blocked_number_filtered"] += 1
+                            continue
+                        last_ping_ms = node.get("last_ping_ms")
+                        if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:
+                            scan_stats["stale_at_inspection"] += 1
                             continue
                         if node_identity not in seen_in_scan:
                             seen_in_scan.add(node_identity)
@@ -10159,16 +10158,18 @@ async def cached_node_health_loop_job(
             for task in pending_tasks:
                 task.cancel()
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+    confirmed_down = {
+        (server, str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
+        for server, item, latency in results
+        if latency == float("inf")
+    }
     locally_filtered = {
         (server, str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
         for server, item, _latency in results
         if device_matches_24h_text_filter(item)
         or is_blocked_phone_number(item.get("sim"))
     }
-    # Offline nodes stay in the discovery pool by design. Reachability is an
-    # assignment-time decision now, so Get Number can test the current ping
-    # instead of losing numbers during background cleanup.
-    remove_identities = locally_filtered
+    remove_identities = confirmed_down | locally_filtered
     if not remove_identities:
         return
 
@@ -10198,7 +10199,7 @@ async def cached_node_health_loop_job(
         return
     saved = await db_save_doc(col_servers, "cached_device_pool", updated_pool)
     if not saved:
-        logger.warning("Could not persist %s locally filtered device removals", removed_count)
+        logger.warning("Could not persist %s confirmed-down device removals", removed_count)
     else:
         removed_identities = {
             (str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
@@ -14409,22 +14410,6 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     if not server_pool:
         await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
         return
-    try:
-        assignment_session = await get_firebase_scan_session()
-        live_results = await asyncio.gather(*(
-            check_assignment_device_ping(assignment_session, item)
-            for item in server_pool
-        ), return_exceptions=True)
-        server_pool = [
-            item for item, latency in zip(server_pool, live_results)
-            if isinstance(latency, (int, float)) and latency != float("inf")
-        ]
-    except Exception as exc:
-        logger.warning("Live multiple-number check failed for user %s (%s)", user_id, type(exc).__name__)
-        server_pool = []
-    if not server_pool:
-        await safe_query_answer(query, "Abhi koi online number available nahi hai. Thodi der baad dobara try karein.", show_alert=True)
-        return
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
     await clear_user_previous_messages(
         context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id)
@@ -14591,7 +14576,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # Grid buttons carry the pool index for the exact number shown to the
         # user. Never replace an explicit grid selection with a random item.
         if 0 <= selected_idx < len(server_pool):
-            candidates = [server_pool[selected_idx]]
+            item = server_pool[selected_idx]
         else:
             try:
                 await safe_query_answer(query, fancy("That number is no longer available."), show_alert=True)
@@ -14600,44 +14585,22 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             return
     elif preserve_current:
         current_key = user_active_number.get(user_id, {}).get("key")
-        current_item = next((it for it in server_pool if it.get("key") == current_key), None)
-        if current_item is None:
+        item = next((it for it in server_pool if it.get("key") == current_key), None)
+        if item is None:
             try:
                 await safe_query_answer(query, fancy("That same number is no longer available."), show_alert=True)
             except Exception:
                 pass
             return
-        candidates = [current_item]
     else:
         unseen_items = [it for it in server_pool if it["key"] not in user_seen_devices[user_id]]
         if not unseen_items:
             user_seen_devices[user_id].clear()
-            unseen_items = list(server_pool)
-        # Try candidates in random order, but assign only one whose Firebase
-        # endpoint responds at the moment the user requests a number.
-        candidates = list(unseen_items)
-        random.shuffle(candidates)
-
-    item = None
-    try:
-        assignment_session = await get_firebase_scan_session()
-        for candidate in candidates:
-            if await check_assignment_device_ping(assignment_session, candidate) is not None:
-                item = candidate
-                break
-    except Exception as exc:
-        logger.warning("Live number check failed for user %s (%s)", user_id, type(exc).__name__)
-    if item is None:
-        message = (
-            "Yeh number abhi offline hai. Online number ke liye dobara try karein."
-            if selected_idx is not None or preserve_current
-            else "Abhi koi online number available nahi hai. Thodi der baad dobara try karein."
-        )
-        try:
-            await safe_query_answer(query, message, show_alert=True)
-        except Exception:
-            pass
-        return
+            unseen_items = server_pool
+        # Do not serve numbers in pool order. Keep each number seen once per
+        # user until the complete unseen pool is exhausted, then start a new
+        # randomized cycle.
+        item = random.choice(unseen_items)
     user_seen_devices[user_id].add(item["key"])
     idx = server_pool.index(item)
     user_active_index[user_id] = (srv_name, idx)

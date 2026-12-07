@@ -2917,6 +2917,64 @@ def first_unblocked_phone_number(message: Any) -> Optional[str]:
     return None
 
 
+def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict[str, Any]:
+    """Explain why a message would or would not produce a phone number."""
+    text = str(message or "")
+    target = exact_source_clean_number(raw_number)
+    patterns = (
+        ("operator label: Jio Number", r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Airtel Number", r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Vi/Vodafone/Idea Number", r'(?:Vi|VI|Vodafone|VODAFONE|Idea|IDEA)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: BSNL Number", r'(?:BSNL|bsnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: MTNL Number", r'(?:MTNL|mtnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Docomo/Tata Number", r'(?:Docomo|DOCOMO|Tata)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Reliance Number", r'(?:Reliance|RELIANCE)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Telenor Number", r'(?:Telenor|TELENOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Uninor Number", r'(?:Uninor|UNINOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("operator label: Videocon Number", r'(?:Videocon|VIDEOCON)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("generic Hindi number label", r'(?:नंबर|नम्बर)\s*[:-]\s*([6-9][0-9]{9})', 0),
+        ("mobile/contact label", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*(\+?91[-\s]?[6-9][0-9]{9})', re.IGNORECASE),
+        ("mobile/contact label without country code", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
+        ("generic Number label", r'Number\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
+        ("registered number label", r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9][0-9]{9})', re.IGNORECASE),
+        ("+91 mobile pattern", r'(\+91[-\s]?[6-9][0-9]{9})', 0),
+        ("91 mobile pattern", r'(?:\b91)([6-9][0-9]{9})\b', 0),
+        ("standalone 10-digit mobile pattern", r'(?:^|\s|:)([6-9][0-9]{9})(?:\s|$|\.)', 0),
+    )
+    matches = []
+    for label, pattern, flags in patterns:
+        match = re.search(pattern, text, flags)
+        if not match or not match.group(1):
+            continue
+        raw_match = match.group(1)
+        cleaned = exact_source_clean_number(raw_match)
+        matches.append({
+            "rule": label, "raw": raw_match, "number": cleaned,
+            "blocked": bool(cleaned and is_blocked_phone_number(cleaned)),
+        })
+    first_match = matches[0] if matches else None
+    extracted = first_unblocked_phone_number(text)
+    reasons = []
+    if is_loan_account_number_message(text):
+        reasons.append("loan account number safeguard")
+    if is_sender_blocked(sender):
+        reasons.append("sender is blocked")
+    if is_message_keyword_blocked(text):
+        reasons.append("message contains a blocked keyword")
+    if first_match and first_match["blocked"]:
+        reasons.append("matched phone is in the blocked-number list")
+    if not matches:
+        reasons.append("no supported phone extraction pattern matched")
+    return {
+        "target": target, "sender": str(sender or ""),
+        "network": panel_network_from_sms(text, sender),
+        "sender_verified_operator": is_verified_operator_sender(sender),
+        "body_marker": has_number_extraction_message_marker(text),
+        "matches": matches, "extracted": extracted,
+        "reasons": reasons, "message": text,
+    }
+
+
 def firebase_message_sender(message: Any) -> str:
     """Read sender identity across the Firebase SMS schema variants."""
     if not isinstance(message, dict):
@@ -8331,6 +8389,95 @@ async def check_firebase_command(
         await status_msg.edit_text(report, parse_mode="Markdown")
     except Exception:
         pass
+
+
+def _number_check_sources(target: str) -> List[Dict[str, Any]]:
+    """Collect cached source SMS records associated with a normalized number."""
+    sources = []
+    seen = set()
+    pools = list(cached_servers_pool.items())
+    for server_name, pool in pools:
+        for item in pool if isinstance(pool, list) else []:
+            if not isinstance(item, dict):
+                continue
+            item_number = exact_source_clean_number(item.get("sim"))
+            source_number = exact_source_clean_number(
+                item.get("source_message", ""))
+            if target not in {item_number, source_number}:
+                continue
+            identity = (str(item.get("url", "")), str(item.get("key", "")))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            sources.append({
+                "server": str(server_name), "key": str(item.get("key", "")),
+                "url": str(item.get("url", "")),
+                "sender": item.get("source_sender", item.get("last_message_sender", "")),
+                "message": item.get("source_message", item.get("last_message", "")),
+            })
+    return sources[:10]
+
+
+def _build_number_extraction_check_report(raw_number: str) -> str:
+    target = exact_source_clean_number(raw_number)
+    if not target:
+        return ("❌ <b>Invalid number format.</b> Send a 10-digit Indian mobile "
+                "number starting with 6–9, optionally with +91.")
+    sources = _number_check_sources(target)
+    lines = [
+        "🔎 <b>Number Extraction Checker</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"📱 <b>Input:</b> <code>{html.escape(str(raw_number))}</code>",
+        f"✅ <b>Normalized:</b> <code>{target}</code>",
+    ]
+    if not sources:
+        lines.extend([
+            "⚠️ <b>Source SMS not found in the current cached pool.</b>",
+            "Use <code>/lookup " + target + "</code> to locate the Firebase source, then run /check again after the scan refresh.",
+        ])
+        return "\n".join(lines)
+    for index, source in enumerate(sources, 1):
+        analysis = explain_phone_extraction(
+            target, source.get("message", ""), source.get("sender", ""))
+        lines.extend([
+            f"\n<b>Source #{index}</b> · server <code>{html.escape(source['server'])}</code>",
+            f"🆔 Device: <code>{html.escape(source['key'])}</code>",
+            f"👤 Sender: <code>{html.escape(analysis['sender'] or 'N/A')}</code>",
+            f"📡 Sender operator match: <code>{html.escape(str(analysis['network'] or 'No'))}</code> · verified sender: <code>{'YES' if analysis['sender_verified_operator'] else 'NO'}</code>",
+            f"🏷 Number-source body marker: <code>{'YES' if analysis['body_marker'] else 'NO'}</code>",
+        ])
+        if analysis["matches"]:
+            for match in analysis["matches"][:5]:
+                status = "BLOCKED" if match["blocked"] else "candidate"
+                lines.append(
+                    f"🧩 Rule match: <code>{html.escape(match['rule'])}</code> → "
+                    f"<code>{html.escape(str(match['raw']))}</code> "
+                    f"(<code>{status}</code>)")
+        else:
+            lines.append("🧩 Rule match: <code>none</code>")
+        extracted = analysis.get("extracted")
+        lines.append(
+            f"🎯 Bot result: <code>{html.escape(str(extracted or 'NOT EXTRACTED'))}</code>")
+        if analysis["reasons"]:
+            lines.append("⚠️ Reasons: " + "; ".join(
+                html.escape(reason) for reason in analysis["reasons"]))
+        else:
+            lines.append("✅ No rejection rule matched; this source is extractable.")
+        body = re.sub(r"\s+", " ", str(analysis["message"] or "")).strip()
+        lines.append(f"💬 SMS: <code>{html.escape(body[:500])}</code>")
+    return "\n".join(lines)
+
+
+async def check_number_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "Usage: <code>/check 9876543210</code>", parse_mode="HTML")
+        return
+    report = _build_number_extraction_check_report(" ".join(context.args)[:64])
+    await update.message.reply_text(report, parse_mode="HTML")
 
 
 async def perform_deep_firebase_scan() -> str:
@@ -21875,6 +22022,7 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             BotCommand("bal", "Check your balance & refs"),
             BotCommand("ping", "Check bot latency and uptime"),
             BotCommand("status", "View system diagnostics (Admin)"),
+            BotCommand("check", "Explain number extraction reason (Admin)"),
             BotCommand("check_firebase", "Check Firebase database (Admin)"),
             BotCommand("loockup", "Find a number's Firebase SMS source (Admin)"),
             BotCommand("recoverdeposit", "Recover a provider-verified deposit by UTR"),
@@ -22459,6 +22607,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("bal", balance_command))
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("check", check_number_command))
     app.add_handler(CommandHandler("check_firebase", check_firebase_command))
     app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
     app.add_handler(CommandHandler("lookup", admin_lookup_command))

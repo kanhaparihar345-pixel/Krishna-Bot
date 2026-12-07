@@ -10426,7 +10426,6 @@ async def live_ticker_background_job(
     try:
         async with ticker_lock:
             current_time = time.time()
-            session = await get_http_session()
 
             async def process_user_ticker(user_id, msg_id):
                 if not can_use_paid_service(user_id):
@@ -10488,34 +10487,19 @@ async def live_ticker_background_job(
                             reply_markup=multiple_keyboard, parse_mode="HTML")
                     except Exception as exc:
                         logger.warning(
-                            "Live timer dashboard edit failed for user %s (%s)",
-                            user_id, type(exc).__name__)
+                            "Live timer dashboard edit failed for user %s (%s: %s)",
+                            user_id, type(exc).__name__, str(exc)[:300])
                     return
                 if user_id in user_active_number and user_id in user_session_expiry:
                     if current_time > user_session_expiry[user_id]:
                         return
 
                     active_obj = user_active_number[user_id]
-                    num_key = active_obj["key"]
-                    url = active_obj.get("url")
 
                     dynamic_last_seen = active_obj.get("last_seen", "N/A")
                     ist = timezone(timedelta(hours=5, minutes=30))
                     today_ist = datetime.now(ist).date().isoformat()
                     limit_message_ms = active_obj.get("daily_sms_limit_message_ms")
-                    if url and only_user_id is None:
-                        # Dashboard refresh is background-only. Give Firebase
-                        # slow-but-valid responses more room, then let the
-                        # failed-feed cooldown prevent repeated timeout storms.
-                        msgs = await fetch_firebase_messages(
-                            session, f"{url}/messages/{num_key}.json", timeout=1.5,
-                            source="dashboard.ticker")
-                        if msgs and isinstance(msgs, dict) and len(msgs) > 0:
-                            if user_id not in user_initial_msg_count:
-                                user_initial_msg_count[user_id] = len(msgs)
-                        if isinstance(msgs, (dict, list)) and len(msgs) > 0:
-                            limit_message_ms = latest_verified_sms_limit_timestamp_ms(msgs)
-                            active_obj["daily_sms_limit_message_ms"] = limit_message_ms
                     if limit_warning_is_suppressed(limit_message_ms):
                         user_active_number.pop(user_id, None)
                         user_active_index.pop(user_id, None)
@@ -10602,8 +10586,8 @@ async def live_ticker_background_job(
                         )
                     except Exception as exc:
                         logger.warning(
-                            "Live timer dashboard edit failed for user %s (%s)",
-                            user_id, type(exc).__name__)
+                            "Live timer dashboard edit failed for user %s (%s: %s)",
+                            user_id, type(exc).__name__, str(exc)[:300])
 
             ticker_items = list(user_active_dashboard_msg.items())
             if only_user_id is not None:
@@ -13659,6 +13643,11 @@ async def background_sms_checker(
                 log_sms_skip_once(
                     session_log_key, "feed", "firebase_response_not_a_message_object")
                 return
+            # Cache the verified latest quota warning on the active session.
+            # The one-second dashboard ticker consumes this snapshot instead
+            # of making its own Firebase request and stalling the live timer.
+            active_obj["daily_sms_limit_message_ms"] = (
+                latest_verified_sms_limit_timestamp_ms(msgs))
             if is_blocked_phone_number(active_obj.get("sim")):
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")

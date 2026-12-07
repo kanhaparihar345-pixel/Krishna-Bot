@@ -13784,11 +13784,22 @@ async def background_sms_checker(
                             str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
                             claim_session_key, cache_key)
                         if not claim_allowed:
+                            # Number reuse must not cause a new SMS to disappear.
+                            # Keep duplicate-number billing suppressed, but still
+                            # deliver the actual incoming SMS to this active session.
+                            notified = await deliver_session_sms_notification(
+                                context, user_id, active_obj, latest_key,
+                                latest_val, service_name=service_name)
+                            if not notified:
+                                logger.error(
+                                    "SMS not notified after duplicate-number claim: user=%s device=%s message=%s reason=previous_session_claim_and_fallback_DM_failed",
+                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                                return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            log_sms_skip_once(
-                                cache_key, latest_key,
-                                "otp_number_already_claimed_in_prior_session")
+                            logger.warning(
+                                "OTP SMS delivered as generic SMS without duplicate charge: user=%s device=%s message=%s reason=number_claimed_in_prior_session",
+                                user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
                         # Charge once per selected number session. All OTPs in

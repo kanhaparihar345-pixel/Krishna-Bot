@@ -10595,7 +10595,9 @@ async def live_ticker_background_job(
                 await run_bounded_work(
                     ticker_items, process_ticker_item,
                     DASHBOARD_TICKER_MAX_CONCURRENCY,
-                    on_error=lambda _item, _exc: None,
+                    on_error=lambda item, exc: logger.warning(
+                        "Live ticker failed for user %s (%s)",
+                        item[0], type(exc).__name__),
                 )
             finally:
                 metrics_telemetry["dashboard_ticker_active_workers"] = 0
@@ -10603,26 +10605,6 @@ async def live_ticker_background_job(
         raise
     except Exception as e:
         log_error_metric(f"Ticker Loop Error: {e}")
-
-
-async def live_ticker_scheduler_job(
-    context: ContextTypes.DEFAULT_TYPE) -> None:
-    cancelled = False
-    try:
-        await live_ticker_background_job(context)
-    except asyncio.CancelledError:
-        cancelled = True
-        raise
-    finally:
-        if (not cancelled and not application_stopping
-                and getattr(context, "job_queue", None)):
-            context.job_queue.run_once(
-                live_ticker_scheduler_job,
-                when=1.0,
-                name="live_ticker_background_job",
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 60},
-            )
 
 
 async def continuous_sms_loop_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -21902,10 +21884,11 @@ async def post_init(application: ApplicationBuilder) -> None:
     job_queue = application.job_queue
     if job_queue:
         automatic_scan_job_queue = job_queue
-        # Start the dashboard timer independently of startup/bootstrap work.
-        job_queue.run_once(
-            live_ticker_scheduler_job,
-            when=1.0,
+        # Keep a persistent ticker independent of startup/bootstrap work.
+        job_queue.run_repeating(
+            live_ticker_background_job,
+            interval=1.0,
+            first=1.0,
             name="live_ticker_background_job",
             job_kwargs={"max_instances": 1, "coalesce": True,
                         "misfire_grace_time": 60},

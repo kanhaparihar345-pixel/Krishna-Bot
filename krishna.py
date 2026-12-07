@@ -14064,24 +14064,14 @@ async def background_sms_checker(
                             )
 
                         if not extracted_otp:
-                            # Every new SMS in an active session should reach
-                            # the user, including service/status messages that
-                            # do not contain an extractable OTP. Keep the feed
-                            # cursor pending if Telegram cannot deliver it so
-                            # the same message is retried on the next poll.
-                            notified = await deliver_session_sms_notification(
-                                context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name)
-                            if not notified:
-                                logger.warning(
-                                    "SMS notification pending for user %s/device %s/message %s; cursor held for retry",
-                                    user_id, str(num_key)[:32], str(latest_key)[:32])
-                                return
+                            # Only messages containing an OTP are user-visible
+                            # notifications. Advance the cursor for ordinary
+                            # SMS so the same non-OTP message is not revisited.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
                             logger.info(
-                                "Non-OTP SMS notification delivered for user %s/device %s/message %s",
+                                "Non-OTP SMS skipped for user %s/device %s/message %s",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
@@ -14278,13 +14268,18 @@ async def background_sms_checker(
                         # Charge only after both destinations have confirmed the
                         # OTP message, using the same durable idempotency key.
                         try:
-                            charge_lock = otp_balance_charge_locks.get(user_id)
-                            if charge_lock is None:
-                                charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-                            async with charge_lock:
-                                live_charge_succeeded, charged_balance, charge_status = (
-                                    await deduct_otp_event_once_async(
-                                        user_id, session_charge_event_key))
+                            if cache_key in session_otp_deducted_keys:
+                                live_charge_succeeded = False
+                                charged_balance = get_user_balance(user_id)
+                                charge_status = "already_charged"
+                            else:
+                                charge_lock = otp_balance_charge_locks.get(user_id)
+                                if charge_lock is None:
+                                    charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
+                                async with charge_lock:
+                                    live_charge_succeeded, charged_balance, charge_status = (
+                                        await deduct_otp_event_once_async(
+                                            user_id, session_charge_event_key))
                             if charge_status in {
                                     "charged", "already_charged",
                                     "exempt_free_mode", "exempt_time_access"}:
@@ -14466,7 +14461,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         cache_key = f"{user_id}_{active['key']}"
         otp_session_started_ms[cache_key] = session_started_ms
         otp_processed_message_keys[cache_key] = set()
-        session_otp_deducted_keys.discard(f"multiple_{user_id}_{active['key']}")
+        session_otp_deducted_keys.discard(cache_key)
         otp_session_initial_keys[cache_key] = set()
         otp_session_initial_fingerprints[cache_key] = {}
         otp_session_baseline_pending.add(cache_key)

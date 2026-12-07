@@ -5891,7 +5891,7 @@ async def deduct_user_balance_async(
 
 
 async def deduct_otp_event_once_async(
-    user_id: int, event_key: str) -> tuple[bool, int]:
+    user_id: int, event_key: str) -> tuple[bool, int, str]:
     """Deduct two points once for an idempotency key (live path uses session key).
 
     The event marker and balance mutation share one atomic MongoDB update, so
@@ -5899,16 +5899,21 @@ async def deduct_otp_event_once_async(
     Return the exact post-update balance so OTP UI does not wait for a read-back.
     Users with free mode or active time access remain uncharged by design.
     """
-    if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
-        return False, get_user_balance(user_id)
+    if is_service_paused():
+        return False, get_user_balance(user_id), "failed"
+    if is_free_mode_active():
+        return False, get_user_balance(user_id), "exempt_free_mode"
+    if has_referral_time_access(user_id):
+        return False, get_user_balance(user_id), "exempt_time_access"
     charge_key = hashlib.sha256(str(event_key).encode("utf-8")).hexdigest()
     user_key = str(int(user_id))
     try:
-        await col_users.update_one(
-            {"_id": "referral_data"},
-            {"$setOnInsert": {"data": {"users": {}}}},
-            upsert=True,
-        )
+        # Ensure the durable user record exists without allowing a stale
+        # in-memory profile write to overwrite its authoritative balance.
+        if not isinstance(referral_data.get("users", {}).get(user_key), dict):
+            if not await persist_referral_user_entry(
+                    user_key, _ensure_user_record({"users": {}}, user_id)):
+                return False, get_user_balance(user_id), "failed"
         balance_path = f"$data.users.{user_key}.balance"
         current_expr = {"$convert": {
             "input": {"$ifNull": [balance_path, 0]},
@@ -5930,6 +5935,7 @@ async def deduct_otp_event_once_async(
         }
         updated_doc = await col_users.find_one_and_update(
             {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True},
+             f"data.users.{user_key}.balance": {"$gte": OTP_NUMBER_COST},
              f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key}},
             [{"$set": {
                 f"data.users.{user_key}.balance": new_balance_expr,
@@ -5953,7 +5959,19 @@ async def deduct_otp_event_once_async(
             logger.info(
                 "OTP session charge not applied for user %s (already charged or balance record missing)",
                 user_id)
-            return False, get_user_balance(user_id)
+            # A matching marker means this is a retry of an already charged
+            # session. Check it before balance: the first charge may have
+            # reduced a 2-point wallet to zero, while later OTPs in the same
+            # session remain intentionally free.
+            latest_record = (referral_data.get("users", {}).get(user_key, {})
+                             if isinstance(referral_data, dict) else {})
+            markers = latest_record.get("otp_charge_event_keys", []) if isinstance(latest_record, dict) else []
+            if charge_key in markers:
+                return False, get_user_balance(user_id), "already_charged"
+            latest_balance = await _refresh_one_user_balance_cache(user_id)
+            if latest_balance is not None and latest_balance < OTP_NUMBER_COST:
+                return False, latest_balance, "insufficient_balance"
+            return False, get_user_balance(user_id), "failed"
 
         snapshot = (updated_doc.get("data", {}).get("users", {})
                     .get(user_key, {}))
@@ -5971,10 +5989,10 @@ async def deduct_otp_event_once_async(
         except (TypeError, ValueError, OverflowError):
             balance_after = 0
         cached_record["balance"] = balance_after
-        return True, balance_after
+        return True, balance_after, "charged"
     except Exception:
         logger.exception("OTP session charge failed for user %s", user_id)
-        return False, get_user_balance(user_id)
+        return False, get_user_balance(user_id), "failed"
 
 
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
@@ -9423,9 +9441,19 @@ async def _execute_full_cumulative_scan_unlocked(
 
     async def scan_named_firebase_url(srv_name: str, url_clean: str):
         try:
-            result = await scan_single_firebase_url(url_clean)
+            # This deadline was previously configured but never enforced. A
+            # single slow Firebase root must not hold a scan slot forever.
+            result = await asyncio.wait_for(
+                scan_single_firebase_url(url_clean),
+                timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
+            )
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            return srv_name, (None, {
+                "url": url_clean, "outcome": "failed",
+                "reason": "database_scan_timeout",
+            })
         except Exception as exc:
             return srv_name, (None, {
                 "url": url_clean, "outcome": "exception",
@@ -9434,7 +9462,7 @@ async def _execute_full_cumulative_scan_unlocked(
         return srv_name, result
 
     seen_in_scan_by_server: Dict[str, set] = {}
-    url_tasks = []
+    scan_targets: List[tuple[str, str]] = []
     for srv_name, urls in servers_data.items():
         urls = urls if isinstance(urls, (list, tuple)) else []
         new_fresh_pool[srv_name] = []
@@ -9447,14 +9475,36 @@ async def _execute_full_cumulative_scan_unlocked(
             url_clean = raw_url.strip().rstrip("/")
             if (url_clean and
                     (url_subset is None or (str(srv_name), url_clean) in url_subset)):
-                url_tasks.append(asyncio.create_task(
-                    scan_named_firebase_url(srv_name, url_clean)))
+                scan_targets.append((str(srv_name), url_clean))
+
+    # Keep task count bounded as well as network concurrency bounded. The old
+    # implementation created one waiting task per URL, which made 1-2k URL
+    # imports retain thousands of closures and delayed cancellation/cleanup.
+    scan_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+    for target in scan_targets:
+        scan_queue.put_nowait(target)
+    result_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    async def scan_url_worker() -> None:
+        while True:
+            try:
+                srv_name, url_clean = scan_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                await result_queue.put(
+                    await scan_named_firebase_url(srv_name, url_clean))
+            finally:
+                scan_queue.task_done()
+
+    url_tasks = [asyncio.create_task(scan_url_worker()) for _ in range(
+        min(scan_worker_limit, len(scan_targets)))]
 
     try:
-        for completed_task in asyncio.as_completed(url_tasks):
+        for _ in range(len(scan_targets)):
             processed_urls += 1
             try:
-                srv_name, res = await completed_task
+                srv_name, res = await result_queue.get()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -14032,9 +14082,21 @@ async def background_sms_checker(
                             if charge_lock is None:
                                 charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
                             async with charge_lock:
-                                live_charge_succeeded, balance_after_otp = (
+                                live_charge_succeeded, balance_after_otp, charge_status = (
                                     await deduct_otp_event_once_async(
                                         user_id, session_charge_event_key))
+                            charge_allowed = charge_status in {
+                                "charged", "already_charged", "exempt_free_mode",
+                                "exempt_time_access",
+                            }
+                            if not charge_allowed:
+                                logger.error(
+                                    "OTP held before delivery for user %s: charge_status=%s",
+                                    user_id, charge_status)
+                                if new_number_claim:
+                                    await release_user_otp_number_claim(
+                                        user_id, str(active_obj.get("sim", "")), claim_event_key)
+                                return
                             if live_charge_succeeded:
                                 # Reconciliation can repair this marker after a
                                 # restart; do not wait for this non-critical write
@@ -14051,6 +14113,10 @@ async def background_sms_checker(
                                 "OTP detected but balance deduction failed for user %s/message %s (%s)",
                                 user_id, str(latest_key)[:32], type(debit_exc).__name__)
                             balance_after_otp = get_user_balance(user_id)
+                            if new_number_claim:
+                                await release_user_otp_number_claim(
+                                    user_id, str(active_obj.get("sim", "")), claim_event_key)
+                            return
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:

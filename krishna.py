@@ -5828,6 +5828,7 @@ async def _refresh_one_user_balance_cache(user_id: int) -> Optional[int]:
 async def deduct_user_balance_async(
     user_id: int, cost_override: Optional[int] = None,
     require_sufficient_balance: bool = False,
+    charge_event_key: Optional[str] = None,
 ) -> bool:
     """Atomically charge a balance event, optionally requiring full funds."""
     if is_service_paused() or is_free_mode_active() or has_referral_time_access(user_id):
@@ -5855,12 +5856,19 @@ async def deduct_user_balance_async(
             "note": "Per-number OTP charge",
             "at": time.time(),
         }
+        marker_path = f"$data.users.{user_key}.otp_charge_event_keys"
+        marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
         charge_filter = {
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
         }
         if require_sufficient_balance:
-            charge_filter[f"data.users.{user_key}.balance"] = {"$gte": cost}
+            charge_filter["$expr"] = {"$gte": [current_expr, cost]}
+        charge_hash = None
+        if charge_event_key:
+            charge_hash = hashlib.sha256(str(charge_event_key).encode("utf-8")).hexdigest()
+            charge_filter[f"data.users.{user_key}.otp_charge_event_keys"] = {
+                "$ne": charge_hash}
         result = await col_users.update_one(
             charge_filter,
             [{"$set": {
@@ -5872,6 +5880,10 @@ async def deduct_user_balance_async(
                         "input": {"$ifNull": [f"$data.users.{user_key}.otp_charged_number_count", 0]},
                         "to": "long", "onError": 0, "onNull": 0,
                     }}, 1]},
+                **({
+                    f"data.users.{user_key}.otp_charge_event_keys": {"$slice": [
+                        {"$concatArrays": [marker_expr, [charge_hash]]}, -1000]},
+                } if charge_hash else {}),
             }}],
         )
         if getattr(result, "acknowledged", True) is False or getattr(result, "matched_count", 0) == 0:
@@ -5895,7 +5907,7 @@ async def deduct_otp_event_once_async(
     Users with free mode or active time access remain uncharged by design.
     """
     if is_service_paused():
-        return False, get_user_balance(user_id), "failed"
+        return False, get_user_balance(user_id), "service_paused"
     if is_free_mode_active():
         return False, get_user_balance(user_id), "exempt_free_mode"
     if has_referral_time_access(user_id):
@@ -5908,7 +5920,7 @@ async def deduct_otp_event_once_async(
         if not isinstance(referral_data.get("users", {}).get(user_key), dict):
             if not await persist_referral_user_entry(
                     user_key, _ensure_user_record({"users": {}}, user_id)):
-                return False, get_user_balance(user_id), "failed"
+                return False, get_user_balance(user_id), "user_record_persist_failed"
         balance_path = f"$data.users.{user_key}.balance"
         current_expr = {"$convert": {
             "input": {"$ifNull": [balance_path, 0]},
@@ -5996,9 +6008,16 @@ async def deduct_otp_event_once_async(
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
                                user_id, latest_balance, OTP_NUMBER_COST)
                 return False, latest_balance, "insufficient_balance"
-            logger.error("OTP charge update matched no document for user %s despite balance=%s",
+            logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
-            return False, latest_balance, "failed"
+            fallback_charged = await deduct_user_balance_async(
+                user_id, OTP_NUMBER_COST, require_sufficient_balance=True,
+                charge_event_key=event_key)
+            if fallback_charged:
+                refreshed_balance = await _refresh_one_user_balance_cache(user_id)
+                return True, (refreshed_balance if refreshed_balance is not None
+                              else max(0, latest_balance - OTP_NUMBER_COST)), "charged"
+            return False, latest_balance, "balance_update_conflict"
 
         latest_doc = await col_users.find_one(
             {"_id": "referral_data"},
@@ -6022,9 +6041,10 @@ async def deduct_otp_event_once_async(
             balance_after = 0
         cached_record["balance"] = balance_after
         return True, balance_after, "charged"
-    except Exception:
-        logger.exception("OTP session charge failed for user %s", user_id)
-        return False, get_user_balance(user_id), "failed"
+    except Exception as charge_exc:
+        logger.exception("OTP session charge failed for user %s (%s)",
+                         user_id, type(charge_exc).__name__)
+        return False, get_user_balance(user_id), "charge_exception"
 
 
 async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:

@@ -7852,17 +7852,12 @@ async def firebasestatus_command(
         "🟡 PAUSED (scan in progress)" if health_paused else
         f"🟢 ON ({NODE_HEALTH_CHECK_CONCURRENCY} workers; 10s loop)"
     )
-    continuous_job_scheduled = bool(
-        automatic_scan_job_queue
-        and automatic_scan_job_queue.get_jobs_by_name(
-            "continuous_firebase_discovery"))
     next_scan_text = (
         datetime.fromtimestamp(
             automatic_scan_next_run_at,
             timezone(timedelta(hours=5, minutes=30)),
         ).strftime("%d-%b-%Y %I:%M:%S %p IST")
         if isinstance(automatic_scan_next_run_at, (int, float))
-        else "continuously running" if continuous_job_scheduled
         else "not scheduled"
     )
 
@@ -9923,20 +9918,6 @@ def schedule_next_automatic_scan(delay_seconds: Optional[float] = None) -> None:
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 120},
     )
-
-
-async def continuous_firebase_scan_watchdog_job(
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    """Keep the 24/7 discovery job armed after an unexpected job exit."""
-    if application_stopping:
-        return
-    job_queue = context.job_queue
-    if job_queue is None:
-        return
-    if not job_queue.get_jobs_by_name("continuous_firebase_discovery"):
-        logger.warning("Continuous Firebase scan job missing; re-arming it")
-        schedule_next_automatic_scan(delay_seconds=0.5)
 
 
 def snapshot_cached_numbers_by_server() -> Dict[str, set[str]]:
@@ -22236,14 +22217,6 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         name="continuous_firebase_discovery",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 120},
-    )
-    job_queue.run_repeating(
-        continuous_firebase_scan_watchdog_job,
-        interval=30.0,
-        first=30.0,
-        name="continuous_firebase_scan_watchdog",
-        job_kwargs={"max_instances": 1, "coalesce": True,
-                    "misfire_grace_time": 60},
     )
     job_queue.run_once(
         event_loop_lag_probe_scheduler_job,

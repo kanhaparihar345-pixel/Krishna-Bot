@@ -8513,15 +8513,6 @@ def _build_number_extraction_check_report(raw_number: str) -> str:
             f"📡 Sender operator match: <code>{html.escape(str(analysis['network'] or 'No'))}</code> · verified sender: <code>{'YES' if analysis['sender_verified_operator'] else 'NO'}</code>",
             f"🏷 Number-source body marker: <code>{'YES' if analysis['body_marker'] else 'NO'}</code>",
         ])
-        if analysis["matches"]:
-            for match in analysis["matches"][:5]:
-                status = "BLOCKED" if match["blocked"] else "candidate"
-                lines.append(
-                    f"🧩 Rule match: <code>{html.escape(match['rule'])}</code> → "
-                    f"<code>{html.escape(str(match['raw']))}</code> "
-                    f"(<code>{status}</code>)")
-        else:
-            lines.append("🧩 Rule match: <code>none</code>")
         extracted = analysis.get("extracted")
         lines.append(
             f"🎯 Bot result: <code>{html.escape(str(extracted or 'NOT EXTRACTED'))}</code>")

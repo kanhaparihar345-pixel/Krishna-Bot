@@ -14119,15 +14119,10 @@ async def background_sms_checker(
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
 
-                        # OTP detection must take precedence over the admin-side
-                        # ignored-SMS list. The list is intended for noisy status
-                        # messages, but an OTP body can contain one of those words
-                        # (for example "code", "verify", or a provider label).
-                        # Classify first so an automatically ignored keyword never
-                        # makes a real OTP disappear before delivery.
-                        otp_detected = bool(
-                            extracted_otp or message_has_otp_code(text_body))
-                        if is_sms_keyword_ignored(text_body) and not otp_detected:
+                        # The admin ignored-SMS list is an explicit hard deny:
+                        # matching messages get no DM, no alert, and no OTP
+                        # points charge even when the body also contains a code.
+                        if is_sms_keyword_ignored(text_body):
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
@@ -14135,6 +14130,9 @@ async def background_sms_checker(
                                 cache_key, latest_key,
                                 "matched_admin_ignored_sms_keyword")
                             return
+
+                        otp_detected = bool(
+                            extracted_otp or message_has_otp_code(text_body))
 
                         if message_has_otp_code(text_body):
                             active_obj["last_otp_ms"] = (

@@ -4218,10 +4218,10 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
         if (is_sim_replacement_request_message(item.get("source_message"))
                 or is_sim_replacement_request_message(item.get("last_message"))):
             continue
-        # Number extraction already validates an operator sender or an allowed
-        # number-message marker. Do not apply a second sender-only gate here:
-        # legacy cached nodes and marker-based valid numbers otherwise remain
-        # stuck in "cached but filtered" despite having a valid extracted SIM.
+        # Number extraction is sender-only. A number found in a message body is
+        # never sufficient when the SMS sender is not a verified operator.
+        if not is_verified_operator_sender(item.get("source_sender", "")):
+            continue
         if is_message_keyword_blocked(item.get("source_message", "")):
             continue
         eligible.append(item)
@@ -9127,6 +9127,8 @@ async def inspect_firebase_for_node(
         scanned_messages.append(m_val)
         sender = firebase_message_sender(m_val)
         text = firebase_message_text(m_val)
+        if not is_verified_operator_sender(sender):
+            continue
         if is_sim_replacement_request_message(text):
             logger.info(
                 "Filtered Firebase node %s: SIM/eSIM replacement request found in SMS history",

@@ -268,7 +268,8 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
-# Recent Last Seen nodes (<48 hours old) are excluded from the number pool.
+# Stale nodes whose Last Message/Last Seen is at least 48 hours old are
+# excluded from the number pool.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep the interval deliberately
 # conservative: a failed/slow Firebase feed must not create a tight retry loop
@@ -3872,13 +3873,13 @@ def is_recent_timestamp_ms(timestamp_ms: Any, now_ms: Optional[float] = None) ->
     return -300_000 <= age_ms <= 24 * 60 * 60 * 1000
 
 
-def last_seen_is_under_48_hours(item: Any, now_ms: Optional[float] = None) -> bool:
-    """Return True when a cached node's Last Seen is newer than 48 hours."""
+def last_seen_is_over_48_hours(item: Any, now_ms: Optional[float] = None) -> bool:
+    """Return True when a cached node's last message/seen is at least 48h old."""
     if not isinstance(item, dict):
         return False
     raw_timestamp = (
-        item.get("last_otp_ms") or item.get("last_seen")
-        or item.get("last_message_timestamp_ms")
+        item.get("last_message_timestamp_ms") or item.get("last_otp_ms")
+        or item.get("last_seen")
     )
     try:
         stamp = float(raw_timestamp)
@@ -3887,7 +3888,7 @@ def last_seen_is_under_48_hours(item: Any, now_ms: Optional[float] = None) -> bo
     if stamp is None:
         return False
     current = now_ms if now_ms is not None else time.time() * 1000
-    return current - stamp < FIREBASE_LAST_SEEN_MIN_AGE_MS
+    return current - stamp >= FIREBASE_LAST_SEEN_MIN_AGE_MS
 
 
 def latest_verified_sms_limit_timestamp_ms(messages: Any) -> Optional[float]:
@@ -9796,7 +9797,7 @@ async def _execute_full_cumulative_scan_unlocked(
                     for item in new_fresh_pool.get(server, []):
                         if device_matches_24h_text_filter(item):
                             continue
-                        if last_seen_is_under_48_hours(item):
+                        if last_seen_is_over_48_hours(item):
                             continue
                         if is_blocked_phone_number(item.get("sim")):
                             continue
@@ -9812,7 +9813,7 @@ async def _execute_full_cumulative_scan_unlocked(
                     updated_pool[server] = [
                         item for item in by_identity.values()
                         if (not device_matches_24h_text_filter(item)
-                            and not last_seen_is_under_48_hours(item)
+                            and not last_seen_is_over_48_hours(item)
                             and not is_blocked_phone_number(item.get("sim")))
                     ]
 

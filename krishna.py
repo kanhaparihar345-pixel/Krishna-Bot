@@ -271,13 +271,12 @@ FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
 # Stale nodes whose Last Message/Last Seen is at least 48 hours old are
 # excluded from the number pool.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
-# Poll only after the previous cycle completes. Keep the interval deliberately
-# conservative: a failed/slow Firebase feed must not create a tight retry loop
-# that floods logs, consumes HTTP slots, and starves Telegram updates.
+# Poll only after the previous cycle completes. Keep a short gap between
+# completed cycles while the single-cycle lock prevents overlapping requests.
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
-    "OTP_POLL_INTERVAL_SECONDS", 10.0, 1.0, 60.0)
+    "OTP_POLL_INTERVAL_SECONDS", 0.25, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
-    "OTP_POLL_CACHE_TTL_SECONDS", 8.0, 0.0, 60.0)
+    "OTP_POLL_CACHE_TTL_SECONDS", 0.60, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # Poll the complete active-device feed. A fixed recent-window limit can silently

@@ -8659,11 +8659,13 @@ async def perform_deep_firebase_scan() -> str:
         f"🚫 <b>Filtered: Admin 24H Text Rules:</b> <code>{admin_filtered}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
         f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
+        f"🕒 <b>Filtered: Last Message/OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
         f"📵 <b>Online but Number Not Extracted:</b> <code>{no_number}</code>\n\n"
         f"🧹 <b>24-hour text-filter devices by rule</b>\n{text_filter_lines}\n\n"
-        f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle scan; 3 slow workers; one report per cycle</code>\n"
+        f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle scan; "
+        f"{int(scan_telemetry_status.get('active_scan_workers', 0) or 0)} workers; one report per cycle</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -9361,7 +9363,7 @@ async def _execute_full_cumulative_scan_unlocked(
         "history_unavailable": 0,
         "history_transient_failed": 0, "blocked_number_filtered": 0,
         "repeated_spam_no_otp": 0,
-        "stale_at_inspection": 0,
+        "stale_at_inspection": 0, "stale_last_seen_48h": 0,
     }
     number_review_snapshot = empty_owner_scan_review(source="completed_scan")
     scan_telemetry_status["text_filter_rule_counts"] = {}
@@ -9723,6 +9725,9 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         if is_blocked_phone_number(node.get("sim")):
                             scan_stats["blocked_number_filtered"] += 1
+                            continue
+                        if last_seen_is_over_48_hours(node):
+                            scan_stats["stale_last_seen_48h"] += 1
                             continue
                         last_ping_ms = node.get("last_ping_ms")
                         if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:

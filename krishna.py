@@ -590,7 +590,9 @@ broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
 # DM delivery is the critical path. Alert-channel delivery is isolated because
 # a slow/degraded alert group must not fill the user DM queue.
 otp_dm_send_semaphore = asyncio.Semaphore(32)
-otp_alert_send_semaphore = asyncio.Semaphore(1)
+# Alert sends remain bounded, but must not serialize every user's DM behind a
+# single slow group request during a busy OTP poll cycle.
+otp_alert_send_semaphore = asyncio.Semaphore(4)
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -3680,38 +3682,28 @@ async def deliver_otp_notifications(
     if not state.get("dm", False):
         pending.append(("user DM", "dm", _send_otp_destination(
             bot, user_id, private_text)))
-
-    if pending:
-        result = await pending[0][2]
-        if isinstance(result, BaseException):
-            log_error_metric(
-                f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
-            logger.warning(
-                "SMS/OTP not notified: user DM failed for user %s/message %s (%s: %s)",
-                user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                type(result).__name__, str(result)[:240])
-        else:
-            state["dm"] = True
-            if isinstance(result, int):
-                user_sent_msg_ids.setdefault(user_id, []).append(result)
-
-    # The alert channel is part of the notification contract. Previously it was
-    # fire-and-forget, so task cancellation or a Telegram error could silently
-    # lose the only visible alert while the Firebase cursor advanced. Await it
-    # and keep only the failed destination pending for the next poll.
     if not state.get("alert", False):
-        result = await _send_otp_destination(
+        pending.append(("alert channel", "alert", _send_otp_destination(
             bot, alert_chat_id, group_text, reply_markup,
-            semaphore=otp_alert_send_semaphore)
-        if isinstance(result, BaseException):
-            log_error_metric(
-                f"OTP alert channel delivery failed ({type(result).__name__})")
-            logger.warning(
-                "OTP alert channel delivery failed for user %s/message %s (%s)",
-                user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                type(result).__name__)
-        else:
-            state["alert"] = True
+            semaphore=otp_alert_send_semaphore)))
+
+    # Send both destinations concurrently. Each destination remains awaited and
+    # idempotently tracked, but a slow alert request no longer delays the DM.
+    if pending:
+        results = await asyncio.gather(
+            *(entry[2] for entry in pending), return_exceptions=True)
+        for (label, destination, _), result in zip(pending, results):
+            if isinstance(result, BaseException):
+                log_error_metric(
+                    f"OTP {label} delivery failed ({type(result).__name__}: {str(result)[:240]})")
+                logger.warning(
+                    "OTP %s delivery failed for user %s/message %s (%s)",
+                    label, user_id, delivery_key.rsplit(":", 1)[-1][:32],
+                    type(result).__name__)
+                continue
+            state[destination] = True
+            if destination == "dm" and isinstance(result, int):
+                user_sent_msg_ids.setdefault(user_id, []).append(result)
 
     # Advance the Firebase cursor only after both the user's DM and the alert
     # channel have been confirmed. A failed channel is retried without sending

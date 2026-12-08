@@ -1198,6 +1198,64 @@ async def get_user_available_device_pool(user_id: int, server: str) -> List[Dict
     return available
 
 
+def _active_session_number_owners() -> Dict[str, int]:
+    """Return every number currently displayed in an open user session."""
+    owners: Dict[str, int] = {}
+    for owner_id, active in user_active_number.items():
+        if isinstance(active, dict):
+            number = exact_source_clean_number(active.get("sim"))
+            if number:
+                owners[number] = int(owner_id)
+    for owner_id, items in user_multiple_numbers.items():
+        for active in items or []:
+            if isinstance(active, dict):
+                number = exact_source_clean_number(active.get("sim"))
+                if number:
+                    owners[number] = int(owner_id)
+    return owners
+
+
+async def reserve_session_devices(
+    user_id: int, items: List[Dict[str, Any]],
+    allow_existing_session: bool = False,
+) -> tuple[bool, str]:
+    """Atomically reject a second user/session or any occupied number."""
+    keys = [str(item.get("key", "")) for item in items
+            if isinstance(item, dict) and item.get("key")]
+    numbers = [exact_source_clean_number(item.get("sim")) for item in items
+               if isinstance(item, dict)]
+    if len(keys) != len(items) or len(numbers) != len(items) or len(set(keys)) != len(keys):
+        return False, "invalid_number"
+    async with session_allocation_lock:
+        has_existing = bool(user_active_number.get(user_id)
+                            or user_multiple_numbers.get(user_id))
+        if has_existing and not allow_existing_session:
+            return False, "user_session_active"
+        owners = _active_session_number_owners()
+        for number in numbers:
+            owner = owners.get(number)
+            if owner is not None and owner != int(user_id):
+                return False, "number_in_use"
+        return True, "ok"
+
+
+async def get_unreserved_session_devices(
+    user_id: int, items: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    async with session_allocation_lock:
+        owners = _active_session_number_owners()
+        return [item for item in items
+                if isinstance(item, dict)
+                and (owners.get(exact_source_clean_number(item.get("sim")))
+                     in (None, int(user_id)))]
+
+
+def session_allocation_message(reason: str) -> str:
+    if reason == "user_session_active":
+        return "Aapka ek session already open hai. Pehle usko close karke hi naya session khol sakte hain."
+    return "No number found this time. Sabhi available numbers abhi kisi aur session mein use ho rahe hain."
+
+
 async def claim_user_otp_number(
     user_id: int, number: str, event_key: str, received_at: str,
     session_key: str, session_cache_key: str,
@@ -2171,6 +2229,11 @@ NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
+# Session allocation is process-local and deliberately checked before any
+# baseline/network await. The caller installs the selected rows immediately
+# after this lock returns, so concurrent callback handlers cannot get the same
+# number or open a second mode for the same user.
+session_allocation_lock = asyncio.Lock()
 # Multiple-number sessions are intentionally smaller for regular users to keep
 # OTP polling and Firebase load predictable. Premium/admin users retain the
 # larger 10-number option.
@@ -14484,11 +14547,17 @@ async def background_sms_checker(
 
 
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
-                                          srv_name: str) -> None:
+                                          srv_name: str,
+                                          allow_existing_session: bool = False) -> None:
     """Start a bounded multi-number session whose devices are all OTP-polled."""
     if not can_use_paid_service(user_id):
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
+        return
+    if ((user_active_number.get(user_id) or user_multiple_numbers.get(user_id))
+            and not allow_existing_session):
+        await safe_query_answer(
+            query, session_allocation_message("user_session_active"), show_alert=True)
         return
     zero_balance_notified_users.discard(user_id)
 
@@ -14517,13 +14586,23 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT if is_premium(user_id)
         else MULTIPLE_NUMBER_MODE_LIMIT
     )
-    unseen_items = [item for item in server_pool
+    unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
+    unseen_items = [item for item in unreserved_pool
                     if item.get("key") not in user_seen_devices[user_id]]
     if len(unseen_items) < multiple_number_limit:
         user_seen_devices[user_id].clear()
-        unseen_items = list(server_pool)
-    selected_items = random.sample(
-        unseen_items, min(multiple_number_limit, len(unseen_items)))
+        unseen_items = list(unreserved_pool)
+    if len(unseen_items) < multiple_number_limit:
+        await safe_query_answer(
+            query, session_allocation_message("number_in_use"), show_alert=True)
+        return
+    selected_items = random.sample(unseen_items, multiple_number_limit)
+    allocation_ok, allocation_reason = await reserve_session_devices(
+        user_id, selected_items, allow_existing_session=allow_existing_session)
+    if not allocation_ok:
+        await safe_query_answer(
+            query, session_allocation_message(allocation_reason), show_alert=True)
+        return
     user_seen_devices[user_id].update(item.get("key") for item in selected_items)
     user_multiple_numbers[user_id] = []
     multiple_numbers = user_multiple_numbers[user_id]
@@ -14622,7 +14701,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                                 idx: int, return_to_grid: bool = False, page_idx: int = 0,
                                 preserve_current: bool = False,
                                 selected_idx: Optional[int] = None,
-                                context: Any = None) -> None:
+                                context: Any = None,
+                                allow_existing_session: bool = False) -> None:
     session_request_started_ms = time.time() * 1000
     previous_active_for_selection = user_active_number.get(user_id, {})
     if not can_use_paid_service(user_id):
@@ -14630,7 +14710,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         await safe_edit_message_html(query, lock_text, lock_markup)
         return
 
-    if not preserve_current:
+    if (not preserve_current and not allow_existing_session
+            and (user_active_number.get(user_id)
+                 or user_multiple_numbers.get(user_id))):
+        await safe_query_answer(
+            query, session_allocation_message("user_session_active"), show_alert=True)
+        return
+
+    if not preserve_current and not allow_existing_session:
         user_active_number.pop(user_id, None)
         user_session_expiry.pop(user_id, None)
         zero_balance_notified_users.discard(user_id)
@@ -14647,7 +14734,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
             return
     if not server_pool:
-        await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+        await safe_query_answer(query, "No number found this time.", show_alert=True)
         return
 
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
@@ -14685,14 +14772,26 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                 pass
             return
     else:
-        unseen_items = [it for it in server_pool if it["key"] not in user_seen_devices[user_id]]
+        unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
+        if not unreserved_pool:
+            await safe_query_answer(
+                query, session_allocation_message("number_in_use"), show_alert=True)
+            return
+        unseen_items = [it for it in unreserved_pool if it["key"] not in user_seen_devices[user_id]]
         if not unseen_items:
             user_seen_devices[user_id].clear()
-            unseen_items = server_pool
+            unseen_items = unreserved_pool
         # Do not serve numbers in pool order. Keep each number seen once per
         # user until the complete unseen pool is exhausted, then start a new
         # randomized cycle.
         item = random.choice(unseen_items)
+    if not preserve_current:
+        allocation_ok, allocation_reason = await reserve_session_devices(
+            user_id, [item], allow_existing_session=allow_existing_session)
+        if not allocation_ok:
+            await safe_query_answer(
+                query, session_allocation_message(allocation_reason), show_alert=True)
+            return
     user_seen_devices[user_id].add(item["key"])
     idx = server_pool.index(item)
     user_active_index[user_id] = (srv_name, idx)
@@ -14721,6 +14820,17 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         otp_session_started_ms.setdefault(otp_cache_key, session_started_ms)
         otp_processed_message_keys.setdefault(otp_cache_key, set())
     new_otp_baseline = not preserve_current
+    if not preserve_current:
+        # Install ownership before the baseline request yields to the event
+        # loop; another callback now sees this number as occupied.
+        user_active_number[user_id] = {
+            "key": item["key"], "url": item["url"], "sim": item["sim"],
+            "battery": item.get("battery", "N/A"),
+            "last_seen": item.get("last_seen", "N/A"),
+            "last_message": item.get("last_message", ""),
+            "last_message_sender": item.get("last_message_sender", ""),
+            "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
+            "last_otp_ms": item.get("last_otp_ms")}
     if new_otp_baseline:
         otp_session_initial_keys[otp_cache_key] = set()
         otp_session_initial_fingerprints[otp_cache_key] = {}
@@ -21727,7 +21837,8 @@ async def button_handler(
             return
         srv_name = user_active_server_name.get(user_id)
         if srv_name:
-            await show_multiple_numbers_dashboard(query, user_id, srv_name)
+            await show_multiple_numbers_dashboard(
+                query, user_id, srv_name, allow_existing_session=True)
         return
 
     elif data == "next_dev":
@@ -21747,7 +21858,7 @@ async def button_handler(
                 await show_device_dashboard(
                     query, user_id, srv_name, 0,
                     return_to_grid=is_grid_mode, page_idx=g_page,
-                    context=context)
+                    context=context, allow_existing_session=True)
                 return
 
     elif data == "refresh":

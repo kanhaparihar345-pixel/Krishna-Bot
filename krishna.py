@@ -3289,6 +3289,35 @@ def order_firebase_messages_latest_first(messages: Any) -> List[Dict[str, Any]]:
     return [value for _, _, value in ranked]
 
 
+def latest_valid_firebase_message_metadata(
+    messages: Any, now_ms: Optional[float] = None,
+) -> tuple:
+    """Return the newest non-future message timestamp/body/sender in history."""
+    if isinstance(messages, dict):
+        values = messages.values()
+    elif isinstance(messages, list):
+        values = messages
+    else:
+        values = ()
+    current_ms = now_ms if now_ms is not None else time.time() * 1000
+    newest = (None, "", "")
+    for entry in values:
+        if not isinstance(entry, dict):
+            continue
+        raw_timestamp = (
+            entry.get("dateTime") or entry.get("date") or entry.get("timestamp")
+        )
+        timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
+        if timestamp_ms is None or timestamp_ms > current_ms + 5 * 60 * 1000:
+            continue
+        if newest[0] is None or timestamp_ms > newest[0]:
+            newest = (
+                timestamp_ms, firebase_message_text(entry),
+                firebase_message_sender(entry),
+            )
+    return newest
+
+
 async def has_repeated_non_otp_spam_in_24h(
     messages: Any, now_ms: Optional[float] = None,
     min_count: int = REPEATED_NON_OTP_SPAM_MIN_COUNT,
@@ -9126,9 +9155,14 @@ async def inspect_firebase_for_node(
     ordered_messages = scanned_messages
 
     latest_msg_timestamp = "N/A"
-    latest_msg_timestamp_ms = None
-    latest_msg_body = ""
-    latest_msg_sender = ""
+    latest_msg_timestamp_ms, latest_msg_body, latest_msg_sender = (
+        latest_valid_firebase_message_metadata(msgs_data)
+    )
+    if latest_msg_timestamp_ms is not None:
+        latest_msg_timestamp = datetime.fromtimestamp(
+            latest_msg_timestamp_ms / 1000.0,
+            tz=timezone(timedelta(hours=5, minutes=30)),
+        ).strftime("%Y-%m-%d %H:%M:%S")
     latest_otp_timestamp_ms = None
     latest_otp_timestamp = None
     text_filter_rules = _configured_24h_text_rules()

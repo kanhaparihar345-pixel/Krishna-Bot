@@ -3903,21 +3903,24 @@ def is_recent_timestamp_ms(timestamp_ms: Any, now_ms: Optional[float] = None) ->
 
 
 def last_seen_is_over_48_hours(item: Any, now_ms: Optional[float] = None) -> bool:
-    """Return True when a cached node's last message/seen is at least 48h old."""
+    """Return True when Last Message or Last OTP is at least 48h old."""
     if not isinstance(item, dict):
         return False
-    raw_timestamp = (
-        item.get("last_message_timestamp_ms") or item.get("last_otp_ms")
-        or item.get("last_seen")
-    )
-    try:
-        stamp = float(raw_timestamp)
-    except (TypeError, ValueError):
-        stamp = _parse_sms_timestamp_ms(raw_timestamp)
-    if stamp is None:
-        return False
     current = now_ms if now_ms is not None else time.time() * 1000
-    return current - stamp >= FIREBASE_LAST_SEEN_MIN_AGE_MS
+    for raw_timestamp in (
+        item.get("last_message_timestamp_ms"),
+        item.get("last_otp_ms"),
+        item.get("last_seen"),
+    ):
+        if raw_timestamp in (None, "", "N/A"):
+            continue
+        try:
+            stamp = float(raw_timestamp)
+        except (TypeError, ValueError):
+            stamp = _parse_sms_timestamp_ms(raw_timestamp)
+        if stamp is not None and current - stamp >= FIREBASE_LAST_SEEN_MIN_AGE_MS:
+            return True
+    return False
 
 
 def latest_verified_sms_limit_timestamp_ms(messages: Any) -> Optional[float]:
@@ -4207,6 +4210,8 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
     now = time.time()
     for item in pool:
         if not isinstance(item, dict):
+            continue
+        if last_seen_is_over_48_hours(item):
             continue
         if is_blocked_phone_number(item.get("sim")):
             continue

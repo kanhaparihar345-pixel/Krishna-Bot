@@ -4218,9 +4218,11 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
         if (is_sim_replacement_request_message(item.get("source_message"))
                 or is_sim_replacement_request_message(item.get("last_message"))):
             continue
-        # Number extraction is sender-only. A number found in a message body is
-        # never sufficient when the SMS sender is not a verified operator.
-        if not is_verified_operator_sender(item.get("source_sender", "")):
+        # Normally extraction is sender-verified; explicit trusted number-source
+        # markers remain a deliberate fallback for feeds with generic senders.
+        if (not is_verified_operator_sender(item.get("source_sender", ""))
+                and not has_number_extraction_message_marker(
+                    item.get("source_message", ""))):
             continue
         if is_message_keyword_blocked(item.get("source_message", "")):
             continue
@@ -9127,7 +9129,8 @@ async def inspect_firebase_for_node(
         scanned_messages.append(m_val)
         sender = firebase_message_sender(m_val)
         text = firebase_message_text(m_val)
-        if not is_verified_operator_sender(sender):
+        if (not is_verified_operator_sender(sender)
+                and not has_number_extraction_message_marker(text)):
             continue
         if is_sim_replacement_request_message(text):
             logger.info(

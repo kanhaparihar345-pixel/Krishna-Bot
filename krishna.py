@@ -14108,13 +14108,17 @@ async def background_sms_checker(
                             if matched and extracted_otp:
                                 service_name = custom_app_name
                             else:
-                                # Custom rules may be incomplete or sender IDs
-                                # may vary. Never let a valid OTP fall back to
-                                # raw SMS delivery just because the app rule did
-                                # not match; retain the app name for display and
-                                # use the safe generic OTP parser as a fallback.
-                                extracted_otp = extract_otp_from_message(text_body)
-                                service_name = custom_app_name
+                                # A custom-app session is rule-scoped: an OTP
+                                # that does not match its configured keyword,
+                                # sender, or format must never be delivered by
+                                # the generic OTP parser.
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    f"custom_app_rule_no_match:{custom_app_name}")
+                                return
                         else:
                             extracted_otp = extract_otp_from_message(text_body)
 

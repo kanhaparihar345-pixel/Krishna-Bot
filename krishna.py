@@ -14493,6 +14493,7 @@ async def background_sms_checker(
                         extracted_otp = None
                         service_name = "General"
                         matched = False
+                        keyword_match_without_otp = False
 
                         if custom_app_name:
                             app_info = custom_apps_data.get(custom_app_name)
@@ -14510,8 +14511,19 @@ async def background_sms_checker(
                                     extracted_otp = rule_otp
                                     matched = True
                                     break
+                                # App keyword rules can intentionally notify on
+                                # matching SMS even when no OTP is present.
+                                # This flag is used only by the custom App OTP
+                                # session; normal Get Number sessions remain OTP-only.
+                                if (isinstance(entry, dict)
+                                        and str(entry.get("type", "format") or "format").strip().casefold()
+                                        in {"keyword", "match"}
+                                        and str(entry.get("value", "") or "").strip().casefold()
+                                        in text_body.casefold()):
+                                    keyword_match_without_otp = True
+                                    matched = True
 
-                            if matched and extracted_otp:
+                            if matched:
                                 service_name = custom_app_name
                             else:
                                 # A custom-app session is rule-scoped: an OTP
@@ -14557,9 +14569,29 @@ async def background_sms_checker(
                             )
 
                         if not extracted_otp:
+                            if keyword_match_without_otp and custom_app_name:
+                                # Keyword-only App OTP notifications are plain
+                                # SMS delivery: no OTP charge and, importantly,
+                                # no new number claim/allocation.
+                                notified = await deliver_session_sms_notification(
+                                    context, user_id, active_obj, latest_key,
+                                    latest_val, service_name=service_name)
+                                if not notified:
+                                    logger.warning(
+                                        "App keyword notification pending for user %s/device %s/message %s; cursor held for retry",
+                                        user_id, str(num_key)[:32], str(latest_key)[:32])
+                                    return
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                logger.info(
+                                    "Custom App keyword SMS notified without OTP/claim for user %s/device %s/message %s",
+                                    user_id, str(num_key)[:32], str(latest_key)[:32])
+                                return
+
                             # Only messages containing an OTP are user-visible
-                            # notifications. Advance the cursor for ordinary
-                            # SMS so the same non-OTP message is not revisited.
+                            # notifications outside the keyword-only App OTP
+                            # exception above. Advance the cursor for ordinary SMS.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token

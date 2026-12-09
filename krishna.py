@@ -8951,11 +8951,8 @@ async def perform_deep_firebase_scan() -> str:
     history_unavailable = int(stats.get("history_unavailable", 0))
     history_transient_failed = int(stats.get("history_transient_failed", 0))
     eligible_30_plus = int(stats.get("eligible_30_plus", 0))
-    recent_24h = int(stats.get("recent_24h", 0))
-    outside_24h = int(stats.get("outside_24h", 0))
     sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
-    admin_filtered = int(stats.get("admin_filtered", 0))
     available_pool = int(stats.get("available_user_pool", recent_numbers))
     status_accounted = active_devices + offline_devices
     status_gap = max(0, total_devices - status_accounted)
@@ -8965,12 +8962,6 @@ async def perform_deep_firebase_scan() -> str:
         f"• <b>{html.escape(server)}</b>: <code>{count}</code> available"
         for server, count in sorted(available_by_server.items())
     ) or "• No server pool currently available"
-    text_filter_counts = scan_telemetry_status.get("text_filter_rule_counts", {})
-    text_filter_lines = "\n".join(
-        f"• <code>{html.escape(str(rule))}</code>: "
-        f"<code>{int(text_filter_counts.get(str(rule).casefold(), 0) or 0)}</code> devices"
-        for rule in _configured_24h_text_rules()
-    ) or "• No configured 24-hour text rules"
     return (
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -8986,22 +8977,17 @@ async def perform_deep_firebase_scan() -> str:
         f"📉 <b>Discovered but not in current cache:</b> <code>{discovered_not_cached}</code>\n"
         f"<i>Online + offline = discovered snapshot; filter counters below can overlap.</i>\n\n"
         f"🖥 <b>Available Numbers by Server</b>\n{server_available_lines}\n\n"
-        f"🧮 <b>Eligibility &amp; filter details</b>\n"
-        f"📉 <b>Minimum-message filter:</b> <code>Disabled</code>\n"
+        f"🧮 <b>Eligibility &amp; active filters</b>\n"
         f"⚠️ <b>History Missing/Unavailable:</b> <code>{history_unavailable}</code>\n"
         f"⚠️ <b>History Transiently Failed (old cache kept if available):</b> <code>{history_transient_failed}</code>\n"
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
-        f"⏱ <b>Activity within Last 24 Hours (info only):</b> <code>{recent_24h}</code>\n"
-        f"🕒 <b>Older than 24 Hours (also valid):</b> <code>{outside_24h}</code>\n"
         f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
-        f"🚫 <b>Filtered: Admin 24H Text Rules:</b> <code>{admin_filtered}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
         f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
         f"🕒 <b>Filtered: Last Message/OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
         f"📵 <b>Online but Number Not Extracted:</b> <code>{no_number}</code>\n\n"
-        f"🧹 <b>24-hour text-filter devices by rule</b>\n{text_filter_lines}\n\n"
         f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle scan; "
         f"{int(scan_telemetry_status.get('active_scan_workers', 0) or 0)} workers; one report per cycle</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"

@@ -604,9 +604,10 @@ broadcast_resume_event = asyncio.Event()
 broadcast_resume_event.set()
 broadcast_job_state: Optional[Dict[str, Any]] = None
 broadcast_task: Optional[asyncio.Task] = None
-# Reserve most of Telegram's shared send capacity for OTPs and user commands.
+# Use Telegram's safe bulk-send ceiling while leaving a small headroom for
+# OTP alerts and interactive user commands. RetryAfter is still handled per send.
 BROADCAST_SENDS_PER_SECOND = _bounded_env_int(
-    "BROADCAST_SENDS_PER_SECOND", 15, 1, 15)
+    "BROADCAST_SENDS_PER_SECOND", 25, 1, 30)
 BROADCAST_MIN_SEND_INTERVAL_SECONDS = 1.0 / BROADCAST_SENDS_PER_SECOND
 
 
@@ -10524,7 +10525,8 @@ async def cached_node_health_loop_job(
     # Normal automatic scans intentionally run beside these bounded health
     # probes. Only Fast Scan sets fast_scan_active, so startup, automatic, and
     # normal manual scans continue alongside health checks safely.
-    if application_stopping or fast_scan_active or is_service_paused():
+    if (application_stopping or fast_scan_active or is_service_paused()
+            or broadcast_active):
         return
     await refresh_number_watch_requests(context.bot)
     # Keep health checks active during ordinary live discovery. The pool lock
@@ -10566,6 +10568,11 @@ async def cached_node_health_loop_job(
             for task in pending_tasks:
                 task.cancel()
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+    # A broadcast may start while the bounded ping batch is in flight. Do not
+    # mutate the cached pool after the pause point; the next health cycle will
+    # re-check it after the broadcast has drained.
+    if broadcast_active:
+        return
     confirmed_down = {
         (server, str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
         for server, item, latency in results

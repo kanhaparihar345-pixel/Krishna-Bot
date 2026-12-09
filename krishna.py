@@ -361,15 +361,16 @@ PANEL_SMS_NETWORK_PATTERNS = (
 )
 
 # Some valid number messages do not come from a recognizable operator sender.
-# Treat these explicit message-body markers as eligible number sources too.
-NUMBER_EXTRACTION_MESSAGE_MARKERS = (
-    r"\ba\s*/\s*c\b",
-    r"\bairtel\s+warning\b",
-    r"\bspam\b",
-    r"\buser\b",
-    r"\bir[\s-]*cris\b",
-    r"\byour\s+number\b",
-    r"\byour\s+jio\s+number\b",
+# These defaults are persisted and can be managed from the admin panel.
+DEFAULT_NUMBER_EXTRACTION_KEYWORDS = (
+    "A/C",
+    "Airtel Warning",
+    "SPAM",
+    "User",
+    "IR-CRIS",
+    "Your Number",
+    "Your Jio Number",
+    "Your Account",
 )
 
 EXCLUDED_SENDERS = [
@@ -1404,6 +1405,7 @@ blocked_sms_patterns: List[str] = []
 blocked_senders: List[str] = []
 blocked_sms_keywords: List[str] = []
 ignored_sms_keywords: List[str] = []
+number_extraction_keywords: List[str] = list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)
 number_report_lock = asyncio.Lock()
 support_tickets: Dict[str, Any] = {}
 number_watch_requests: Dict[str, Any] = {}
@@ -1980,7 +1982,7 @@ def is_payment_flow_callback(data: str) -> bool:
 async def load_all_from_mongodb():
     global servers_data, admin_users, premium_users, referral_data, bot_settings
     global required_channels, required_groups, join_requests_cache, gift_codes_data
-    global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, support_tickets, upi_settings, deposit_requests
+    global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords, support_tickets, upi_settings, deposit_requests
     global custom_apps_data, app_requests_data, user_otps_count, blocked_phone_numbers
     global blocked_user_ids
     global official_pinned_apps
@@ -1991,7 +1993,7 @@ async def load_all_from_mongodb():
      required_channels, required_groups, join_requests_cache, gift_codes_data,
      blocked_sms_patterns, support_tickets, upi_settings, deposit_requests,
      custom_apps_data, app_requests_data, raw_otps, saved_official_pins,
-     blocked_senders, blocked_sms_keywords, ignored_sms_keywords,
+     blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords,
      saved_blocked_phone_numbers, saved_blocked_user_ids, saved_pool,
      saved_scan_state) = await asyncio.gather(
         db_load_doc(col_servers, "servers_config", {"Server 1": []}),
@@ -2014,6 +2016,7 @@ async def load_all_from_mongodb():
         db_load_doc(col_blocked_senders, "blocked_senders", []),
         db_load_doc(col_blocked_keywords, "blocked_sms_keywords", []),
         db_load_doc(col_ignored_sms_keywords, "ignored_sms_keywords", []),
+        db_load_doc(col_settings, "number_extraction_keywords", list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)),
         db_load_doc(col_settings, "blocked_phone_numbers", []),
         db_load_doc(col_settings, "blocked_user_ids", []),
         db_load_doc(col_servers, "cached_device_pool", None),
@@ -2099,6 +2102,12 @@ async def load_all_from_mongodb():
         blocked_sms_keywords = []
     if not isinstance(ignored_sms_keywords, list):
         ignored_sms_keywords = []
+    if not isinstance(number_extraction_keywords, list):
+        number_extraction_keywords = list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)
+    number_extraction_keywords = [
+        str(keyword).strip()[:100] for keyword in number_extraction_keywords
+        if str(keyword).strip()
+    ]
     if not isinstance(saved_blocked_phone_numbers, list):
         saved_blocked_phone_numbers = []
     blocked_phone_numbers = {
@@ -3119,11 +3128,22 @@ def panel_network_from_sms(message: Any, sender: Any) -> Optional[str]:
     return None
 
 
+def _normalize_number_extraction_keyword(value: Any) -> str:
+    """Normalize a user-managed marker for safe, case-insensitive phrase matching."""
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
 def has_number_extraction_message_marker(message: Any) -> bool:
-    """Whether an SMS body explicitly identifies itself as a number source."""
-    text = str(message or "")
-    return any(re.search(pattern, text, re.IGNORECASE)
-               for pattern in NUMBER_EXTRACTION_MESSAGE_MARKERS)
+    """Whether an SMS body contains an admin-configured number-source marker."""
+    normalized_text = _normalize_number_extraction_keyword(message)
+    if not normalized_text:
+        return False
+    padded_text = f" {normalized_text} "
+    return any(
+        (normalized := _normalize_number_extraction_keyword(keyword))
+        and f" {normalized} " in padded_text
+        for keyword in number_extraction_keywords
+    )
 
 
 def is_message_keyword_blocked(message: Any) -> bool:
@@ -4479,6 +4499,30 @@ async def render_sender_keyword_blocklist(query: Any) -> None:
         btn_fancy(title_case("Add Blocked Message Keyword")), callback_data="admin_add_blocked_keyword")])
     keyboard.append([InlineKeyboardButton(
         btn_fancy(title_case("Add Ignore SMS Keyword")), callback_data="admin_add_ignored_sms_keyword")])
+    keyboard.append([InlineKeyboardButton(
+        btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
+    await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
+
+
+async def render_number_extractor(query: Any) -> None:
+    """Render admin-managed number extraction keywords."""
+    text = (
+        "🔢 <b>Number Extractor</b>\n\n"
+        "इन keywords/phrases वाले SMS से plain mobile number extract किया जाएगा. "
+        "Matching case-insensitive है.\n\n"
+    )
+    keyboard = []
+    if number_extraction_keywords:
+        for idx, keyword in enumerate(number_extraction_keywords):
+            text += f"{idx + 1}. <code>{html.escape(str(keyword))}</code>\n"
+            keyboard.append([InlineKeyboardButton(
+                btn_fancy(f"Remove keyword #{idx + 1}"),
+                callback_data=f"del_number_extraction_keyword_{idx}")])
+    else:
+        text += "<i>कोई keyword configured नहीं है.</i>\n"
+    keyboard.append([InlineKeyboardButton(
+        btn_fancy(title_case("Add Number Extraction Keyword")),
+        callback_data="admin_add_number_extraction_keyword")])
     keyboard.append([InlineKeyboardButton(
         btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
@@ -7819,6 +7863,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Manage Groups")), callback_data="admin_manage_groups")],
         [InlineKeyboardButton(btn_fancy(title_case("24H Text Filter")), callback_data="admin_sms_blocklist")],
         [InlineKeyboardButton(btn_fancy(title_case("Blocklist / Ignore Keywords")), callback_data="admin_sender_blocklist")],
+        [InlineKeyboardButton(btn_fancy(title_case("Number Extractor")), callback_data="admin_number_extractor")],
         [InlineKeyboardButton(
             btn_fancy(title_case(
                 f"Repeat Spam Filter: {'ON' if bot_settings.get('repeated_non_otp_spam_filter_enabled', True) else 'OFF'}")),
@@ -13016,6 +13061,32 @@ async def handle_incoming_text_or_file(
                     user_search_state[user_id] = None
                     await update.message.reply_text(
                         "⚠️ Keyword invalid hai ya pehle se blocklist mein maujood hai.")
+                return
+            elif state == "waiting_add_number_extraction_keyword":
+                keyword = update.message.text.strip()[:100]
+                key_norm = _normalize_number_extraction_keyword(keyword)
+                if key_norm and not any(
+                        _normalize_number_extraction_keyword(item) == key_norm
+                        for item in number_extraction_keywords):
+                    number_extraction_keywords.append(keyword)
+                    async with json_lock:
+                        await db_save_doc(
+                            col_settings, "number_extraction_keywords",
+                            number_extraction_keywords)
+                    await update.message.reply_text(
+                        f"✅ Number extraction keyword <code>{html.escape(keyword)}</code> add हो गया.",
+                        parse_mode="HTML")
+                    user_search_state[user_id] = None
+                    if not manual_scan_pending and not rescan_lock.locked():
+                        manual_scan_pending = True
+                        scan_msg = await update.message.reply_text(
+                            "🔄 Firebase pool को नए extraction keyword के साथ refresh कर रहा हूँ…")
+                        asyncio.create_task(run_manual_scan_and_report(
+                            context.bot, user_id, scan_msg.message_id))
+                else:
+                    user_search_state[user_id] = None
+                    await update.message.reply_text(
+                        "⚠️ Keyword invalid है या पहले से मौजूद है.")
                 return
             elif state == "waiting_add_ignored_sms_keyword":
                 keyword = update.message.text.strip()[:100]
@@ -20975,6 +21046,26 @@ async def button_handler(
             return
         await render_sender_keyword_blocklist(query)
 
+    elif data == "admin_number_extractor":
+        if not is_admin(user_id):
+            return
+        await render_number_extractor(query)
+
+    elif data == "admin_add_number_extraction_keyword":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_add_number_extraction_keyword"
+        keyboard = [[InlineKeyboardButton(
+            btn_fancy(title_case("Number Extractor")),
+            callback_data="admin_number_extractor")]]
+        await safe_edit_message_html(
+            query,
+            "🔢 <b>Number extraction keyword add करें</b>\n\n"
+            "वह exact word या phrase भेजें जो number वाले SMS में आता है, "
+            "जैसे <code>Your Account</code>.",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
+
     elif data == "admin_add_blocked_sender":
         if not is_admin(user_id):
             return
@@ -21027,6 +21118,26 @@ async def button_handler(
                     await db_save_doc(col_blocked_senders, "blocked_senders", blocked_senders)
                 await safe_query_answer(query, "Blocked sender removed.", show_alert=True)
                 await render_sender_keyword_blocklist(query)
+                if not manual_scan_pending and not rescan_lock.locked():
+                    manual_scan_pending = True
+                    asyncio.create_task(run_manual_scan_and_report(
+                        context.bot, user_id, query.message.message_id))
+        except Exception:
+            pass
+
+    elif data.startswith("del_number_extraction_keyword_"):
+        if not is_admin(user_id):
+            return
+        try:
+            idx = int(data.removeprefix("del_number_extraction_keyword_"))
+            if 0 <= idx < len(number_extraction_keywords):
+                number_extraction_keywords.pop(idx)
+                async with json_lock:
+                    await db_save_doc(
+                        col_settings, "number_extraction_keywords",
+                        number_extraction_keywords)
+                await safe_query_answer(query, "Number extraction keyword removed.", show_alert=True)
+                await render_number_extractor(query)
                 if not manual_scan_pending and not rescan_lock.locked():
                     manual_scan_pending = True
                     asyncio.create_task(run_manual_scan_and_report(

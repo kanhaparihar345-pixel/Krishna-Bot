@@ -5909,15 +5909,17 @@ async def _refresh_referral_data_after_otp_charge() -> None:
                        type(exc).__name__)
 
 
-async def _refresh_one_user_balance_cache(user_id: int) -> Optional[int]:
+async def _refresh_one_user_balance_cache(
+    user_id: int, refresh_access_state: bool = False,
+) -> Optional[int]:
     """Read one authoritative wallet snapshot without replacing referral state."""
     global referral_data
     user_key = str(int(user_id))
     try:
-        latest_doc = await col_users.find_one(
-            {"_id": "referral_data"},
-            {f"data.users.{user_key}": 1},
-        )
+        projection = {f"data.users.{user_key}": 1}
+        if refresh_access_state:
+            projection["data.payment_ledger"] = 1
+        latest_doc = await col_users.find_one({"_id": "referral_data"}, projection)
         latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
         latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
         latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
@@ -5926,8 +5928,15 @@ async def _refresh_one_user_balance_cache(user_id: int) -> Optional[int]:
         balance = max(0, int(latest_record.get("balance", 0) or 0))
         cached_record = _ensure_user_record(referral_data, user_id)
         cached_record["balance"] = balance
+        if "referral_access_until" in latest_record:
+            cached_record["referral_access_until"] = latest_record.get(
+                "referral_access_until")
         if isinstance(latest_record.get("balance_ledger"), list):
             cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
+        if refresh_access_state:
+            latest_ledger = latest_data.get("payment_ledger", {})
+            if isinstance(latest_ledger, dict):
+                referral_data["payment_ledger"] = copy.deepcopy(latest_ledger)
         return balance
     except (TypeError, ValueError, OverflowError):
         return None
@@ -7842,7 +7851,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # keeps a lightweight in-memory user cache. Refresh the wallet before
     # rendering /start so a successful payment is visible immediately even if
     # another handler/process performed the credit.
-    await _refresh_one_user_balance_cache(user_id)
+    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
     users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:

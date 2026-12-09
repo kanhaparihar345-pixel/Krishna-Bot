@@ -277,7 +277,7 @@ OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
     "OTP_POLL_INTERVAL_SECONDS", 0.25, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.60, 0.0, 60.0)
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = 2.5
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
@@ -9230,7 +9230,7 @@ async def fetch_poll_cycle_message_snapshot(session, target_url, cycle_tasks):
         task = asyncio.create_task(fetch_firebase_messages(
             session, poll_url,
             timeout=OTP_POLL_REQUEST_TIMEOUT_SECONDS,
-            source="otp.poller", retries=1,
+            source="otp.poller", retries=0,
             cache_ttl_seconds=OTP_POLL_CACHE_TTL_SECONDS,
         ))
         cycle_tasks[poll_url] = task

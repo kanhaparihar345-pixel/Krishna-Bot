@@ -1406,6 +1406,7 @@ blocked_senders: List[str] = []
 blocked_sms_keywords: List[str] = []
 ignored_sms_keywords: List[str] = []
 number_extraction_keywords: List[str] = list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)
+blocked_firebase_urls: List[str] = []
 number_report_lock = asyncio.Lock()
 support_tickets: Dict[str, Any] = {}
 number_watch_requests: Dict[str, Any] = {}
@@ -1982,7 +1983,7 @@ def is_payment_flow_callback(data: str) -> bool:
 async def load_all_from_mongodb():
     global servers_data, admin_users, premium_users, referral_data, bot_settings
     global required_channels, required_groups, join_requests_cache, gift_codes_data
-    global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords, support_tickets, upi_settings, deposit_requests
+    global blocked_sms_patterns, blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords, blocked_firebase_urls, support_tickets, upi_settings, deposit_requests
     global custom_apps_data, app_requests_data, user_otps_count, blocked_phone_numbers
     global blocked_user_ids
     global official_pinned_apps
@@ -1994,7 +1995,7 @@ async def load_all_from_mongodb():
      blocked_sms_patterns, support_tickets, upi_settings, deposit_requests,
      custom_apps_data, app_requests_data, raw_otps, saved_official_pins,
      blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords,
-     saved_blocked_phone_numbers, saved_blocked_user_ids, saved_pool,
+     blocked_firebase_urls, saved_blocked_phone_numbers, saved_blocked_user_ids, saved_pool,
      saved_scan_state) = await asyncio.gather(
         db_load_doc(col_servers, "servers_config", {"Server 1": []}),
         db_load_doc(col_settings, "admin_users", [OWNER_ID]),
@@ -2017,6 +2018,7 @@ async def load_all_from_mongodb():
         db_load_doc(col_blocked_keywords, "blocked_sms_keywords", []),
         db_load_doc(col_ignored_sms_keywords, "ignored_sms_keywords", []),
         db_load_doc(col_settings, "number_extraction_keywords", list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)),
+        db_load_doc(col_settings, "blocked_firebase_urls", []),
         db_load_doc(col_settings, "blocked_phone_numbers", []),
         db_load_doc(col_settings, "blocked_user_ids", []),
         db_load_doc(col_servers, "cached_device_pool", None),
@@ -2108,6 +2110,11 @@ async def load_all_from_mongodb():
         str(keyword).strip()[:100] for keyword in number_extraction_keywords
         if str(keyword).strip()
     ]
+    if not isinstance(blocked_firebase_urls, list):
+        blocked_firebase_urls = []
+    blocked_firebase_urls = list(dict.fromkeys(
+        normalized for raw_url in blocked_firebase_urls
+        if (normalized := normalize_firebase_database_url(raw_url))))
     if not isinstance(saved_blocked_phone_numbers, list):
         saved_blocked_phone_numbers = []
     blocked_phone_numbers = {
@@ -2423,6 +2430,11 @@ def firebase_url_export_summary(result: Dict[str, int]) -> str:
     return summary
 
 
+def is_firebase_url_blocked(raw_url: Any) -> bool:
+    normalized = normalize_firebase_database_url(raw_url)
+    return bool(normalized and normalized in set(blocked_firebase_urls))
+
+
 async def import_firebase_urls(server_name: str, candidates: List[str],
                               invalid_entries: Optional[List[str]] = None) -> Dict[str, Any]:
     """Validate, normalize, and add unique Firebase URLs to one server."""
@@ -2457,6 +2469,9 @@ async def import_firebase_urls(server_name: str, candidates: List[str],
             if not normalized:
                 result["invalid"] += 1
                 result["invalid_items"].append(raw_url)
+            elif normalized in set(blocked_firebase_urls):
+                result["invalid"] += 1
+                result["invalid_items"].append(f"{raw_url} (blocked Firebase)")
             elif normalized in existing:
                 result["duplicates"] += 1
             else:
@@ -2469,6 +2484,67 @@ async def import_firebase_urls(server_name: str, candidates: List[str],
             result["save_failed"] = 1
             result["added"] = 0
     return result
+
+
+async def block_firebase_url(raw_url: str) -> Dict[str, Any]:
+    """Persist a Firebase block and remove it from config and cached pool."""
+    global blocked_firebase_urls
+    normalized = normalize_firebase_database_url(raw_url)
+    result = {"status": "invalid" if not normalized else "blocked", "url": normalized,
+              "removed_urls": 0, "removed_devices": 0}
+    if not normalized:
+        return result
+    async with rescan_lock:
+        async with json_lock:
+            authoritative_servers = await db_load_authoritative_doc(
+                col_servers, "servers_config")
+            authoritative_pool = await db_load_authoritative_doc(
+                col_servers, "cached_device_pool", allow_missing=True)
+            original_servers = copy.deepcopy(authoritative_servers)
+            original_pool = copy.deepcopy(authoritative_pool if isinstance(authoritative_pool, dict) else {})
+            original_blocked = list(blocked_firebase_urls)
+            blocked_firebase_urls = list(dict.fromkeys([*blocked_firebase_urls, normalized]))
+            servers_data.clear(); servers_data.update(authoritative_servers)
+            cached_servers_pool.clear(); cached_servers_pool.update(original_pool)
+            for server_name, urls in list(servers_data.items()):
+                kept = []
+                for configured_url in urls if isinstance(urls, (list, tuple)) else []:
+                    if normalize_firebase_database_url(configured_url) == normalized:
+                        result["removed_urls"] += 1
+                    else:
+                        kept.append(configured_url)
+                servers_data[server_name] = kept
+            for server_name, pool in list(cached_servers_pool.items()):
+                kept = []
+                for item in pool if isinstance(pool, list) else []:
+                    if isinstance(item, dict) and normalize_firebase_database_url(item.get("url")) == normalized:
+                        result["removed_devices"] += 1
+                    else:
+                        kept.append(item)
+                cached_servers_pool[server_name] = kept
+            saved = await db_save_doc(col_settings, "blocked_firebase_urls", blocked_firebase_urls)
+            saved = saved and await db_save_doc(col_servers, "servers_config", servers_data)
+            saved = saved and await db_save_doc(col_servers, "cached_device_pool", cached_servers_pool)
+            if not saved:
+                blocked_firebase_urls = original_blocked
+                servers_data.clear(); servers_data.update(original_servers)
+                cached_servers_pool.clear(); cached_servers_pool.update(original_pool)
+                result["status"] = "save_failed"
+                return result
+    return result
+
+
+async def unblock_firebase_url(raw_url: str) -> bool:
+    global blocked_firebase_urls
+    normalized = normalize_firebase_database_url(raw_url)
+    if not normalized or normalized not in blocked_firebase_urls:
+        return False
+    async with json_lock:
+        updated = [url for url in blocked_firebase_urls if url != normalized]
+        if not await db_save_doc(col_settings, "blocked_firebase_urls", updated):
+            return False
+        blocked_firebase_urls = updated
+    return True
 
 
 async def remove_firebase_url(raw_url: str) -> Dict[str, Any]:
@@ -5184,22 +5260,57 @@ async def persist_verification_record(uid: int, status: str, device_hash: str = 
         logger.exception("Verification persistence failed for user %s", uid)
 
 
-def schedule_referral_after_verification(user_id: int, user: Dict[str, Any]) -> None:
-    """Start only this newly verified user's pending referral reward."""
+async def schedule_referral_after_verification(
+    user_id: int, user: Dict[str, Any]) -> None:
+    """Complete a pending referral as part of the verification success event.
+
+    The pending referral may have been durably written by /start on another
+    worker while this process has a stale cache. Read only this user's record
+    with a short bounded retry, then await the idempotent atomic grant so the
+    API cannot report verification success while the reward is still pending.
+    """
     if verification_application is None:
+        logger.warning("Referral completion skipped: bot application unavailable for %s", user_id)
         return
-    record = referral_data.get("users", {}).get(str(user_id), {})
-    if not isinstance(record, dict):
-        return
+    user_key = str(user_id)
+    record = _verification_record(user_id)
     pending_referrer = pending_referrals.get(user_id) or record.get("pending_referrer_id")
+    for attempt in range(4):
+        if pending_referrer:
+            break
+        try:
+            latest_doc = await col_users.find_one(
+                {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
+                {f"data.users.{user_key}": 1},
+            )
+            latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+            latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
+            latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
+            if isinstance(latest_record, dict):
+                referral_data.setdefault("users", {})[user_key] = {
+                    **(record if isinstance(record, dict) else {}), **latest_record,
+                }
+                record = referral_data["users"][user_key]
+                pending_referrer = record.get("pending_referrer_id")
+        except Exception as exc:
+            logger.warning("Pending referral lookup failed for %s (%s)", user_id, type(exc).__name__)
+        if not pending_referrer and attempt < 3:
+            await asyncio.sleep(0.15 * (attempt + 1))
     if not pending_referrer:
+        logger.info("No pending referral found at verification success for user %s", user_id)
         return
-    enqueue_referral_completion(
-        verification_application.bot,
-        user_id,
-        str(user.get("first_name", "User") or "User"),
-        str(user.get("username", "") or "") or None,
-    )
+    for attempt in range(3):
+        await process_successful_referral(
+            verification_application.bot,
+            user_id,
+            str(user.get("first_name", "User") or "User"),
+            str(user.get("username", "") or "") or None,
+        )
+        current_record = _verification_record(user_id)
+        if current_record.get("referral_rewarded") or not current_record.get("pending_referrer_id"):
+            break
+        if attempt < 2:
+            await asyncio.sleep(0.25 * (attempt + 1))
 
 
 def enqueue_referral_completion(
@@ -5258,31 +5369,38 @@ async def verification_api(request):
     try:
         # Use the startup cache for the decision. Reading the entire shared
         # referral_data Mongo document here made the Mini App time out.
+        already_verified = False
         async with verification_lock:
             users = referral_data.setdefault("users", {})
             current = users.get(str(uid), {}) if isinstance(users.get(str(uid), {}), dict) else {}
             if current.get("verification_status") == "verified":
-                schedule_referral_after_verification(uid, user)
-                asyncio.create_task(send_verification_result_message(uid, True))
-                return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})
-            if current.get("verification_status") == "failed":
+                already_verified = True
+            elif current.get("verification_status") == "failed":
                 return web.json_response({
                     "ok": False,
                     "status": "SESSION_IN_USE",
                     "message": "This device verification has already been completed. Send /start to open the bot menu.",
                 }, status=409)
-            for other_uid, record in users.items():
-                if str(other_uid) != str(uid) and isinstance(record, dict) and record.get("verification_device_hash") == device_hash:
-                    current["verification_status"] = "failed"
-                    users[str(uid)] = current
-                    asyncio.create_task(persist_verification_record(uid, "failed"))
-                    asyncio.create_task(send_verification_result_message(uid, False))
-                    return web.json_response({"ok": False, "status": "SESSION_IN_USE", "message": "Verification unsuccessful because this is the same device/browser already used by another account."})
-            current.update({"verification_status": "verified", "verification_device_hash": device_hash, "verification_at": now})
-            users[str(uid)] = current
-            asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
-            schedule_referral_after_verification(uid, user)
+            else:
+                for other_uid, record in users.items():
+                    if (str(other_uid) != str(uid) and isinstance(record, dict)
+                            and record.get("verification_device_hash") == device_hash):
+                        current["verification_status"] = "failed"
+                        users[str(uid)] = current
+                        asyncio.create_task(persist_verification_record(uid, "failed"))
+                        asyncio.create_task(send_verification_result_message(uid, False))
+                        return web.json_response({"ok": False, "status": "SESSION_IN_USE", "message": "Verification unsuccessful because this is the same device/browser already used by another account."})
+                current.update({"verification_status": "verified", "verification_device_hash": device_hash, "verification_at": now})
+                users[str(uid)] = current
+                asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
+
+        # Reward completion is deliberately outside verification_lock: MongoDB
+        # can be slow, and one user's referral must not serialize other users'
+        # verification requests. It is idempotent and awaited before success.
+        await schedule_referral_after_verification(uid, user)
         asyncio.create_task(send_verification_result_message(uid, True))
+        if already_verified:
+            return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})
         return web.json_response({"ok": True, "status": "VERIFIED", "message": "Verification success."})
     except Exception:
         logger.exception("Verification API failed for user %s", uid)
@@ -7855,6 +7973,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
+        [InlineKeyboardButton(btn_fancy(title_case("Block Firebase")), callback_data="admin_block_firebase")],
         [InlineKeyboardButton(btn_fancy(title_case("Export Firebase URLs (.txt)")), callback_data="admin_export_firebase_urls")],
         [InlineKeyboardButton(btn_fancy(title_case("Track User Balance")), callback_data="admin_track_user")],
         [InlineKeyboardButton(btn_fancy(title_case("Reconcile OTP Charges (.txt)")), callback_data="admin_otp_period_reconcile")],
@@ -8679,6 +8798,9 @@ async def check_firebase_command(
         return
 
     target_url = context.args[0].strip().rstrip('/')
+    if is_firebase_url_blocked(target_url):
+        await update.message.reply_text("🚫 Yeh Firebase blocked hai; iski scan/validation allowed nahi hai.")
+        return
     try:
         status_msg = await update.message.reply_text("🔄 <b>Scanning and validating firebase database instantly...</b>", parse_mode="HTML")
     except Exception:
@@ -9805,6 +9927,8 @@ async def _execute_full_cumulative_scan_unlocked(
             if not isinstance(raw_url, str) or not raw_url.strip():
                 continue
             url_clean = raw_url.strip().rstrip("/")
+            if is_firebase_url_blocked(url_clean):
+                continue
             if (url_clean and
                     (url_subset is None or (str(srv_name), url_clean) in url_subset)):
                 scan_targets.append((str(srv_name), url_clean))
@@ -9860,6 +9984,10 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
+            if (str(scan_result_meta.get("outcome", "")).casefold() == "empty"
+                    and result_url):
+                invalid_scan_urls_by_server.setdefault(str(srv_name), set()).add(
+                    normalize_firebase_database_url(result_url) or result_url)
             scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
             # Empty, timed-out, or otherwise failed reads are transient scan
             # results, not proof that an admin-configured Firebase URL should
@@ -11998,6 +12126,31 @@ async def handle_incoming_text_or_file(
                 "Doosre amount ka time set/change karne ke liye us button ko tap karein.",
                 reply_markup=build_admin_time_offer_keyboard(),
             )
+            return
+
+        if state == "waiting_firebase_block_url" and update.message.text:
+            if not is_admin(user_id):
+                user_search_state[user_id] = None
+                await update.message.reply_text("❌ Admin-only option.")
+                return
+            normalized_url = normalize_firebase_database_url(update.message.text.strip())
+            if not normalized_url:
+                await update.message.reply_text("⚠️ Valid Firebase root URL bhejein.")
+                return
+            try:
+                blocked_result = await block_firebase_url(normalized_url)
+            except Exception as exc:
+                logger.exception("Firebase block failed (%s)", type(exc).__name__)
+                blocked_result = {"status": "save_failed", "url": normalized_url}
+            user_search_state[user_id] = None
+            if blocked_result.get("status") == "save_failed":
+                await update.message.reply_text("❌ Firebase block save nahi ho saka; changes rollback kar diye gaye.")
+            else:
+                await update.message.reply_text(
+                    f"✅ Firebase block ho gaya: <code>{html.escape(normalized_url)}</code>\n"
+                    f"Configured URLs removed: <b>{blocked_result.get('removed_urls', 0)}</b>\n"
+                    f"Cached devices removed: <b>{blocked_result.get('removed_devices', 0)}</b>",
+                    parse_mode="HTML")
             return
 
         elif state == "waiting_firebase_remove_url" and update.message.text:
@@ -21339,6 +21492,25 @@ async def button_handler(
         await render_admin_panel_ui(query, user_id)
         return
 
+    elif data == "admin_block_firebase":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_firebase_block_url"
+        await safe_edit_message_html(
+            query,
+            "🚫 <b>Block Firebase</b>\n\nExact Firebase root URL bhejein. Yeh URL config se remove hoga, cached devices clear honge, aur future add/scan dono block rahenge.",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Cancel")), callback_data="admin_cancel_firebase_block")]]),
+            parse_mode="HTML")
+        return
+
+    elif data == "admin_cancel_firebase_block":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = None
+        await render_admin_panel_ui(query, user_id)
+        return
+
     elif data == "admin_remove_firebase":
         if not is_admin(user_id):
             return
@@ -22914,7 +23086,7 @@ async def build_admin_lookup_report(query_val: str) -> str:
         for server, urls in servers_data.items():
             for base_url in urls if isinstance(urls, (list, tuple)) else []:
                 clean_url = str(base_url).strip().rstrip("/")
-                if clean_url:
+                if clean_url and not is_firebase_url_blocked(clean_url):
                     root_tasks.extend(
                         fetch_lookup_root(server, clean_url, node_name)
                         for node_name in ("clients", "devices"))
@@ -23106,6 +23278,29 @@ async def admin_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await status_msg.edit_text(report, parse_mode="HTML")
 
 
+async def block_firebase_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command: /blockfirebase <Firebase root URL>."""
+    user = update.effective_user
+    if not user or not is_admin(user.id):
+        return
+    raw_url = " ".join(context.args or []).strip()
+    if not raw_url:
+        await update.effective_message.reply_text("Usage: /blockfirebase <Firebase root URL>")
+        return
+    try:
+        result = await block_firebase_url(raw_url)
+    except Exception as exc:
+        logger.exception("/blockfirebase failed (%s)", type(exc).__name__)
+        result = {"status": "save_failed", "url": raw_url}
+    if result.get("status") == "save_failed":
+        await update.effective_message.reply_text("❌ Firebase block save nahi ho saka; changes rollback kar diye gaye.")
+    else:
+        await update.effective_message.reply_text(
+            f"✅ Firebase blocked: {result.get('url')}\n"
+            f"Configured removed: {result.get('removed_urls', 0)}\n"
+            f"Cached devices removed: {result.get('removed_devices', 0)}")
+
+
 async def export_firebase_urls_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     chat = update.effective_chat
@@ -23163,6 +23358,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("firebasestatus", firebasestatus_command))
     app.add_handler(CommandHandler("exportfirebase", export_firebase_urls_command))
+    app.add_handler(CommandHandler("blockfirebase", block_firebase_command))
     app.add_handler(CommandHandler("bal", balance_command))
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))

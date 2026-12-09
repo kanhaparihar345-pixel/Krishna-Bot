@@ -2299,6 +2299,9 @@ BOT_ADMIN_CACHE_TTL_SECONDS = 900.0
 BOT_ADMIN_ERROR_CACHE_TTL_SECONDS = 5.0
 membership_cache: Dict[str, tuple] = {}
 membership_inflight: Dict[str, asyncio.Task] = {}
+# Avoid rebuilding the full force-join UI on every ordinary button click.
+# Explicit Check Join Status still bypasses this shortcut.
+full_membership_cache: Dict[int, float] = {}
 membership_cache_last_cleanup = 0.0
 bot_admin_status_cache: Dict[str, tuple] = {}
 bot_admin_status_inflight: Dict[str, asyncio.Task] = {}
@@ -6474,6 +6477,7 @@ async def chat_join_request_handler(
         keys_to_del = [k for k in membership_cache if k.startswith(f"{user_id}_")]
         for k in keys_to_del:
             membership_cache.pop(k, None)
+        full_membership_cache.pop(user_id, None)
 
 
 async def check_bot_is_admin_in_channel(
@@ -6729,6 +6733,8 @@ async def track_channel_leave_handler(
     membership_key = f"{user.id}_{result.chat.id}"
     membership_cache[membership_key] = (new_status in member_statuses, time.time(), True)
     membership_inflight.pop(membership_key, None)
+    if new_status not in member_statuses:
+        full_membership_cache.pop(user.id, None)
     was_member = old_status in member_statuses
     is_now_member = new_status in member_statuses
     if not (was_member and not is_now_member):
@@ -18751,6 +18757,11 @@ async def button_handler(
     if is_admin(user_id):
         is_fully_joined = True
         membership_markup = InlineKeyboardMarkup([])
+    elif (not force_recheck
+          and full_membership_cache.get(user_id, 0.0) > time.time()):
+        # Normal navigation must not wait for repeated Telegram membership calls.
+        is_fully_joined = True
+        membership_markup = InlineKeyboardMarkup([])
     else:
         try:
             membership_markup, is_fully_joined = await asyncio.wait_for(
@@ -18768,6 +18779,12 @@ async def button_handler(
                     callback_data="check_join_status")]])
             is_fully_joined = None
             membership_unverified = True
+
+        if is_fully_joined is True:
+            full_membership_cache[user_id] = (
+                time.time() + MEMBERSHIP_CACHE_TTL_SECONDS)
+        else:
+            full_membership_cache.pop(user_id, None)
 
     if data == "check_join_status":
         if is_fully_joined:

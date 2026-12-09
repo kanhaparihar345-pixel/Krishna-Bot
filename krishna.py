@@ -1412,6 +1412,7 @@ upi_settings: Dict[str, str] = {
 deposit_requests: Dict[str, Any] = {}
 payment_lock = asyncio.Lock()
 active_payment_poll_requests: set[str] = set()
+PAYMENT_PROVIDER_POLL_INTERVAL_SECONDS = 2.0
 manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
 verification_lock = asyncio.Lock()
@@ -17097,6 +17098,26 @@ async def automatic_deposit_payment_poll_job(context: ContextTypes.DEFAULT_TYPE)
         active_payment_poll_requests.discard(request_id)
 
 
+def schedule_automatic_deposit_payment_poll(
+    job_queue: Any, request_id: str, first: float = 2.0,
+) -> None:
+    """Keep verified AutoPay requests moving without waiting for a button tap."""
+    if not job_queue or not request_id:
+        return
+    job_name = f"automatic_deposit_poll_{request_id}"
+    if job_queue.get_jobs_by_name(job_name):
+        return
+    job_queue.run_repeating(
+        automatic_deposit_payment_poll_job,
+        interval=PAYMENT_PROVIDER_POLL_INTERVAL_SECONDS,
+        first=max(0.2, float(first)),
+        data=request_id,
+        name=job_name,
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 30},
+    )
+
+
 async def _automatic_deposit_payment_poll_job(
     context: ContextTypes.DEFAULT_TYPE, request_id: str,
 ) -> None:
@@ -17473,9 +17494,9 @@ async def send_deposit_qr_prompt(
         data=request_id, name=f"deposit_countdown_{request_id}",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
     )
-    # Do not poll the provider while the QR is merely waiting for payment.
-    # The Check Payment button performs the single status read on demand,
-    # preventing pending QR sessions from rate-limiting QR generation.
+    # Poll the provider independently of the countdown/UI button so a paid QR
+    # is credited automatically without waiting for the user to tap Check.
+    schedule_automatic_deposit_payment_poll(context.job_queue, request_id)
     return True
 
 
@@ -22382,6 +22403,19 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not job_queue or application_stopping:
         return
     automatic_scan_job_queue = job_queue
+    # Resume provider polling for AutoPay QR sessions restored from MongoDB.
+    # Without this, a restart leaves a paid-but-pending QR waiting forever for
+    # the user to press Check Payment again.
+    now_ms = int(time.time() * 1000)
+    for restored_request_id, restored_info in list(deposit_requests.items()):
+        if (not isinstance(restored_info, dict)
+                or restored_info.get("mode") == "manual"
+                or restored_info.get("status") != "pending"
+                or not restored_info.get("provider_transaction_id")
+                or int(restored_info.get("expires_ms", 0) or 0) <= now_ms):
+            continue
+        schedule_automatic_deposit_payment_poll(
+            job_queue, str(restored_request_id), first=1.0)
     # Reconcile a broadcast that was running when the previous process was
     # replaced. Never auto-send after a restart; require an explicit admin
     # Resume/Stop/Discard action before Firebase discovery proceeds normally.

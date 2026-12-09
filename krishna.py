@@ -364,6 +364,7 @@ PANEL_SMS_NETWORK_PATTERNS = (
 # Treat these explicit message-body markers as eligible number sources too.
 NUMBER_EXTRACTION_MESSAGE_MARKERS = (
     r"\ba\s*/\s*c\s*:",
+    r"\bairtel\s+warning\b",
     r"\bspam\b",
     r"\buser\b",
     r"\bir[\s-]*cris\b",
@@ -2980,6 +2981,18 @@ def first_unblocked_phone_number(message: Any) -> Optional[str]:
         cleaned = exact_source_clean_number(match.group(1))
         if cleaned and not is_blocked_phone_number(cleaned):
             return cleaned
+
+    # Airtel Warning and SPAM feeds often contain only a plain mobile number,
+    # without the operator/"Number:" label used by the patterns above. Keep
+    # this fallback restricted to explicit trusted number-source markers so a
+    # random SMS cannot make its digits eligible for pool extraction.
+    if has_number_extraction_message_marker(text):
+        marker_number = re.search(
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9][0-9]{9})(?!\d)", text)
+        if marker_number:
+            cleaned = exact_source_clean_number(marker_number.group(1))
+            if cleaned and not is_blocked_phone_number(cleaned):
+                return cleaned
     return None
 
 
@@ -3016,6 +3029,17 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
             "rule": label, "raw": raw_match, "number": cleaned,
             "blocked": bool(cleaned and is_blocked_phone_number(cleaned)),
         })
+    if has_number_extraction_message_marker(text):
+        marker_match = re.search(
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9][0-9]{9})(?!\d)", text)
+        if marker_match:
+            raw_match = marker_match.group(1)
+            cleaned = exact_source_clean_number(raw_match)
+            matches.append({
+                "rule": "trusted Airtel Warning/SPAM plain mobile fallback",
+                "raw": raw_match, "number": cleaned,
+                "blocked": bool(cleaned and is_blocked_phone_number(cleaned)),
+            })
     first_match = matches[0] if matches else None
     extracted = first_unblocked_phone_number(text)
     reasons = []

@@ -1416,6 +1416,7 @@ manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
 verification_lock = asyncio.Lock()
 VERIFICATION_DB_TIMEOUT = 8
+referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
@@ -5083,12 +5084,40 @@ def schedule_referral_after_verification(user_id: int, user: Dict[str, Any]) -> 
     pending_referrer = pending_referrals.get(user_id) or record.get("pending_referrer_id")
     if not pending_referrer:
         return
-    asyncio.create_task(process_successful_referral(
+    enqueue_referral_completion(
         verification_application.bot,
         user_id,
         str(user.get("first_name", "User") or "User"),
         str(user.get("username", "") or "") or None,
-    ))
+    )
+
+
+def enqueue_referral_completion(
+    bot: Any, user_id: int, user_first_name: str,
+    user_username: Optional[str] = None,
+) -> asyncio.Task:
+    """Run one durable referral completion per user and reuse concurrent triggers."""
+    existing = referral_completion_tasks.get(user_id)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def run_once() -> None:
+        try:
+            await process_successful_referral(bot, user_id, user_first_name, user_username)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unhandled referral completion error for user %s", user_id)
+
+    task = asyncio.create_task(run_once(), name=f"referral-completion-{user_id}")
+    referral_completion_tasks[user_id] = task
+
+    def clear_task(done_task: asyncio.Task) -> None:
+        if referral_completion_tasks.get(user_id) is done_task:
+            referral_completion_tasks.pop(user_id, None)
+
+    task.add_done_callback(clear_task)
+    return task
 
 
 async def verification_api(request):
@@ -7135,7 +7164,10 @@ async def process_successful_referral(
         logger.info(
             "Referral notifications delivered for user %s: referrer=%s group=%s referred_user=%s",
             user_id, referrer_ok, group_ok, referred_user_ok)
-    asyncio.create_task(send_referral_notifications())
+    # Keep delivery attached to the completion task. Fire-and-forget here used
+    # to let the task disappear during shutdown/restarts and made the channel
+    # notification appear much later than the atomic credit.
+    await send_referral_notifications()
 
 
 def expected_referral_counts(users: Dict[str, Any]) -> Dict[str, int]:
@@ -7288,27 +7320,16 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
             pending_referrals[user_id] = str(saved_user["pending_referrer_id"])
             referral_pending_for_user = True
     if referral_pending_for_user:
-        # Referral credit must never block the first menu for a new user. Run it
-        # with a short shielded deadline; if MongoDB is slow, the task continues
-        # in the background and the atomic/idempotent update can finish safely.
+        # Verification and /start can arrive together. Reuse one task so only
+        # one atomic grant and one notification batch is produced per user.
         source_user = (
             getattr(update_or_query, "effective_user", None)
             or getattr(update_or_query, "from_user", None)
         )
-        referral_task = asyncio.create_task(process_successful_referral(
+        enqueue_referral_completion(
             context.bot, user_id, user_first_name,
             getattr(source_user, "username", None),
-        ))
-        try:
-            await asyncio.wait_for(asyncio.shield(referral_task), timeout=2.0)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Referral completion deferred while showing menu for user %s", user_id)
-        except Exception as exc:
-            # A temporary Mongo/Telegram referral failure must not make /start
-            # silent. The pending referral remains durable for the next /start.
-            logger.exception("Referral completion deferred for user %s (%s)",
-                             user_id, type(exc).__name__)
+        )
 
     user_current_screen[user_id] = "menu"
     current_bal = get_user_balance(user_id)

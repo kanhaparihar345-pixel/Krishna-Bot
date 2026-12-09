@@ -3029,7 +3029,7 @@ def is_loan_account_number_message(message: Any) -> bool:
         str(message or ""), re.IGNORECASE))
 
 
-def first_unblocked_phone_number(message: Any) -> Optional[str]:
+def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[str]:
     """Return the first panel-pattern phone, unless the bot blocks it.
 
     Pattern ordering, one search per pattern, normalization, and Indian-mobile
@@ -3040,22 +3040,22 @@ def first_unblocked_phone_number(message: Any) -> Optional[str]:
     if is_loan_account_number_message(text):
         return None
     number_patterns = (
-        r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Vi|VI|Vodafone|VODAFONE|Idea|IDEA)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:BSNL|bsnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:MTNL|mtnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Docomo|DOCOMO|Tata)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Reliance|RELIANCE)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Telenor|TELENOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Uninor|UNINOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:Videocon|VIDEOCON)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:नंबर|नम्बर)\s*[:-]\s*([6-9][0-9]{9})',
-        r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*(\+?91[-\s]?[6-9][0-9]{9})',
-        r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9][0-9]{9})',
-        r'Number\s*[:-]\s*([6-9][0-9]{9})',
-        r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9][0-9]{9})',
-        r'(?:\b91)([6-9][0-9]{9})\b',
+        r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Vi|VI|Vodafone|VODAFONE|Idea|IDEA)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:BSNL|bsnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:MTNL|mtnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Docomo|DOCOMO|Tata)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Reliance|RELIANCE)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Telenor|TELENOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Uninor|UNINOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:Videocon|VIDEOCON)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:नंबर|नम्बर)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*(\+?91[-\s]?[6-9](?:[-\s]?[0-9]){9})',
+        r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'Number\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9](?:[-\s]?[0-9]){9})',
+        r'(?:\b91)[-\s]?([6-9](?:[-\s]?[0-9]){9})\b',
     )
     for pattern_index, pattern in enumerate(number_patterns):
         # In the reference source only the mobile/contact and registered
@@ -3072,9 +3072,10 @@ def first_unblocked_phone_number(message: Any) -> Optional[str]:
     # without the operator/"Number:" label used by the patterns above. Keep
     # this fallback restricted to explicit trusted number-source markers so a
     # random SMS cannot make its digits eligible for pool extraction.
-    if has_number_extraction_message_marker(text):
+    if (has_number_extraction_message_marker(text)
+            or is_verified_operator_sender(sender)):
         marker_number = re.search(
-            r"(?<!\d)(?:\+?91[\s-]?)?([6-9][0-9]{9})(?!\d)", text)
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)", text)
         if marker_number:
             cleaned = exact_source_clean_number(marker_number.group(1))
             if cleaned and not is_blocked_phone_number(cleaned):
@@ -3087,22 +3088,22 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
     text = str(message or "")
     target = exact_source_clean_number(raw_number)
     patterns = (
-        ("operator label: Jio Number", r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Airtel Number", r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Vi/Vodafone/Idea Number", r'(?:Vi|VI|Vodafone|VODAFONE|Idea|IDEA)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: BSNL Number", r'(?:BSNL|bsnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: MTNL Number", r'(?:MTNL|mtnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Docomo/Tata Number", r'(?:Docomo|DOCOMO|Tata)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Reliance Number", r'(?:Reliance|RELIANCE)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Telenor Number", r'(?:Telenor|TELENOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Uninor Number", r'(?:Uninor|UNINOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("operator label: Videocon Number", r'(?:Videocon|VIDEOCON)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("generic Hindi number label", r'(?:नंबर|नम्बर)\s*[:-]\s*([6-9][0-9]{9})', 0),
-        ("mobile/contact label", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*(\+?91[-\s]?[6-9][0-9]{9})', re.IGNORECASE),
-        ("mobile/contact label without country code", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
-        ("generic Number label", r'Number\s*[:-]\s*([6-9][0-9]{9})', re.IGNORECASE),
-        ("registered number label", r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9][0-9]{9})', re.IGNORECASE),
-        ("91 mobile pattern", r'(?:\b91)([6-9][0-9]{9})\b', 0),
+        ("operator label: Jio Number", r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Airtel Number", r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Vi/Vodafone/Idea Number", r'(?:Vi|VI|Vodafone|VODAFONE|Idea|IDEA)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: BSNL Number", r'(?:BSNL|bsnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: MTNL Number", r'(?:MTNL|mtnl)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Docomo/Tata Number", r'(?:Docomo|DOCOMO|Tata)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Reliance Number", r'(?:Reliance|RELIANCE)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Telenor Number", r'(?:Telenor|TELENOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Uninor Number", r'(?:Uninor|UNINOR)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("operator label: Videocon Number", r'(?:Videocon|VIDEOCON)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("generic Hindi number label", r'(?:नंबर|नम्बर)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', 0),
+        ("mobile/contact label", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*(\+?91[-\s]?[6-9](?:[-\s]?[0-9]){9})', re.IGNORECASE),
+        ("mobile/contact label without country code", r'(?:your\s+)?(?:mobile|mob\.?|phone|contact)\s+(?:no\.?|number|num|नंबर)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', re.IGNORECASE),
+        ("generic Number label", r'Number\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})', re.IGNORECASE),
+        ("registered number label", r'registered\s+(?:mobile\s+)?(?:number|no\.?)\s*[:-]?\s*([6-9](?:[-\s]?[0-9]){9})', re.IGNORECASE),
+        ("91 mobile pattern", r'(?:\b91)[-\s]?([6-9](?:[-\s]?[0-9]){9})\b', 0),
     )
     matches = []
     for label, pattern, flags in patterns:
@@ -3115,9 +3116,10 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
             "rule": label, "raw": raw_match, "number": cleaned,
             "blocked": bool(cleaned and is_blocked_phone_number(cleaned)),
         })
-    if has_number_extraction_message_marker(text):
+    if (has_number_extraction_message_marker(text)
+            or is_verified_operator_sender(sender)):
         marker_match = re.search(
-            r"(?<!\d)(?:\+?91[\s-]?)?([6-9][0-9]{9})(?!\d)", text)
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)", text)
         if marker_match:
             raw_match = marker_match.group(1)
             cleaned = exact_source_clean_number(raw_match)
@@ -3127,7 +3129,7 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
                 "blocked": bool(cleaned and is_blocked_phone_number(cleaned)),
             })
     first_match = matches[0] if matches else None
-    extracted = first_unblocked_phone_number(text)
+    extracted = first_unblocked_phone_number(text, sender)
     reasons = []
     if is_loan_account_number_message(text):
         reasons.append("loan account number safeguard")
@@ -9472,7 +9474,7 @@ async def inspect_firebase_for_node(
                 or any(str(pattern).casefold() in text.casefold()
                        for pattern in blocked_sms_patterns)):
             continue
-        cleaned = first_unblocked_phone_number(text)
+        cleaned = first_unblocked_phone_number(text, sender)
         if not cleaned:
             continue
         candidate = (cleaned, sender, text, m_val.get(

@@ -4832,6 +4832,48 @@ def is_user_verified(user_id: int) -> bool:
     return _verification_record(user_id).get("verification_status") == "verified"
 
 
+async def refresh_referral_user_from_mongo(user_id: int) -> Dict[str, Any]:
+    """Refresh one referral user so completion is not limited to this process cache."""
+    global referral_data
+    user_key = str(user_id)
+    cached = _verification_record(user_id)
+    try:
+        latest_doc = await col_users.find_one(
+            {"_id": "referral_data"}, {f"data.users.{user_key}": 1})
+        latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+        latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
+        if isinstance(latest_users, dict) and user_key in latest_users:
+            latest_user = latest_users.get(user_key, {})
+        else:
+            latest_user = None
+        if isinstance(latest_user, dict):
+            # The initial /start write can still be in flight. Do not erase a
+            # locally captured pending referral with that older Mongo snapshot.
+            merged_user = copy.deepcopy(latest_user)
+            if (isinstance(cached, dict)
+                    and not merged_user.get("referred")
+                    and not merged_user.get("referral_rewarded")):
+                for field in (
+                    "pending_referrer_id", "pending_referral_reward_mode",
+                    "pending_referral_reward_points",
+                    "pending_referral_reward_time_minutes",
+                ):
+                    if field not in merged_user and field in cached:
+                        merged_user[field] = cached[field]
+            if not isinstance(referral_data, dict):
+                referral_data = {"users": {}}
+            users = referral_data.setdefault("users", {})
+            if not isinstance(users, dict):
+                users = {}
+                referral_data["users"] = users
+            users[user_key] = merged_user
+            return users[user_key]
+    except Exception as exc:
+        logger.warning("Could not refresh referral state for user %s (%s)",
+                       user_id, type(exc).__name__)
+    return cached if isinstance(cached, dict) else {}
+
+
 def is_verification_failed(user_id: int) -> bool:
     "Return whether this user may use the basic menu but has failed verification."
     if is_admin(user_id):
@@ -5127,7 +5169,18 @@ def enqueue_referral_completion(
 
     async def run_once() -> None:
         try:
-            await process_successful_referral(bot, user_id, user_first_name, user_username)
+            # A verification callback and /start can race with persistence or
+            # land on different workers. Give the atomic/idempotent completion
+            # a few short retries instead of losing the pending referral.
+            for attempt in range(3):
+                await process_successful_referral(
+                    bot, user_id, user_first_name, user_username)
+                record = _verification_record(user_id)
+                if (record.get("referral_rewarded")
+                        or not record.get("pending_referrer_id")):
+                    break
+                if attempt < 2:
+                    await asyncio.sleep(0.75 * (attempt + 1))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -6893,15 +6946,19 @@ async def send_start_recovery_message(
 async def process_successful_referral(
     bot: Any, user_id: int, user_first_name: str, user_username: Optional[str] = None) -> None:
     global referral_data
+    user_record = _verification_record(user_id)
     if not is_user_verified(user_id):
+        user_record = await refresh_referral_user_from_mongo(user_id)
+    if not (is_admin(user_id) or is_verification_exempt(user_id)) and user_record.get("verification_status") != "verified":
         logger.info("Referral reward held: user %s has not passed device verification", user_id)
         return
     user_str = str(user_id)
     referrer_id_str = pending_referrals.get(user_id)
     if not referrer_id_str:
-        saved_user = referral_data.get("users", {}).get(user_str, {})
-        if isinstance(saved_user, dict):
-            referrer_id_str = saved_user.get("pending_referrer_id")
+        referrer_id_str = user_record.get("pending_referrer_id")
+    if not referrer_id_str:
+        user_record = await refresh_referral_user_from_mongo(user_id)
+        referrer_id_str = user_record.get("pending_referrer_id")
     if not referrer_id_str:
         return
     try:

@@ -262,7 +262,7 @@ ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
-FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 256 * 1024
+FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
 FIREBASE_SCAN_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 32 * 1024
 FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
@@ -277,7 +277,7 @@ OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
     "OTP_POLL_INTERVAL_SECONDS", 0.25, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.60, 0.0, 60.0)
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = 2.5
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
@@ -2291,9 +2291,9 @@ MEMBERSHIP_CACHE_TTL_SECONDS = 600.0
 MEMBERSHIP_ERROR_CACHE_TTL_SECONDS = 2.0
 MEMBERSHIP_STALE_GRACE_SECONDS = 900.0
 MEMBERSHIP_API_TIMEOUT_SECONDS = _bounded_env_float(
-    "MEMBERSHIP_API_TIMEOUT_SECONDS", 3.0, 1.0, 8.0)
+    "MEMBERSHIP_API_TIMEOUT_SECONDS", 5.0, 1.0, 8.0)
 FORCE_JOIN_BATCH_TIMEOUT_SECONDS = _bounded_env_float(
-    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 2.0, 0.75, 6.0)
+    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 4.0, 0.75, 6.0)
 BOT_ADMIN_CACHE_TTL_SECONDS = 900.0
 BOT_ADMIN_ERROR_CACHE_TTL_SECONDS = 5.0
 membership_cache: Dict[str, tuple] = {}
@@ -9230,7 +9230,7 @@ async def fetch_poll_cycle_message_snapshot(session, target_url, cycle_tasks):
         task = asyncio.create_task(fetch_firebase_messages(
             session, poll_url,
             timeout=OTP_POLL_REQUEST_TIMEOUT_SECONDS,
-            source="otp.poller", retries=0,
+            source="otp.poller", retries=1,
             cache_ttl_seconds=OTP_POLL_CACHE_TTL_SECONDS,
         ))
         cycle_tasks[poll_url] = task
@@ -15178,7 +15178,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             f"{quote(str(item['key']), safe='')}.json"
         )
         current_messages = await fetch_json_async(
-            session, history_url, timeout=2.5, source="otp.dashboard_baseline")
+            session, history_url, timeout=4.0, retries=1,
+            source="otp.dashboard_baseline")
         if history_has_sim_replacement_request(current_messages):
             logger.info(
                 "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",

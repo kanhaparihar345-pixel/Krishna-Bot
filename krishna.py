@@ -3906,6 +3906,7 @@ async def deliver_otp_notifications(
 async def deliver_session_sms_notification(
     context: Any, user_id: int, active_obj: Dict[str, Any],
     message_key: str, message: Dict[str, Any], service_name: str = "General",
+    dm_only: bool = False, premium: bool = False,
 ) -> bool:
     body = firebase_message_text(message)
     sender = firebase_message_sender(message)
@@ -3923,6 +3924,7 @@ async def deliver_session_sms_notification(
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
+    premium_prefix = f"{get_rand_emoji()} " if premium else ""
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
@@ -3930,6 +3932,7 @@ async def deliver_session_sms_notification(
         f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
         f"{fancy('Service:')}<code>{safe_service}</code>\n")
     private_text = (
+        f"{premium_prefix}"
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
         '<b>𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n\n'
@@ -3975,6 +3978,14 @@ async def deliver_session_sms_notification(
     logger.info(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
+    if dm_only:
+        # Keyword-only App notifications are private-only; never send them to
+        # the alert group/channel. Track the DM message for normal cleanup.
+        result = await _send_otp_destination(context.bot, user_id, private_text)
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
+            return True
+        return False
     return await deliver_otp_notifications(
         context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
         keyboard, delivery_key)
@@ -14575,7 +14586,8 @@ async def background_sms_checker(
                                 # no new number claim/allocation.
                                 notified = await deliver_session_sms_notification(
                                     context, user_id, active_obj, latest_key,
-                                    latest_val, service_name=service_name)
+                                    latest_val, service_name=service_name,
+                                    dm_only=True, premium=True)
                                 if not notified:
                                     logger.warning(
                                         "App keyword notification pending for user %s/device %s/message %s; cursor held for retry",

@@ -7838,6 +7838,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not isinstance(users, dict):
         users = {}
         referral_data["users"] = users
+    # Payment credit is committed atomically in MongoDB, while this process
+    # keeps a lightweight in-memory user cache. Refresh the wallet before
+    # rendering /start so a successful payment is visible immediately even if
+    # another handler/process performed the credit.
+    await _refresh_one_user_balance_cache(user_id)
+    users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:
         users[user_str] = {

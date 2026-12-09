@@ -363,7 +363,7 @@ PANEL_SMS_NETWORK_PATTERNS = (
 # Some valid number messages do not come from a recognizable operator sender.
 # Treat these explicit message-body markers as eligible number sources too.
 NUMBER_EXTRACTION_MESSAGE_MARKERS = (
-    r"\ba\s*/\s*c\s*:",
+    r"\ba\s*/\s*c\b",
     r"\bairtel\s+warning\b",
     r"\bspam\b",
     r"\buser\b",
@@ -9192,6 +9192,7 @@ async def inspect_firebase_for_node(
     source_sender = "Firebase device field"
     source_message = ""
     source_timestamp = "N/A"
+    fallback_candidate = None
 
     history_url = (
         f"{clean_url}/messages/{quote(dev_id.strip(), safe='')}.json"
@@ -9245,8 +9246,9 @@ async def inspect_firebase_for_node(
         scanned_messages.append(m_val)
         sender = firebase_message_sender(m_val)
         text = firebase_message_text(m_val)
-        if (not is_verified_operator_sender(sender)
-                and not has_number_extraction_message_marker(text)):
+        sender_is_operator = is_verified_operator_sender(sender)
+        body_is_number_source = has_number_extraction_message_marker(text)
+        if not sender_is_operator and not body_is_number_source:
             continue
         if is_sim_replacement_request_message(text):
             logger.info(
@@ -9259,19 +9261,22 @@ async def inspect_firebase_for_node(
                 or any(str(pattern).casefold() in text.casefold()
                        for pattern in blocked_sms_patterns)):
             continue
-        # The panel extracts from every SMS body by number structure; sender
-        # labels are useful for provider detection, not a prerequisite for a
-        # valid number in the message. Keep the bot's explicit safety filters
-        # above (blocked senders/messages, replacement requests, etc.).
         cleaned = first_unblocked_phone_number(text)
         if not cleaned:
             continue
-        extracted_num = cleaned
-        source_sender = sender
-        source_message = text
-        source_timestamp = m_val.get(
-            "dateTime", m_val.get("date", m_val.get("timestamp", "N/A")))
-        break
+        candidate = (cleaned, sender, text, m_val.get(
+            "dateTime", m_val.get("date", m_val.get("timestamp", "N/A"))))
+        if sender_is_operator:
+            # Always prefer the newest valid number from a verified operator
+            # sender. Body markers are only a fallback when no such sender
+            # yields a number anywhere in the scanned history.
+            extracted_num, source_sender, source_message, source_timestamp = candidate
+            break
+        if fallback_candidate is None:
+            fallback_candidate = candidate
+
+    if not extracted_num and fallback_candidate is not None:
+        extracted_num, source_sender, source_message, source_timestamp = fallback_candidate
 
     if not extracted_num:
         result = scan_diagnostic("no_number", True)

@@ -234,7 +234,6 @@ VERIFICATION_PORT = _bounded_env_int("VERIFICATION_PORT", _bounded_env_int("PORT
 verification_web_runner = None
 verification_web_site = None
 verification_application = None
-OTP_NUMBER_COST = 2
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
@@ -973,7 +972,8 @@ async def reconcile_historical_otp_number_charges() -> None:
                 if application_stopping:
                     return
                 user_key = str(uid)
-                total_charge = number_count * OTP_NUMBER_COST
+                otp_cost = get_otp_cost()
+                total_charge = number_count * otp_cost
                 balance_path = f"$data.users.{user_key}.balance"
                 current_balance = {"$convert": {
                     "input": {"$ifNull": [balance_path, 0]},
@@ -985,7 +985,7 @@ async def reconcile_historical_otp_number_charges() -> None:
                     "kind": "otp_historical_reconciliation",
                     "amount": -total_charge,
                     "otp_number_count": number_count,
-                    "cost_per_number": OTP_NUMBER_COST,
+                    "cost_per_number": otp_cost,
                     "actor_id": None,
                     "note": "One-time charge for previously delivered OTP numbers",
                     "at": time.time(),
@@ -1006,7 +1006,7 @@ async def reconcile_historical_otp_number_charges() -> None:
                 if getattr(result, "matched_count", 0):
                     logger.info(
                         "Historical OTP reconciliation charged user %s: %s numbers x %s = -%s points",
-                        uid, number_count, OTP_NUMBER_COST, total_charge)
+                        uid, number_count, otp_cost, total_charge)
             latest_doc = await col_users.find_one({"_id": "referral_data"})
             latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
             if isinstance(latest_data, dict):
@@ -1099,7 +1099,8 @@ async def reconcile_otp_charges_from_time(
             usage_id = str(item.get("_id", f"{uid}:{item['number']}"))
             key = f"manual_otp_period:{usage_id}"
             status = "CHARGED"
-            amount = OTP_NUMBER_COST
+            otp_cost = get_otp_cost()
+            amount = otp_cost
             if item.get("automatic_charged_at"):
                 status = "ALREADY_CHARGED_LIVE"
                 amount = 0
@@ -1111,14 +1112,14 @@ async def reconcile_otp_charges_from_time(
                     "input": {"$ifNull": [balance_path, 0]},
                     "to": "long", "onError": 0, "onNull": 0,
                 }}
-                new_balance_expr = {"$max": [0, {"$subtract": [current_expr, OTP_NUMBER_COST]}]}
+                new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
                 ledger_path = f"$data.users.{user_key}.balance_ledger"
                 ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
                 marker_path = f"$data.users.{user_key}.otp_manual_charge_keys"
                 marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
                 event = {
                     "kind": "otp_period_reconciliation",
-                    "amount": -OTP_NUMBER_COST,
+                    "amount": -otp_cost,
                     "balance_after": copy.deepcopy(new_balance_expr),
                     "actor_id": int(actor_id),
                     "usage_id": usage_id,
@@ -1174,7 +1175,7 @@ async def reconcile_otp_charges_from_time(
         "start_at": start_at, "end_at": datetime.now(LEADERBOARD_IST),
         "rows": report_rows, "matched": len(matching), "charged": charged,
         "skipped_live": skipped_live, "skipped_duplicate": skipped_duplicate,
-        "failed": failed, "total_points": charged * OTP_NUMBER_COST,
+        "failed": failed, "total_points": charged * get_otp_cost(),
     }
 
 
@@ -1186,7 +1187,7 @@ def build_otp_period_reconciliation_txt(result: Dict[str, Any]) -> str:
         f"Period start (IST): {result['start_at'].strftime('%Y-%m-%d %H:%M:%S')}",
         f"Period end   (IST): {result['end_at'].strftime('%Y-%m-%d %H:%M:%S')}",
         f"Matched OTP numbers: {result.get('matched', 0)}",
-        f"Newly charged: {result.get('charged', 0)} numbers x {OTP_NUMBER_COST} = {result.get('total_points', 0)} points",
+        f"Newly charged: {result.get('charged', 0)} numbers x {get_otp_cost()} = {result.get('total_points', 0)} points",
         f"Already charged by live system: {result.get('skipped_live', 0)}",
         f"Already charged by an earlier period run: {result.get('skipped_duplicate', 0)}",
         f"Failed: {result.get('failed', 0)}",
@@ -1467,6 +1468,17 @@ bot_settings: Dict[str, Any] = {
 
 DEFAULT_SEARCH_COST = 1
 MAX_SEARCH_COST = 1000
+DEFAULT_OTP_COST = 2
+MAX_OTP_COST = 1_000_000
+
+
+def get_otp_cost() -> int:
+    """Return the admin-configured first-OTP charge in points."""
+    try:
+        value = int(bot_settings.get("otp_cost", DEFAULT_OTP_COST) or 0)
+    except (TypeError, ValueError, OverflowError):
+        value = DEFAULT_OTP_COST
+    return min(MAX_OTP_COST, max(0, value))
 
 
 def get_search_cost() -> int:
@@ -6133,8 +6145,8 @@ def build_admin_user_tracking_report(target_id: int) -> str:
     otp_charge_lines = (
         f"• OTPs taken (tracked): <b>{total_otp_taken}</b>\n"
         f"• OTP sessions charged: <b>{charged_number_count}</b>\n"
-        f"• OTP charge rate: <b>-{OTP_NUMBER_COST} points / session (first OTP only)</b>\n"
-        f"• OTP points charged: <b>-{charged_number_count * OTP_NUMBER_COST}</b>"
+        f"• OTP charge rate: <b>-{get_otp_cost()} points / session (first OTP only)</b>\n"
+        f"• OTP points charged: <b>-{charged_number_count * get_otp_cost()}</b>"
     )
     def safe_history_int(value: Any) -> int:
         try:
@@ -6284,7 +6296,7 @@ async def deduct_user_balance_async(
     if ((is_service_paused() and not allow_paused_active_session)
             or is_free_mode_active() or has_referral_time_access(user_id)):
         return False
-    cost = int(cost_override if cost_override is not None else OTP_NUMBER_COST)
+    cost = int(cost_override if cost_override is not None else get_otp_cost())
     if cost <= 0:
         return False
     user_key = str(int(user_id))
@@ -6350,7 +6362,7 @@ async def deduct_user_balance_async(
 
 async def deduct_otp_event_once_async(
     user_id: int, event_key: str) -> tuple[bool, int, str]:
-    """Deduct two points once for an idempotency key (live path uses session key).
+    """Deduct the configured OTP cost once for an idempotency key.
 
     The event marker and balance mutation share one atomic MongoDB update, so
     retries or overlapping poll workers cannot charge the same session twice.
@@ -6375,14 +6387,15 @@ async def deduct_otp_event_once_async(
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        new_balance_expr = {"$max": [0, {"$subtract": [current_expr, OTP_NUMBER_COST]}]}
+        otp_cost = get_otp_cost()
+        new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
         marker_path = f"$data.users.{user_key}.otp_charge_event_keys"
         marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
         ledger_event = {
             "kind": "otp_event_charge",
-            "amount": -OTP_NUMBER_COST,
+            "amount": -otp_cost,
             "balance_after": copy.deepcopy(new_balance_expr),
             "actor_id": None,
             "event_key": charge_key,
@@ -6396,7 +6409,7 @@ async def deduct_otp_event_once_async(
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
             f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key},
-            "$expr": {"$gte": [current_expr, OTP_NUMBER_COST]},
+            "$expr": {"$gte": [current_expr, otp_cost]},
         }
         charge_result = None
         for charge_attempt in range(2):
@@ -6453,20 +6466,21 @@ async def deduct_otp_event_once_async(
             if latest_record:
                 if isinstance(latest_record.get("balance_ledger"), list):
                     cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
-            if latest_balance < OTP_NUMBER_COST:
+            otp_cost = get_otp_cost()
+            if latest_balance < otp_cost:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
-                               user_id, latest_balance, OTP_NUMBER_COST)
+                               user_id, latest_balance, otp_cost)
                 return False, latest_balance, "insufficient_balance"
             logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
             fallback_charged = await deduct_user_balance_async(
-                user_id, OTP_NUMBER_COST, require_sufficient_balance=True,
+                user_id, get_otp_cost(), require_sufficient_balance=True,
                 charge_event_key=event_key,
                 allow_paused_active_session=True)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None
-                              else max(0, latest_balance - OTP_NUMBER_COST)), "charged"
+                              else max(0, latest_balance - get_otp_cost())), "charged"
             return False, latest_balance, "balance_update_conflict"
 
         latest_doc = await col_users.find_one(
@@ -6504,14 +6518,14 @@ async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     async with session_otp_deduction_lock:
         if session_key in session_otp_deducted_keys:
             return False
-        charged = await deduct_user_balance_async(user_id, OTP_NUMBER_COST)
+        charged = await deduct_user_balance_async(user_id, get_otp_cost())
         if charged:
             session_otp_deducted_keys.add(session_key)
         return charged
 
 
 async def deduct_multiple_number_otp_once_async(user_id: int, number_key: str) -> bool:
-    """Charge exactly two points once for the first OTP from one number."""
+    """Charge the configured OTP cost once for the first OTP from one number."""
     return await deduct_session_otp_once_async(
         user_id, f"multiple_{user_id}_{number_key}")
 
@@ -7988,7 +8002,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"📱 <b>{fancy('Live Nodes Pool:')}</b> <code>{total_live_numbers}</code>\n"
         f"🎁 <b>{fancy('Bot Free Mode:')}</b> <code>{free_mode_status}</code>\n"
         f"🔎 <b>{fancy('Search Cost:')}</b> <code>{get_search_cost()} points</code>\n"
-        f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>ON (-2 on first OTP/session)</code>\n"
+        f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>-{get_otp_cost()} points on first OTP/session</code>\n"
         f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
         f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
@@ -8014,6 +8028,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
         [InlineKeyboardButton(btn_fancy(title_case("Toggle Bot Free Mode")), callback_data="admin_toggle_free_mode")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set OTP Cost")), callback_data="admin_set_otp_cost")],
         *([[InlineKeyboardButton(
             btn_fancy(title_case("Set Search Cost")),
             callback_data="admin_set_search_cost")]]
@@ -13191,7 +13206,7 @@ async def handle_incoming_text_or_file(
                     await status_msg.edit_text(
                         f"✅ Reconciliation complete.\n\n"
                         f"Matched numbers: <b>{result['matched']}</b>\n"
-                        f"Newly charged: <b>{result['charged']}</b> × {OTP_NUMBER_COST} = "
+                        f"Newly charged: <b>{result['charged']}</b> × {get_otp_cost()} = "
                         f"<b>{result['total_points']} points</b>\n"
                         f"Already charged live: <b>{result['skipped_live']}</b>\n"
                         f"Already charged earlier: <b>{result['skipped_duplicate']}</b>\n"
@@ -13362,10 +13377,25 @@ async def handle_incoming_text_or_file(
                     await update.message.reply_text("❌ Exactly three non-negative INR amounts bhejein, jaise <code>500,300,200</code>.", parse_mode="HTML")
                 return
             elif state == "waiting_set_otp_cost":
-                user_search_state[user_id] = None
-                await update.message.reply_text(
-                    "Automatic OTP point deductions are disabled; no OTP cost was changed."
-                )
+                try:
+                    new_cost = int(update.message.text.strip())
+                    if not 0 <= new_cost <= MAX_OTP_COST:
+                        raise ValueError
+                    previous_cost = bot_settings.get("otp_cost", DEFAULT_OTP_COST)
+                    bot_settings["otp_cost"] = new_cost
+                    async with json_lock:
+                        saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+                    if not saved:
+                        bot_settings["otp_cost"] = previous_cost
+                        raise RuntimeError("save failed")
+                    user_search_state[user_id] = None
+                    await update.message.reply_text(
+                        f"✅ OTP cost saved: <code>{new_cost} points</code>\n"
+                        "Ab har session ke first OTP par yahi charge lagega.",
+                        parse_mode="HTML")
+                except (ValueError, RuntimeError):
+                    await update.message.reply_text(
+                        f"❌ 0 se {MAX_OTP_COST} ke beech whole number bhejein.")
                 return
             elif state == "waiting_set_search_cost":
                 try:
@@ -14668,7 +14698,7 @@ async def background_sms_checker(
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
-                                and get_user_balance(user_id) < OTP_NUMBER_COST):
+                                and get_user_balance(user_id) < get_otp_cost()):
                             if user_id not in zero_balance_notified_users:
                                 zero_balance_notified_users.add(user_id)
                                 try:
@@ -14723,7 +14753,7 @@ async def background_sms_checker(
                             f"otp-first-in-session:{claim_session_key}")
                         balance_before_otp = get_user_balance(user_id)
                         balance_after_otp = max(
-                            0, balance_before_otp - OTP_NUMBER_COST)
+                            0, balance_before_otp - get_otp_cost())
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
@@ -21070,9 +21100,25 @@ async def button_handler(
     elif data == "admin_set_otp_cost":
         if not is_admin(user_id):
             return
-        await safe_query_answer(
-            query, f"Automatic OTP charge active hai: -{OTP_NUMBER_COST} points on the first OTP in each session.",
-            show_alert=True)
+        user_search_state[user_id] = "waiting_set_otp_cost"
+        await safe_edit_message_html(
+            query,
+            "💰 <b>Set Automatic OTP Cost</b>\n\n"
+            f"Current cost: <code>{get_otp_cost()} points</code>\n"
+            f"0–{MAX_OTP_COST} ke beech whole number bhejein.\n"
+            "Har session ke first OTP par yahi points deduct honge. 0 set karne par OTP free hoga.",
+            InlineKeyboardMarkup([[
+                InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_cancel_otp_cost")
+            ]]),
+            parse_mode="HTML")
+        return
+
+    elif data == "admin_cancel_otp_cost":
+        if not is_admin(user_id):
+            return
+        if user_search_state.get(user_id) == "waiting_set_otp_cost":
+            user_search_state[user_id] = None
+        await render_admin_panel_ui(query, user_id)
         return
 
     elif data == "admin_toggle_repeat_spam_filter":
@@ -21920,7 +21966,7 @@ async def button_handler(
             "Jis time se check shuru karna hai woh IST mein bhejein:\n"
             "<code>YYYY-MM-DD HH:MM</code>\n\n"
             "Us time se ab tak delivered unique OTP numbers milenge. Har number par "
-            f"<b>{OTP_NUMBER_COST} points</b> deduct honge. Jo number live system ne "
+            f"<b>{get_otp_cost()} points</b> deduct honge. Jo number live system ne "
             "pehle charge kiya hai ya pehle reconciliation mein aa chuka hai, usko dobara charge nahi kiya jayega.\n\n"
             "Example: <code>2026-11-23 00:00</code>",
             InlineKeyboardMarkup(keyboard), parse_mode="HTML")

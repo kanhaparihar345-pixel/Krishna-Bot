@@ -14486,7 +14486,7 @@ async def search_and_connect_device(
             f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -2) "
+            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()}) "
             "━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
@@ -15462,7 +15462,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -2) "
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))

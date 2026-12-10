@@ -2158,6 +2158,7 @@ async def load_all_from_mongodb():
                 if isinstance(item, dict) and item.get("url") and item.get("key")
                 and not is_blocked_phone_number(item.get("sim"))
                 and not last_otp_is_over_48_hours(item)
+                and forwarding_message_allows_number(item.get("source_message"))
             ]
             for server, pool in saved_pool.items()
             if isinstance(pool, list) and str(server) in configured_server_names
@@ -3033,6 +3034,29 @@ def is_loan_account_number_message(message: Any) -> bool:
         str(message or ""), re.IGNORECASE))
 
 
+def is_forwarding_message(message: Any) -> bool:
+    """Recognize carrier call-forwarding messages needing special extraction."""
+    return bool(re.search(r"\bforwarding\b", str(message or ""), re.IGNORECASE))
+
+
+def forwarding_message_phone_numbers(message: Any) -> List[str]:
+    """Return valid unblocked mobile numbers from a forwarding SMS in text order."""
+    numbers = []
+    for match in re.finditer(
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)",
+            str(message or "")):
+        cleaned = exact_source_clean_number(match.group(0))
+        if cleaned and not is_blocked_phone_number(cleaned) and cleaned not in numbers:
+            numbers.append(cleaned)
+    return numbers
+
+
+def forwarding_message_allows_number(message: Any) -> bool:
+    """Allow forwarding text only when it has at least two numbers."""
+    return (not is_forwarding_message(message)
+            or len(forwarding_message_phone_numbers(message)) >= 2)
+
+
 def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[str]:
     """Return the first panel-pattern phone, unless the bot blocks it.
 
@@ -3043,6 +3067,9 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     text = str(message or "")
     if is_loan_account_number_message(text):
         return None
+    if is_forwarding_message(text):
+        numbers = forwarding_message_phone_numbers(text)
+        return numbers[0] if len(numbers) >= 2 else None
     number_patterns = (
         r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
         r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
@@ -4401,6 +4428,8 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         if last_otp_is_over_48_hours(item):
+            continue
+        if not forwarding_message_allows_number(item.get("source_message")):
             continue
         if is_blocked_phone_number(item.get("sim")):
             continue
@@ -10081,6 +10110,8 @@ async def _execute_full_cumulative_scan_unlocked(
                         if last_otp_is_over_48_hours(node):
                             scan_stats["stale_last_seen_48h"] += 1
                             continue
+                        if not forwarding_message_allows_number(node.get("source_message")):
+                            continue
                         last_ping_ms = node.get("last_ping_ms")
                         if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:
                             scan_stats["stale_at_inspection"] += 1
@@ -10200,6 +10231,8 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         if last_otp_is_over_48_hours(item):
                             continue
+                        if not forwarding_message_allows_number(item.get("source_message")):
+                            continue
                         if is_blocked_phone_number(item.get("sim")):
                             continue
                         url = str(item.get("url", "")).rstrip("/")
@@ -10215,6 +10248,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         item for item in by_identity.values()
                         if (not device_matches_24h_text_filter(item)
                             and not last_otp_is_over_48_hours(item)
+                            and forwarding_message_allows_number(item.get("source_message"))
                             and not is_blocked_phone_number(item.get("sim")))
                     ]
 

@@ -52,6 +52,24 @@ async def safe_query_answer(query: Any, text: str = "", **kwargs: Any) -> bool:
         if "query is too old" in error_text or "query id is invalid" in error_text:
             return False
         raise
+
+
+def _consume_background_exception(task: asyncio.Task) -> None:
+    """Consume errors from latency-sensitive best-effort background tasks."""
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        # An expired callback ACK must not affect the button handler.
+        pass
+
+
+def schedule_query_answer(query: Any, text: str = "", **kwargs: Any) -> asyncio.Task:
+    """Start a callback ACK immediately without blocking button dispatch."""
+    task = asyncio.create_task(safe_query_answer(query, text, **kwargs))
+    task.add_done_callback(_consume_background_exception)
+    return task
 def InlineKeyboardButton(*args, **kwargs):
     """Build Telegram inline buttons with action-based native color styles."""
     action = str(kwargs.get("callback_data", "")).casefold()
@@ -274,10 +292,10 @@ FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep a short gap between
 # completed cycles while the single-cycle lock prevents overlapping requests.
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
-    "OTP_POLL_INTERVAL_SECONDS", 0.25, 0.05, 60.0)
+    "OTP_POLL_INTERVAL_SECONDS", 0.20, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
-    "OTP_POLL_CACHE_TTL_SECONDS", 0.60, 0.0, 60.0)
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.2
+    "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
 OTP_POLL_MAX_DRAIN_PER_SESSION = 1
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
@@ -14880,9 +14898,16 @@ async def background_sms_checker(
                         history_time = datetime.now(
                             timezone(timedelta(hours=5, minutes=30))
                         ).strftime("%Y-%m-%d %H:%M:%S")
-                        await append_user_number_history(
-                            user_id, str(priv_sim), history_time,
-                            str(service_name), str(extracted_otp))
+                        # Delivery, billing, and cursor advancement are already
+                        # complete. History is audit/UI data and must not hold
+                        # the global poll lock or delay the next OTP cycle.
+                        create_background_task(
+                            context,
+                            append_user_number_history(
+                                user_id, str(priv_sim), history_time,
+                                str(service_name), str(extracted_otp)),
+                            name="persist-otp-history",
+                        )
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
                         last_seen_msg_id[cache_key] = latest_token
@@ -18756,10 +18781,9 @@ async def button_handler(
         or data.startswith("broadcast_control_")
     )
     if not callback_needs_custom_answer:
-        try:
-            await safe_query_answer(query, )
-        except Exception:
-            pass
+        # Stop Telegram's callback spinner immediately. Do not make ordinary
+        # navigation wait for this network request before rendering the page.
+        schedule_query_answer(query)
 
     if not query.from_user:
         return

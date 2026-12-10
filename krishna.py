@@ -268,8 +268,8 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
-# Stale nodes whose Last Message/Last Seen is at least 48 hours old are
-# excluded from the number pool.
+# Nodes whose last OTP is 48 hours old or older are excluded from the number
+# pool. Missing or invalid OTP timestamps are rejected too.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep a short gap between
 # completed cycles while the single-cycle lock prevents overlapping requests.
@@ -2157,6 +2157,7 @@ async def load_all_from_mongodb():
                 for item in pool
                 if isinstance(item, dict) and item.get("url") and item.get("key")
                 and not is_blocked_phone_number(item.get("sim"))
+                and not last_otp_is_over_48_hours(item)
             ]
             for server, pool in saved_pool.items()
             if isinstance(pool, list) and str(server) in configured_server_names
@@ -4094,25 +4095,21 @@ def is_recent_timestamp_ms(timestamp_ms: Any, now_ms: Optional[float] = None) ->
     return -300_000 <= age_ms <= 24 * 60 * 60 * 1000
 
 
-def last_seen_is_over_48_hours(item: Any, now_ms: Optional[float] = None) -> bool:
-    """Return True when Last Message or Last OTP is at least 48h old."""
+def last_otp_is_over_48_hours(item: Any, now_ms: Optional[float] = None) -> bool:
+    """Return True when no valid OTP has arrived within the last 48 hours."""
     if not isinstance(item, dict):
-        return False
+        return True
+    raw_timestamp = item.get("last_otp_ms")
+    if raw_timestamp in (None, "", "N/A"):
+        return True
+    try:
+        stamp = float(raw_timestamp)
+    except (TypeError, ValueError):
+        stamp = _parse_sms_timestamp_ms(raw_timestamp)
+    if stamp is None:
+        return True
     current = now_ms if now_ms is not None else time.time() * 1000
-    for raw_timestamp in (
-        item.get("last_message_timestamp_ms"),
-        item.get("last_otp_ms"),
-        item.get("last_seen"),
-    ):
-        if raw_timestamp in (None, "", "N/A"):
-            continue
-        try:
-            stamp = float(raw_timestamp)
-        except (TypeError, ValueError):
-            stamp = _parse_sms_timestamp_ms(raw_timestamp)
-        if stamp is not None and current - stamp >= FIREBASE_LAST_SEEN_MIN_AGE_MS:
-            return True
-    return False
+    return current - stamp >= FIREBASE_LAST_SEEN_MIN_AGE_MS
 
 
 def latest_verified_sms_limit_timestamp_ms(messages: Any) -> Optional[float]:
@@ -4403,7 +4400,7 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
     for item in pool:
         if not isinstance(item, dict):
             continue
-        if last_seen_is_over_48_hours(item):
+        if last_otp_is_over_48_hours(item):
             continue
         if is_blocked_phone_number(item.get("sim")):
             continue
@@ -9004,7 +9001,7 @@ async def perform_deep_firebase_scan() -> str:
         f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
         f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
-        f"🕒 <b>Filtered: Last Message/OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
+        f"🕒 <b>Filtered: Last OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
         f"📵 <b>Online but Number Not Extracted:</b> <code>{no_number}</code>\n\n"
@@ -10081,7 +10078,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         if is_blocked_phone_number(node.get("sim")):
                             scan_stats["blocked_number_filtered"] += 1
                             continue
-                        if last_seen_is_over_48_hours(node):
+                        if last_otp_is_over_48_hours(node):
                             scan_stats["stale_last_seen_48h"] += 1
                             continue
                         last_ping_ms = node.get("last_ping_ms")
@@ -10201,7 +10198,7 @@ async def _execute_full_cumulative_scan_unlocked(
                     for item in new_fresh_pool.get(server, []):
                         if device_matches_24h_text_filter(item):
                             continue
-                        if last_seen_is_over_48_hours(item):
+                        if last_otp_is_over_48_hours(item):
                             continue
                         if is_blocked_phone_number(item.get("sim")):
                             continue
@@ -10217,7 +10214,7 @@ async def _execute_full_cumulative_scan_unlocked(
                     updated_pool[server] = [
                         item for item in by_identity.values()
                         if (not device_matches_24h_text_filter(item)
-                            and not last_seen_is_over_48_hours(item)
+                            and not last_otp_is_over_48_hours(item)
                             and not is_blocked_phone_number(item.get("sim")))
                     ]
 

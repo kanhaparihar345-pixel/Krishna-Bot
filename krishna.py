@@ -23541,13 +23541,33 @@ def run_bot_once() -> None:
 
     app.add_handler(TypeHandler(Update, blocked_user_access_guard), group=-1)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("firebasestatus", firebasestatus_command))
+    app.add_handler(CommandHandler("exportfirebase", export_firebase_urls_command))
+    app.add_handler(CommandHandler("blockfirebase", block_firebase_command))
+    app.add_handler(CommandHandler("bal", balance_command))
+    app.add_handler(CommandHandler("balance", balance_command))
+    app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("check", check_number_command))
+    app.add_handler(CommandHandler("check_firebase", check_firebase_command))
+    app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
+    app.add_handler(CommandHandler("lookup", admin_lookup_command))
+    app.add_handler(CommandHandler("loockup", admin_lookup_command))
+    app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("watchlist", watchlist_command))
+    app.add_handler(CommandHandler("block", block_phone_number_command))
+    app.add_handler(CommandHandler("unblock", unblock_phone_number_command))
+    app.add_handler(CommandHandler("blocked", blocked_phone_numbers_command))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_verification_webapp_data))
 
-    # Do not register any other command, text, or file handlers here.
-    # The bot must stay silent for every incoming message except /start.
-    # Inline buttons from the /start menu continue to work through callbacks.
+    app.add_handler(CommandHandler("give", give_balance_command))
+    app.add_handler(CommandHandler("take", take_balance_command))
+    app.add_handler(MessageHandler(filters.Regex(r'^\.give\b'), give_balance_command))
+    app.add_handler(MessageHandler(filters.Regex(r'^\.take\b'), take_balance_command))
+
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(ChatJoinRequestHandler(chat_join_request_handler))
     app.add_handler(ChatMemberHandler(track_channel_leave_handler, ChatMemberHandler.CHAT_MEMBER))
+    # Ignore ordinary chat text/media; only registered commands should reply.
 
     app.run_polling(
         bootstrap_retries=TELEGRAM_BOOTSTRAP_RETRIES,

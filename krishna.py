@@ -11707,6 +11707,25 @@ async def handle_incoming_text_or_file(
         return
 
     user_id = update.effective_user.id
+    current_input_state = user_search_state.get(user_id)
+    is_admin_reply = bool(
+        is_admin(user_id)
+        and update.message
+        and update.message.reply_to_message
+    )
+    is_channel_forward_input = (
+        is_admin(user_id)
+        and current_input_state == "waiting_add_channel_forward"
+        and update.message
+        and getattr(update.message, "forward_origin", None)
+    )
+    # This handler is also registered for normal text/media so that the many
+    # button-driven input flows can receive their next message. Do not let it
+    # answer idle chat: only an active prompt, an intentional admin reply, or
+    # the channel-forward setup may enter the state machine.
+    if not current_input_state and not is_admin_reply and not is_channel_forward_input:
+        return
+
     if update.effective_chat and update.effective_chat.type in ["group", "supergroup"]:
         payment_states = {
             "waiting_deposit_custom_amount", "waiting_manual_custom_amount",
@@ -23604,7 +23623,13 @@ def run_bot_once() -> None:
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(ChatJoinRequestHandler(chat_join_request_handler))
     app.add_handler(ChatMemberHandler(track_channel_leave_handler, ChatMemberHandler.CHAT_MEMBER))
-    # Ignore ordinary chat text/media; only registered commands should reply.
+    # Multi-step button flows (Add Time, Add Balance, Firebase upload, etc.)
+    # receive their next input through this handler. Its state guard keeps
+    # ordinary idle chat silent.
+    app.add_handler(MessageHandler(
+        filters.TEXT | filters.PHOTO | filters.AUDIO | filters.VIDEO | filters.VOICE | filters.Document.ALL,
+        handle_incoming_text_or_file
+    ))
 
     app.run_polling(
         bootstrap_retries=TELEGRAM_BOOTSTRAP_RETRIES,

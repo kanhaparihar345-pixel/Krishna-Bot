@@ -582,11 +582,11 @@ sms_checker_lock = asyncio.Lock()
 # updates can each make progress without each creating a 24-request burst.
 ADMIN_LOOKUP_HTTP_CONCURRENCY = 24
 admin_lookup_http_semaphore = asyncio.Semaphore(ADMIN_LOOKUP_HTTP_CONCURRENCY)
-# Keep enough broadcast workers to overlap Telegram network latency. The
-# separate global rate limiter still caps total sends, while this window can
-# be tuned at deploy time without changing the code.
+# Keep a larger in-flight window so Telegram network latency does not starve
+# the broadcast pipeline. The separate global limiter remains conservative and
+# RetryAfter still backs off if Telegram throttles a burst.
 BROADCAST_MAX_CONCURRENCY = _bounded_env_int(
-    "BROADCAST_WORKER_LIMIT", 15, 1, 15)
+    "BROADCAST_WORKER_LIMIT", 64, 1, 64)
 broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
 # DM delivery is the critical path. Alert-channel delivery is isolated because
 # a slow/degraded alert group must not fill the user DM queue.
@@ -607,7 +607,7 @@ broadcast_task: Optional[asyncio.Task] = None
 # Use Telegram's safe bulk-send ceiling while leaving a small headroom for
 # OTP alerts and interactive user commands. RetryAfter is still handled per send.
 BROADCAST_SENDS_PER_SECOND = _bounded_env_int(
-    "BROADCAST_SENDS_PER_SECOND", 25, 1, 30)
+    "BROADCAST_SENDS_PER_SECOND", 28, 1, 30)
 BROADCAST_MIN_SEND_INTERVAL_SECONDS = 1.0 / BROADCAST_SENDS_PER_SECOND
 
 

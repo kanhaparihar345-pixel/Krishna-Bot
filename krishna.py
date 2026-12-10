@@ -610,7 +610,7 @@ broadcast_send_semaphore = asyncio.Semaphore(BROADCAST_MAX_CONCURRENCY)
 otp_dm_send_semaphore = asyncio.Semaphore(32)
 # Alert sends remain bounded, but must not serialize every user's DM behind a
 # single slow group request during a busy OTP poll cycle.
-otp_alert_send_semaphore = asyncio.Semaphore(4)
+otp_alert_send_semaphore = asyncio.Semaphore(8)
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -644,7 +644,7 @@ async def wait_for_broadcast_send_slot(message_count: int = 1) -> None:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 32, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 64, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
@@ -669,6 +669,8 @@ scan_recovery_exhausted = False
 pool_lock = asyncio.Lock()
 node_health_lock = asyncio.Lock()
 ticker_lock = asyncio.Lock()
+dashboard_refresh_semaphore = asyncio.Semaphore(DASHBOARD_TICKER_MAX_CONCURRENCY)
+dashboard_refresh_pending_users: set[int] = set()
 
 # ----------------- MongoDB Persistence Helpers -----------------
 
@@ -11225,7 +11227,7 @@ def defer_dashboard_edit_after_retry_after(user_id: int, exc: RetryAfter) -> Non
         user_id, delay + 1.0)
 
 
-async def live_ticker_background_job(
+async def _live_ticker_background_job_impl(
     context: ContextTypes.DEFAULT_TYPE,
     only_user_id: Optional[int] = None,
 ) -> None:
@@ -11440,6 +11442,36 @@ async def live_ticker_background_job(
         raise
     except Exception as e:
         log_error_metric(f"Ticker Loop Error: {e}")
+
+
+async def live_ticker_background_job(
+    context: ContextTypes.DEFAULT_TYPE,
+    only_user_id: Optional[int] = None,
+) -> None:
+    """Run the ticker with a separate cap for OTP-triggered refreshes."""
+    if only_user_id is None:
+        await _live_ticker_background_job_impl(context)
+        return
+    async with dashboard_refresh_semaphore:
+        await _live_ticker_background_job_impl(context, only_user_id=only_user_id)
+
+
+def schedule_user_dashboard_refresh(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int,
+) -> None:
+    """Coalesce repeated OTP balance refreshes for the same user."""
+    if user_id in dashboard_refresh_pending_users:
+        return
+    dashboard_refresh_pending_users.add(user_id)
+
+    async def refresh_once() -> None:
+        try:
+            await live_ticker_background_job(context, only_user_id=user_id)
+        finally:
+            dashboard_refresh_pending_users.discard(user_id)
+
+    create_background_task(
+        context, refresh_once(), name=f"otp-dashboard-refresh-{user_id}")
 
 
 async def continuous_sms_loop_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -14918,12 +14950,7 @@ async def background_sms_checker(
                                 "OTP delivered but post-delivery charge failed for user %s (%s)",
                                 user_id, type(debit_exc).__name__)
 
-                        create_background_task(
-                            context,
-                            live_ticker_background_job(
-                                context, only_user_id=user_id),
-                            name=f"otp-balance-dashboard-refresh-{user_id}",
-                        )
+                        schedule_user_dashboard_refresh(context, user_id)
 
                         history_time = datetime.now(
                             timezone(timedelta(hours=5, minutes=30))

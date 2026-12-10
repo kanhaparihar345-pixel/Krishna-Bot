@@ -2734,8 +2734,10 @@ async def inspect_firebase_zero_online_status(
         if isinstance(fallback_data, dict) and fallback_data:
             devices_data = fallback_data
             data_source = "devices"
-        elif (clients.get("success") and isinstance(devices_data, dict)
-              and isinstance(fallback_data, dict) and fallback.get("success")):
+        elif (clients.get("success") and fallback.get("success")
+              and (devices_data is None or isinstance(devices_data, dict))
+              and (fallback_data is None or isinstance(fallback_data, dict))
+              and not devices_data and not fallback_data):
             return {"status": "empty", "reason": "no_devices", "devices": 0,
                     "online": 0, "unknown": 0, "source": "clients+devices"}
         else:
@@ -9696,7 +9698,7 @@ async def _execute_full_cumulative_scan_unlocked(
     bot_inst: Optional[Any] = None,
     scan_concurrency: Optional[int] = None,
     url_subset: Optional[set] = None,
-    skip_existing_devices: bool = True,
+    skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
 ) -> None:
     global cached_servers_pool, servers_data, scan_telemetry_status
@@ -9804,6 +9806,7 @@ async def _execute_full_cumulative_scan_unlocked(
             clients_status = None
             devices_status = None
             failure_reason = None
+            snapshot_source = "clients"
 
             # One full clients.json response can be large. The former code
             # launched ten concurrent copies per URL and retained all ten
@@ -9873,6 +9876,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         if d:
                             is_empty = False
                             valid_clients = d
+                            snapshot_source = "devices"
                             fastest_p_idx = next(
                                 (idx for idx, threshold in enumerate(timeouts)
                                  if 6.0 <= threshold),
@@ -9890,6 +9894,31 @@ async def _execute_full_cumulative_scan_unlocked(
                     {"outcome": "deactivated", "reason": "both_roots_http_404_or_410",
                      "clients_status": clients_status, "devices_status": devices_status},
                 )
+
+            snapshot_devices = len(valid_clients) if isinstance(valid_clients, dict) else 0
+            snapshot_online = 0
+            snapshot_unknown = 0
+            if isinstance(valid_clients, dict):
+                snapshot_now_ms = time.time() * 1000
+                for device_value in valid_clients.values():
+                    device_state = classify_firebase_device_for_cleanup(
+                        device_value, snapshot_now_ms)
+                    if device_state == "online":
+                        snapshot_online += 1
+                    elif device_state == "unknown":
+                        snapshot_unknown += 1
+
+            zero_online_status = None
+            if snapshot_ok and snapshot_online == 0 and snapshot_unknown == 0:
+                zero_online_status = {
+                    "reason": "zero_online_snapshot" if snapshot_devices else "empty_snapshot",
+                    "devices": snapshot_devices,
+                    "online": snapshot_online,
+                    "unknown": snapshot_unknown,
+                    "source": snapshot_source,
+                    "clients_status": clients_status,
+                    "devices_status": devices_status,
+                }
 
             if valid_clients:
                 async def inspect_one(d_id, d_val):
@@ -9947,10 +9976,14 @@ async def _execute_full_cumulative_scan_unlocked(
                     else "snapshot_unavailable"
                 )
             return (
-                url_clean, found_nodes_with_phase, snapshot_ok, None,
+                url_clean, found_nodes_with_phase, snapshot_ok, zero_online_status,
                 {"outcome": outcome, "reason": reason,
                  "clients_status": clients_status, "devices_status": devices_status,
-                 "devices_found": len(found_nodes_with_phase)},
+                 "devices_found": len(found_nodes_with_phase),
+                 "snapshot_devices": snapshot_devices,
+                 "snapshot_online": snapshot_online,
+                 "snapshot_unknown": snapshot_unknown,
+                 "snapshot_source": snapshot_source},
             )
 
     new_fresh_pool: Dict[str, List[Dict[str, Any]]] = {}
@@ -10536,7 +10569,7 @@ async def execute_full_cumulative_scan(
     bot_inst: Optional[Any] = None,
     scan_concurrency: Optional[int] = None,
     url_subset: Optional[set] = None,
-    skip_existing_devices: bool = True,
+    skip_existing_devices: bool = False,
     cap_workers_during_otp: bool = False,
 ) -> None:
     """Serialize full scans; duplicate requests wait for the active pass."""
@@ -10823,9 +10856,9 @@ def build_deactivated_firebase_report(
         for item in removed
     }
     lines = [
-        "Firebase scan: confirmed deactivated database URLs",
+        "Firebase scan: removed empty/zero-online database URLs",
         f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        "Confirmation rule: both /clients.json and /devices.json returned HTTP 404 or 410.",
+        "Confirmation rule: a successful complete snapshot had zero online devices and zero unknown device states; HTTP 404/410 roots are also confirmed deactivated.",
         "Only the bot's server configuration and cached device pool are changed; Firebase data is untouched.",
         "",
     ]
@@ -10846,6 +10879,11 @@ def build_deactivated_firebase_report(
             f"Status: {status}",
             f"Server: {server}",
             f"Firebase URL: {url}",
+            f"Reason: {item.get('reason', 'unknown')}",
+            f"Devices in snapshot: {item.get('devices', item.get('snapshot_devices', 'unknown'))}",
+            f"Online devices: {item.get('online', item.get('snapshot_online', 'unknown'))}",
+            f"Unknown device states: {item.get('unknown', item.get('snapshot_unknown', 'unknown'))}",
+            f"Snapshot source: {item.get('source', 'n/a')}",
             f"/clients.json: HTTP {item.get('clients_status', 'unknown')}",
             f"/devices.json: HTTP {item.get('devices_status', 'unknown')}",
             "",
@@ -10942,8 +10980,8 @@ async def run_manual_scan_and_report(
             f"📱 Active devices now: <code>{after_count}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
-            "Only confirmed HTTP 404/410 responses from both Firebase roots are removed; "
-            "timeouts, permission errors and server errors are preserved."
+            "Only complete verified empty/zero-online snapshots or confirmed HTTP 404/410 roots are removed; "
+            "timeouts, permission errors, unknown device states and server errors are preserved."
         )
     except Exception as exc:
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -18277,7 +18315,7 @@ async def start_owner_zero_online_scan(query: Any) -> None:
     finally:
         rescan_lock.release()
     candidates = [url for url, result in results.items()
-                  if result.get("status") == "zero_online"]
+                  if result.get("status") in {"zero_online", "empty"}]
     tallies = {
         state: sum(result.get("status") == state for result in results.values())
         for state in ("zero_online", "has_online", "indeterminate", "unverified", "empty")
@@ -18295,7 +18333,7 @@ async def start_owner_zero_online_scan(query: Any) -> None:
         f"✅ Verified 0 online (non-empty): <code>{tallies['zero_online']}</code>",
         f"🟢 Online found: <code>{tallies['has_online']}</code>",
         f"⚠️ Unknown/incomplete: <code>{tallies['indeterminate'] + tallies['unverified']}</code>",
-        f"📭 Empty/no device snapshot (skipped): <code>{tallies['empty']}</code>",
+        f"📭 Empty snapshot (eligible for cleanup): <code>{tallies['empty']}</code>",
     ]
     if candidates:
         lines.append("\n<b>Verified candidates (bot config only):</b>")
@@ -18358,7 +18396,7 @@ async def confirm_owner_zero_online_removal(
     try:
         recheck = await scan_firebase_urls_for_zero_online(candidates)
         still_zero = [url for url, result in recheck.items()
-                      if result.get("status") == "zero_online"]
+                      if result.get("status") in {"zero_online", "empty"}]
         remove_result = await remove_firebase_urls_while_scan_locked(still_zero)
         if remove_result.get("status") == "removed":
             removed_urls = list(remove_result.get("removed_urls", []))
@@ -22791,10 +22829,9 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=scan_workers,
-            # Live mode only deeply inspects newly discovered device IDs.
-            # Existing devices are maintained by the lightweight health/filter
-            # loop below, avoiding repeated history reads every live cycle.
-            skip_existing_devices=True,
+            # Re-read every device so number extraction and online state stay
+            # complete across every configured Firebase on every full cycle.
+            skip_existing_devices=False,
         )
         after_devices = cached_device_identity_snapshot()
         scan_telemetry_status["current_pass"] = (

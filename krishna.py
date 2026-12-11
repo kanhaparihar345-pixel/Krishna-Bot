@@ -8166,6 +8166,27 @@ def start_error_boundary(handler):
 
 @start_error_boundary
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    maintenance_text = (
+        "❌ 𝐓ʜɪꜱ 𝐒ᴇʀᴠɪᴄᴇ 𝐈ꜱ 𝐔ɴᴀᴠᴀɪʟᴀʙʟᴇ 𝐃ᴜᴇ 𝐓ᴏ 𝐆ᴏᴠᴇʀɴᴍᴇɴᴛ 𝐆ᴜɪᴅᴇʟɪɴᴇꜱ.\n\n"
+        "💎 𝐖ᴀɴᴛ 𝐓ᴏ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ?\n\n"
+        "🚀 𝐉ᴏɪɴ 𝐎ᴜʀ 𝐏ʀɪᴠᴀᴛᴇ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐂ᴏɴᴛɪɴᴜᴇ 𝐔ꜱɪɴɢ 𝐘ᴏᴜʀ 𝐂ʀᴇᴅɪᴛꜱ!\n\n"
+        "⚡ 𝐉ᴏɪɴ 𝐍ᴏᴡ 𝐀ɴᴅ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ!\n\n"
+        "❌ 6318808555059157803\n"
+        "💎 6242480028362216755\n"
+        "🚀 6231283430873635587\n"
+        "⚡ 5260282846706175038"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "🚀 𝐉ᴏɪɴ 𝐍ᴏᴡ",
+            url="https://t.me/krishnaXotp/799",
+        )
+    ]])
+    message = getattr(update, "effective_message", None)
+    if message:
+        await message.reply_text(maintenance_text, reply_markup=keyboard)
+    return
+
     global referral_data
     start_started = time.monotonic()
     if (not update.effective_user or not update.effective_chat

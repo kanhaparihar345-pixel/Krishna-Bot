@@ -1,11 +1,3 @@
-aiohttp
-APScheduler
-python-dateutil
-python-telegram-bot[job-queue]
-motor
-pymongo
-qrcode[pil]
-python-dotenv
-google-api-python-client
-google-auth
-reportlab
+python-telegram-bot>=20,<23
+motor>=3.0
+python-dotenv>=1.0

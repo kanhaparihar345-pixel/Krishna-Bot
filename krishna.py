@@ -55,10 +55,6 @@ SERVICE_UNAVAILABLE_TEXT = (
     '<tg-emoji emoji-id="6242480028362216755">💎</tg-emoji> 𝐖ᴀɴᴛ 𝐓ᴏ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ?\n\n'
     '<tg-emoji emoji-id="6231283430873635587">🚀</tg-emoji> 𝐉ᴏɪɴ 𝐎ᴜʀ 𝐏ʀɪᴠᴀᴛᴇ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐂ᴏɴᴛɪɴᴜᴇ 𝐔ꜱɪɴɢ 𝐘ᴏᴜʀ 𝐂ʀᴇᴅɪᴛꜱ!\n\n'
     '<tg-emoji emoji-id="5260282846706175038">⚡</tg-emoji> 𝐉ᴏɪɴ 𝐍ᴏᴡ 𝐀ɴᴅ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ!\n\n'
-    '<tg-emoji emoji-id="6318808555059157803">❌</tg-emoji>\n'
-    '<tg-emoji emoji-id="6242480028362216755">💎</tg-emoji>\n'
-    '<tg-emoji emoji-id="6231283430873635587">🚀</tg-emoji>\n'
-    '<tg-emoji emoji-id="5260282846706175038">⚡</tg-emoji>'
 )
 SERVICE_UNAVAILABLE_MARKUP = InlineKeyboardMarkup(
     [[InlineKeyboardButton("🚀 𝐉ᴏɪɴ 𝐍ᴏᴡ", url="https://t.me/krishnaXotp/799")]]

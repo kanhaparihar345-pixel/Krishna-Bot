@@ -1,4 +1,6 @@
-"""Minimal Krishna bot: owner broadcasts and service-unavailable replies."""
+"""Krishna Bot with Mongo-backed owner broadcast controls."""
+
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -26,7 +28,6 @@ from telegram.ext import (
     filters,
 )
 
-
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -36,7 +37,6 @@ logger = logging.getLogger("krishna_bot")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "8672932823"))
-
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 if not MONGO_URI:
@@ -44,11 +44,13 @@ if not MONGO_URI:
 
 mongo_client = AsyncIOMotorClient(
     MONGO_URI,
-    serverSelectionTimeoutMS=3000,
-    connectTimeoutMS=3000,
-    socketTimeoutMS=5000,
+    serverSelectionTimeoutMS=5000,
+    connectTimeoutMS=5000,
+    socketTimeoutMS=15000,
 )
-users_collection = mongo_client["krishna_otp_bot"]["users"]
+db = mongo_client["krishna_otp_bot"]
+users_collection = db["users"]
+settings_collection = db["settings"]
 
 SERVICE_UNAVAILABLE_TEXT = (
     '<tg-emoji emoji-id="6318808555059157803">❌</tg-emoji> 𝐓ʜɪꜱ 𝐒ᴇʀᴠɪᴄᴇ 𝐈ꜱ 𝐔ɴᴀᴠᴀɪʟᴀʙʟᴇ 𝐃ᴜᴇ 𝐓ᴏ 𝐆ᴏᴠᴇʀɴᴍᴇɴᴛ 𝐆ᴜɪᴅᴇʟɪɴᴇꜱ.\n\n'
@@ -60,263 +62,474 @@ SERVICE_UNAVAILABLE_MARKUP = InlineKeyboardMarkup(
     [[InlineKeyboardButton("🚀 𝐉ᴏɪɴ 𝐍ᴏᴡ", url="https://t.me/krishnaXotp/799")]]
 )
 
+BROADCAST_STATE_ID = "broadcast_job_state"
 BROADCAST_CONFIRM_PREFIX = "broadcast_confirm_"
 BROADCAST_CANCEL_PREFIX = "broadcast_cancel_"
-BROADCAST_ACTIVE = False
+BROADCAST_CONTROL_PREFIX = "broadcast_control_"
+MAX_BROADCAST_WORKERS = max(1, min(64, int(os.getenv("BROADCAST_WORKER_LIMIT", "32"))))
+BROADCAST_SENDS_PER_SECOND = max(1, min(30, int(os.getenv("BROADCAST_SENDS_PER_SECOND", "28"))))
+BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_SENDS_PER_SECOND
+
+broadcast_lock = asyncio.Lock()
+broadcast_rate_lock = asyncio.Lock()
+broadcast_next_send_at = 0.0
+broadcast_active = False
+broadcast_task: asyncio.Task | None = None
+broadcast_state: dict[str, Any] | None = None
+broadcast_pause_requested = False
+broadcast_stop_requested = False
+broadcast_discard_requested = False
+broadcast_resume_event = asyncio.Event()
+broadcast_resume_event.set()
 
 
-async def remember_user(application: Application, user_id: int) -> None:
-    """Add a first-time sender without replacing any existing referral data."""
-    known_users = application.bot_data.setdefault("known_users", set())
-    if user_id in known_users:
-        return
+def _user_default(user: Any) -> dict[str, Any]:
+    return {
+        "balance": 0,
+        "refs": 0,
+        "referred": False,
+        "referrer_id": None,
+        "username": str(getattr(user, "username", "") or "").strip().lstrip("@").casefold(),
+        "first_name": str(getattr(user, "first_name", "") or "").strip(),
+        "last_name": str(getattr(user, "last_name", "") or "").strip(),
+    }
 
-    user_key = str(int(user_id))
+
+async def remember_user(user: Any) -> None:
+    """Upsert a Telegram user without replacing existing balances/referrals."""
     try:
+        user_id = int(user.id)
+        user_key = str(user_id)
+        profile = _user_default(user)
         await users_collection.update_one(
-            {"_id": "referral_data"},
-            {
-                "$setOnInsert": {
-                    f"data.users.{user_key}": {
-                        "balance": 0,
-                        "refs": 0,
-                        "referred": False,
-                        "referrer_id": None,
-                    }
-                }
-            },
+            {"_id": "referral_data", f"data.users.{user_key}": {"$exists": False}},
+            {"$set": {f"data.users.{user_key}": profile}},
             upsert=True,
         )
-        known_users.add(user_id)
+        # Keep profile data current, but never touch wallet/referral fields.
+        await users_collection.update_one(
+            {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
+            {"$set": {
+                f"data.users.{user_key}.username": profile["username"],
+                f"data.users.{user_key}.first_name": profile["first_name"],
+                f"data.users.{user_key}.last_name": profile["last_name"],
+            }},
+        )
     except Exception:
-        logger.exception("Could not save user %s for future broadcasts", user_id)
+        logger.exception("Could not save user for future broadcasts")
 
 
-async def get_broadcast_recipients() -> list[int]:
-    document = await users_collection.find_one(
-        {"_id": "referral_data"}, {"data.users": 1}
-    )
-    data = document.get("data", {}) if isinstance(document, dict) else {}
+async def get_broadcast_recipients() -> list[str]:
+    doc = await users_collection.find_one({"_id": "referral_data"}, {"data.users": 1})
+    data = doc.get("data", {}) if isinstance(doc, dict) else {}
     users = data.get("users", {}) if isinstance(data, dict) else {}
     if not isinstance(users, dict):
         return []
-    return sorted({int(user_id) for user_id in users if str(user_id).isdigit()})
+    return sorted({str(uid) for uid in users if str(uid).isdigit()}, key=int)
 
 
-def message_description(message: Any) -> str:
-    """Build a short plain-text preview without changing the broadcast payload."""
-    text = message.text or message.caption or ""
-    if text:
-        text = text.strip()
-        if len(text) > 500:
-            text = text[:500] + "…"
-        return f"Content preview:\n{text}"
+async def load_broadcast_state() -> dict[str, Any]:
+    doc = await settings_collection.find_one({"_id": BROADCAST_STATE_ID})
+    state = doc.get("data", {}) if isinstance(doc, dict) else {}
+    return state if isinstance(state, dict) else {}
 
-    for attribute, label in (
-        ("photo", "Photo"),
-        ("video", "Video"),
-        ("document", "Document"),
-        ("audio", "Audio"),
-        ("voice", "Voice message"),
-        ("video_note", "Video note"),
-        ("animation", "Animation"),
-        ("sticker", "Sticker"),
-    ):
-        if getattr(message, attribute, None):
-            return f"Content: {label}"
-    return "Content: message"
+
+async def save_broadcast_state(state: dict[str, Any]) -> None:
+    state["updated_at"] = time.time()
+    await settings_collection.update_one(
+        {"_id": BROADCAST_STATE_ID}, {"$set": {"data": state}}, upsert=True
+    )
+
+
+async def clear_broadcast_state() -> None:
+    await settings_collection.update_one(
+        {"_id": BROADCAST_STATE_ID}, {"$set": {"data": {}}}, upsert=True
+    )
+
+
+def is_resumable_state(state: Any) -> bool:
+    if not isinstance(state, dict) or state.get("status") not in {
+        "running", "paused", "stopped", "interrupted"
+    }:
+        return False
+    users = state.get("all_users")
+    try:
+        return isinstance(users, list) and int(state.get("next_index", 0)) < len(users)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def broadcast_controls(status: str) -> InlineKeyboardMarkup | None:
+    if status == "running":
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("⏸ Pause", callback_data="broadcast_control_pause"),
+            InlineKeyboardButton("⏹ Stop & Save", callback_data="broadcast_control_stop"),
+        ]])
+    if status in {"paused", "stopped", "interrupted"}:
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton("▶ Resume", callback_data="broadcast_control_resume"),
+            InlineKeyboardButton("🗑 Discard", callback_data="broadcast_control_discard"),
+        ]])
+    return None
+
+
+async def send_slot(weight: int = 1) -> None:
+    global broadcast_next_send_at
+    loop = asyncio.get_running_loop()
+    async with broadcast_rate_lock:
+        now = loop.time()
+        send_at = max(now, broadcast_next_send_at)
+        broadcast_next_send_at = send_at + BROADCAST_MIN_INTERVAL * max(1, weight)
+        delay = send_at - now
+    if delay > 0:
+        await asyncio.sleep(delay)
+
+
+async def copy_to_recipient(bot: Any, recipient: str, source_chat_id: int, message_ids: list[int]) -> None:
+    await send_slot(len(message_ids))
+    if len(message_ids) > 1 and hasattr(bot, "copy_messages"):
+        await bot.copy_messages(
+            chat_id=int(recipient), from_chat_id=source_chat_id, message_ids=message_ids
+        )
+    else:
+        for message_id in message_ids:
+            await bot.copy_message(
+                chat_id=int(recipient), from_chat_id=source_chat_id, message_id=message_id
+            )
+
+
+async def edit_status(message: Any, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        logger.debug("Could not update broadcast status", exc_info=True)
+
+
+async def run_broadcast(context: ContextTypes.DEFAULT_TYPE, status_message: Any, state: dict[str, Any]) -> None:
+    global broadcast_active, broadcast_task, broadcast_state
+    global broadcast_pause_requested, broadcast_stop_requested, broadcast_discard_requested
+    all_users = [str(x) for x in state.get("all_users", [])]
+    source_chat_id = int(state["source_chat_id"])
+    message_ids = [int(x) for x in state.get("source_message_ids", [])]
+    total = len(all_users)
+    try:
+        next_index = max(0, int(state.get("next_index", 0)))
+        sent = max(0, int(state.get("sent_count", 0)))
+        failed = max(0, int(state.get("fail_count", 0)))
+    except (TypeError, ValueError, OverflowError):
+        next_index, sent, failed = 0, 0, 0
+    semaphore = asyncio.Semaphore(MAX_BROADCAST_WORKERS)
+
+    async def deliver(index: int) -> tuple[int, bool]:
+        nonlocal sent, failed
+        try:
+            async with semaphore:
+                try:
+                    await copy_to_recipient(context.bot, all_users[index], source_chat_id, message_ids)
+                except RetryAfter as exc:
+                    retry_after = exc.retry_after
+                    if isinstance(retry_after, timedelta):
+                        retry_after = retry_after.total_seconds()
+                    await asyncio.sleep(max(1.0, float(retry_after)))
+                    await copy_to_recipient(context.bot, all_users[index], source_chat_id, message_ids)
+            return index, True
+        except Exception as exc:
+            logger.debug("Broadcast delivery failed for %s (%s)", all_users[index], type(exc).__name__)
+            return index, False
+
+    try:
+        while next_index < total:
+            if broadcast_stop_requested:
+                break
+            if broadcast_pause_requested:
+                state["status"] = "paused"
+                state["next_index"] = next_index
+                state["sent_count"] = sent
+                state["fail_count"] = failed
+                await save_broadcast_state(state)
+                await edit_status(
+                    status_message,
+                    f"⏸ <b>Broadcast paused</b>\nSent: <b>{sent}</b> · Failed: <b>{failed}</b> · Remaining: <b>{total-next_index}</b>",
+                    broadcast_controls("paused"),
+                )
+                broadcast_pause_requested = False
+                broadcast_resume_event.clear()
+                await broadcast_resume_event.wait()
+                if broadcast_stop_requested:
+                    break
+                state["status"] = "running"
+                await save_broadcast_state(state)
+                continue
+
+            batch_end = min(total, next_index + MAX_BROADCAST_WORKERS)
+            results = await asyncio.gather(*(deliver(i) for i in range(next_index, batch_end)))
+            for _, ok in results:
+                if ok:
+                    sent += 1
+                else:
+                    failed += 1
+            next_index = batch_end
+            state.update(next_index=next_index, sent_count=sent, fail_count=failed, status="running")
+            await save_broadcast_state(state)
+            await edit_status(
+                status_message,
+                f"📢 <b>Broadcast sending…</b>\n✅ Sent: <b>{sent}</b> / ❌ Failed: <b>{failed}</b>\n⏳ Remaining: <b>{total-next_index}</b> / 👥 Total: <b>{total}</b>",
+                broadcast_controls("running"),
+            )
+
+        state.update(next_index=next_index, sent_count=sent, fail_count=failed)
+        if broadcast_discard_requested:
+            await clear_broadcast_state()
+            broadcast_state = None
+            await edit_status(status_message, "🗑 <b>Broadcast discarded and stopped.</b>")
+        elif broadcast_stop_requested:
+            state["status"] = "stopped"
+            await save_broadcast_state(state)
+            await edit_status(
+                status_message,
+                f"⏹ <b>Broadcast stopped; progress saved</b>\nSent: <b>{sent}</b> · Failed: <b>{failed}</b> · Remaining: <b>{total-next_index}</b>",
+                broadcast_controls("stopped"),
+            )
+        else:
+            state["status"] = "completed"
+            await save_broadcast_state(state)
+            await edit_status(
+                status_message,
+                f"✅ <b>Broadcast complete</b>\nTotal: <b>{total}</b>\nSent: <b>{sent}</b>\nFailed: <b>{failed}</b>",
+            )
+    except asyncio.CancelledError:
+        state.update(next_index=next_index, sent_count=sent, fail_count=failed, status="interrupted")
+        await save_broadcast_state(state)
+        raise
+    finally:
+        broadcast_active = False
+        broadcast_task = None
+        broadcast_pause_requested = False
+        broadcast_stop_requested = False
+        broadcast_discard_requested = False
+        broadcast_resume_event.set()
+
+
+def message_kind_and_preview(message: Any) -> tuple[str, str]:
+    if message.text:
+        return "Text", message.text.strip()[:800]
+    for attr, label in (("photo", "Photo"), ("video", "Video"), ("document", "Document"),
+                        ("audio", "Audio"), ("voice", "Voice note"), ("video_note", "Video note"),
+                        ("animation", "Animation"), ("sticker", "Sticker")):
+        if getattr(message, attr, None):
+            return label, (message.caption or "").strip()[:800]
+    return "Media message", (message.caption or "").strip()[:800]
+
+
+async def create_preview(message: Any, context: ContextTypes.DEFAULT_TYPE, message_ids: list[int]) -> None:
+    recipients = await get_broadcast_recipients()
+    kind, preview_body = message_kind_and_preview(message)
+    broadcast_id = uuid.uuid4().hex[:12]
+    context.user_data["pending_broadcast"] = {
+        "broadcast_id": broadcast_id,
+        "chat_id": int(message.chat_id),
+        "message_ids": [int(x) for x in message_ids],
+        "created_at": time.time(),
+    }
+    context.user_data.pop("broadcast_media_group", None)
+    if len(message_ids) > 1:
+        kind = f"Photo album ({len(message_ids)} photos)"
+    text = (
+        "📢 <b>Broadcast preview</b>\n\n"
+        f"Type: <b>{kind}</b>\nRecipients: <b>{len(recipients)}</b>"
+        + (f"\n\n<blockquote>{preview_body.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')}</blockquote>" if preview_body else "")
+        + "\n\n<b>Send this to all saved users?</b>"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Confirm & Send", callback_data=f"{BROADCAST_CONFIRM_PREFIX}{broadcast_id}"),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"{BROADCAST_CANCEL_PREFIX}{broadcast_id}"),
+    ]])
+    await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
-    if message is None or user is None:
+    if message is None or user is None or message.chat.type != "private":
         return
-
-    # Keep the broadcast controls in the owner's private chat only.
-    if message.chat.type != "private":
-        return
-
     if user.id != OWNER_ID:
-        # Reply first; a slow/unavailable MongoDB must not delay the notice.
-        context.application.create_task(
-            remember_user(context.application, user.id),
-            update=update,
-            name=f"remember-broadcast-user-{user.id}",
-        )
-        await message.reply_text(
-            SERVICE_UNAVAILABLE_TEXT,
-            reply_markup=SERVICE_UNAVAILABLE_MARKUP,
-            parse_mode="HTML",
-        )
+        asyncio.create_task(remember_user(user))
+        await message.reply_text(SERVICE_UNAVAILABLE_TEXT, reply_markup=SERVICE_UNAVAILABLE_MARKUP, parse_mode="HTML")
         return
 
     text = message.text or ""
     command = text.split(maxsplit=1)[0].split("@", 1)[0].casefold() if text else ""
-
-    if command == "/cancel":
+    if command in {"/cancel", "/broadcast_cancel"}:
         context.user_data.pop("waiting_for_broadcast", None)
         context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("broadcast_media_group", None)
         await message.reply_text("Broadcast cancelled. Nothing was sent.")
         return
-
     if command == "/broadcast":
         context.user_data["waiting_for_broadcast"] = True
         context.user_data.pop("pending_broadcast", None)
-        await message.reply_text(
-            "Send the message, photo, video, document, or other single item to broadcast.\n"
-            "Use /cancel to stop."
-        )
+        await message.reply_text("Send text, photo, video, document, audio, or a photo album to broadcast.\nUse /cancel to stop.")
         return
 
     if context.user_data.get("waiting_for_broadcast"):
+        media_group_id = getattr(message, "media_group_id", None)
+        if media_group_id:
+            group = context.user_data.get("broadcast_media_group")
+            if group and group["media_group_id"] != str(media_group_id):
+                await message.reply_text("Pehle current photo album ka preview aane dein.")
+                return
+            if not group:
+                group = {"media_group_id": str(media_group_id), "messages": [], "task": None}
+                context.user_data["broadcast_media_group"] = group
+            if all(int(m.message_id) != int(message.message_id) for m in group["messages"]):
+                group["messages"].append(message)
+            if group.get("task") and not group["task"].done():
+                group["task"].cancel()
+            async def finalize() -> None:
+                await asyncio.sleep(1.5)
+                if context.user_data.get("broadcast_media_group") is group:
+                    messages = sorted(group["messages"], key=lambda m: int(m.message_id))
+                    context.user_data.pop("waiting_for_broadcast", None)
+                    await create_preview(messages[0], context, [m.message_id for m in messages])
+            group["task"] = asyncio.create_task(finalize())
+            return
         context.user_data.pop("waiting_for_broadcast", None)
-        broadcast_id = uuid.uuid4().hex[:12]
-        context.user_data["pending_broadcast"] = {
-            "id": broadcast_id,
-            "chat_id": int(message.chat_id),
-            "message_id": int(message.message_id),
-            "created_at": time.time(),
-        }
-        try:
-            recipient_count = len(await get_broadcast_recipients())
-        except Exception:
-            logger.exception("Could not count broadcast recipients")
-            recipient_count = 0
-        preview = (
-            "Broadcast preview\n\n"
-            f"Recipients: {recipient_count}\n"
-            f"{message_description(message)}\n\n"
-            "Send this to all saved users?"
-        )
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                "✅ Confirm & Send",
-                callback_data=f"{BROADCAST_CONFIRM_PREFIX}{broadcast_id}",
-            ),
-            InlineKeyboardButton(
-                "❌ Cancel",
-                callback_data=f"{BROADCAST_CANCEL_PREFIX}{broadcast_id}",
-            ),
-        ]])
-        await message.reply_text(preview, reply_markup=keyboard)
+        await create_preview(message, context, [message.message_id])
         return
 
-    await message.reply_text("Owner controls: use /broadcast to send a message to saved users.")
+    await message.reply_text("Owner controls: /broadcast se message send karein.")
 
 
-async def send_broadcast(
-    context: ContextTypes.DEFAULT_TYPE,
-    status_message: Any,
-    source_chat_id: int,
-    source_message_id: int,
-    recipients: list[int],
-) -> None:
-    global BROADCAST_ACTIVE
-    sent = 0
-    failed = 0
-    total = len(recipients)
-
-    for index, recipient_id in enumerate(recipients, start=1):
-        try:
-            await context.bot.copy_message(
-                chat_id=recipient_id,
-                from_chat_id=source_chat_id,
-                message_id=source_message_id,
-            )
-            sent += 1
-        except RetryAfter as exc:
-            retry_after = exc.retry_after
-            if isinstance(retry_after, timedelta):
-                retry_after = retry_after.total_seconds()
-            await asyncio.sleep(max(1.0, float(retry_after)))
-            try:
-                await context.bot.copy_message(
-                    chat_id=recipient_id,
-                    from_chat_id=source_chat_id,
-                    message_id=source_message_id,
-                )
-                sent += 1
-            except Exception:
-                failed += 1
-        except Exception:
-            failed += 1
-
-        if index % 25 == 0 or index == total:
-            try:
-                await status_message.edit_text(
-                    f"Broadcast running…\nSent: {sent}\nFailed: {failed}\n"
-                    f"Progress: {index}/{total}"
-                )
-            except Exception:
-                logger.debug("Could not update broadcast progress", exc_info=True)
-        await asyncio.sleep(0.05)
-
-    try:
-        await status_message.edit_text(
-            f"Broadcast complete.\nTotal: {total}\nSent: {sent}\nFailed: {failed}"
-        )
-    except Exception:
-        logger.debug("Could not display final broadcast status", exc_info=True)
-    BROADCAST_ACTIVE = False
-
-
-async def handle_broadcast_callback(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    global BROADCAST_ACTIVE
+async def handle_broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global broadcast_active, broadcast_task, broadcast_state
+    global broadcast_pause_requested, broadcast_stop_requested, broadcast_discard_requested
     query = update.callback_query
     if query is None:
         return
     if query.from_user.id != OWNER_ID:
         await query.answer("Owner only.", show_alert=True)
         return
-
     data = query.data or ""
-    pending = context.user_data.get("pending_broadcast")
-    expected_id = pending.get("id") if isinstance(pending, dict) else None
-    if not expected_id or not data.endswith(expected_id):
-        await query.answer("This preview is no longer active.", show_alert=True)
-        return
 
     if data.startswith(BROADCAST_CANCEL_PREFIX):
+        pending = context.user_data.get("pending_broadcast")
+        if not isinstance(pending, dict) or not data.endswith(str(pending.get("broadcast_id"))):
+            await query.answer("This preview is no longer active.", show_alert=True)
+            return
         context.user_data.pop("pending_broadcast", None)
         await query.answer("Broadcast cancelled.")
         await query.edit_message_text("Broadcast cancelled. Nothing was sent.")
         return
 
-    if not data.startswith(BROADCAST_CONFIRM_PREFIX):
-        await query.answer()
-        return
-
-    if BROADCAST_ACTIVE:
-        await query.answer("A broadcast is already running.", show_alert=True)
-        return
-
-    try:
+    if data.startswith(BROADCAST_CONFIRM_PREFIX):
+        pending = context.user_data.get("pending_broadcast")
+        if not isinstance(pending, dict) or not data.endswith(str(pending.get("broadcast_id"))):
+            await query.answer("This preview is no longer active.", show_alert=True)
+            return
+        if time.time() - float(pending.get("created_at", 0)) > 15 * 60:
+            context.user_data.pop("pending_broadcast", None)
+            await query.answer("Preview expired.", show_alert=True)
+            await query.edit_message_text("Preview expired. Nothing was sent.")
+            return
+        if broadcast_active:
+            await query.answer("A broadcast is already running.", show_alert=True)
+            return
+        saved = await load_broadcast_state()
+        if is_resumable_state(saved):
+            await query.answer("Saved broadcast pending hai; pehle resume ya discard karein.", show_alert=True)
+            return
         recipients = await get_broadcast_recipients()
-    except Exception:
-        logger.exception("Could not read broadcast recipients")
-        await query.answer("Could not load the saved users.", show_alert=True)
+        if not recipients:
+            await query.answer("No saved users found.", show_alert=True)
+            await query.edit_message_text("No saved users were found; nothing was sent.")
+            return
+        message_ids = [int(x) for x in pending.get("message_ids", [])]
+        state = {
+            "broadcast_id": pending["broadcast_id"], "created_by": OWNER_ID,
+            "created_at": time.time(), "source_chat_id": int(pending["chat_id"]),
+            "source_message_ids": message_ids, "all_users": recipients,
+            "next_index": 0, "sent_count": 0, "fail_count": 0, "status": "running",
+        }
+        context.user_data.pop("pending_broadcast", None)
+        broadcast_state = state
+        await save_broadcast_state(state)
+        await query.answer("Broadcast started.")
+        await query.edit_message_text(
+            f"📢 <b>Broadcast sending…</b>\nRecipients: <b>{len(recipients)}</b>",
+            parse_mode="HTML", reply_markup=broadcast_controls("running"),
+        )
+        broadcast_active = True
+        broadcast_task = asyncio.create_task(run_broadcast(context, query.message, state))
         return
 
-    context.user_data.pop("pending_broadcast", None)
-    if not recipients:
-        await query.answer("No saved users were found.", show_alert=True)
-        await query.edit_message_text("No saved users were found; nothing was sent.")
-        return
+    if data.startswith(BROADCAST_CONTROL_PREFIX):
+        action = data.removeprefix(BROADCAST_CONTROL_PREFIX)
+        state = broadcast_state if isinstance(broadcast_state, dict) else await load_broadcast_state()
+        if action == "pause" and broadcast_active:
+            broadcast_pause_requested = True
+            await query.answer("Current batch ke baad pause hoga.")
+            return
+        if action == "stop":
+            if broadcast_active:
+                broadcast_stop_requested = True
+                broadcast_resume_event.set()
+                await query.answer("Broadcast stop ho raha hai; progress save rahegi.")
+            elif is_resumable_state(state):
+                state["status"] = "stopped"
+                broadcast_state = state
+                await save_broadcast_state(state)
+                await query.answer("Progress saved.")
+            else:
+                await query.answer("No resumable broadcast.", show_alert=True)
+            return
+        if action == "discard":
+            broadcast_discard_requested = True
+            broadcast_stop_requested = True
+            broadcast_resume_event.set()
+            if broadcast_task and not broadcast_task.done():
+                broadcast_task.cancel()
+                await asyncio.gather(broadcast_task, return_exceptions=True)
+            await clear_broadcast_state()
+            broadcast_state = None
+            broadcast_active = False
+            broadcast_task = None
+            await query.answer("Broadcast discarded.")
+            await query.edit_message_text("🗑 <b>Broadcast discarded and stopped.</b>", parse_mode="HTML")
+            return
+        if action == "resume":
+            if broadcast_active:
+                broadcast_pause_requested = False
+                broadcast_resume_event.set()
+                await query.answer("Broadcast resumed.")
+                return
+            if not is_resumable_state(state):
+                await query.answer("No saved broadcast found.", show_alert=True)
+                return
+            state = dict(state)
+            state["all_users"] = [str(x) for x in state["all_users"]]
+            state["status"] = "running"
+            broadcast_state = state
+            broadcast_active = True
+            await save_broadcast_state(state)
+            await query.answer("Saved broadcast resumed.")
+            await query.edit_message_text(
+                f"▶ <b>Broadcast resumed</b>\nSent: <b>{state.get('sent_count', 0)}</b> · Failed: <b>{state.get('fail_count', 0)}</b>",
+                parse_mode="HTML", reply_markup=broadcast_controls("running"),
+            )
+            broadcast_task = asyncio.create_task(run_broadcast(context, query.message, state))
+            return
+        await query.answer("Unknown broadcast control.", show_alert=True)
 
-    BROADCAST_ACTIVE = True
-    await query.answer("Broadcast started.")
-    await query.edit_message_text(f"Broadcast running…\nRecipients: {len(recipients)}")
-    await send_broadcast(
-        context,
-        query.message,
-        int(pending["chat_id"]),
-        int(pending["message_id"]),
-        recipients,
-    )
+
+async def reconcile_checkpoint(application: Application) -> None:
+    global broadcast_state
+    state = await load_broadcast_state()
+    if is_resumable_state(state):
+        broadcast_state = state
+        if state.get("status") == "running":
+            state["status"] = "interrupted"
+            await save_broadcast_state(state)
+            logger.warning("Recovered interrupted broadcast checkpoint; manual resume required")
 
 
 async def close_mongo_client(application: Application) -> None:
@@ -325,15 +538,13 @@ async def close_mongo_client(application: Application) -> None:
 
 def build_application() -> Application:
     application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
+        ApplicationBuilder().token(BOT_TOKEN)
+        .post_init(reconcile_checkpoint)
         .post_shutdown(close_mongo_client)
         .build()
     )
-    application.add_handler(CallbackQueryHandler(handle_broadcast_callback))
-    application.add_handler(
-        MessageHandler(filters.ALL & filters.ChatType.PRIVATE, handle_message)
-    )
+    application.add_handler(CallbackQueryHandler(handle_broadcast_callback, pattern=r"^broadcast_(?:confirm_|cancel_|control_).+"))
+    application.add_handler(MessageHandler(filters.ALL & filters.ChatType.PRIVATE, handle_message))
     return application
 
 

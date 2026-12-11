@@ -42,18 +42,23 @@ if not BOT_TOKEN:
 if not MONGO_URI:
     raise RuntimeError("MONGO_URI environment variable is required")
 
-mongo_client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=10000)
+mongo_client = AsyncIOMotorClient(
+    MONGO_URI,
+    serverSelectionTimeoutMS=3000,
+    connectTimeoutMS=3000,
+    socketTimeoutMS=5000,
+)
 users_collection = mongo_client["krishna_otp_bot"]["users"]
 
 SERVICE_UNAVAILABLE_TEXT = (
-    "❌ 𝐓ʜɪꜱ 𝐒ᴇʀᴠɪᴄᴇ 𝐈ꜱ 𝐔ɴᴀᴠᴀɪʟᴀʙʟᴇ 𝐃ᴜᴇ 𝐓ᴏ 𝐆ᴏᴠᴇʀɴᴍᴇɴᴛ 𝐆ᴜɪᴅᴇʟɪɴᴇꜱ.\n\n"
-    "💎 𝐖ᴀɴᴛ 𝐓ᴏ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ?\n\n"
-    "🚀 𝐉ᴏɪɴ 𝐎ᴜʀ 𝐏ʀɪᴠᴀᴛᴇ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐂ᴏɴᴛɪɴᴜᴇ 𝐔ꜱɪɴɢ 𝐘ᴏᴜʀ 𝐂ʀᴇᴅɪᴛꜱ!\n\n"
-    "⚡ 𝐉ᴏɪɴ 𝐍ᴏᴡ 𝐀ɴᴅ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ!\n\n"
-    "❌ 6318808555059157803\n"
-    "💎 6242480028362216755\n"
-    "🚀 6231283430873635587\n"
-    "⚡ 5260282846706175038"
+    '<tg-emoji emoji-id="6318808555059157803">❌</tg-emoji> 𝐓ʜɪꜱ 𝐒ᴇʀᴠɪᴄᴇ 𝐈ꜱ 𝐔ɴᴀᴠᴀɪʟᴀʙʟᴇ 𝐃ᴜᴇ 𝐓ᴏ 𝐆ᴏᴠᴇʀɴᴍᴇɴᴛ 𝐆ᴜɪᴅᴇʟɪɴᴇꜱ.\n\n'
+    '<tg-emoji emoji-id="6242480028362216755">💎</tg-emoji> 𝐖ᴀɴᴛ 𝐓ᴏ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ?\n\n'
+    '<tg-emoji emoji-id="6231283430873635587">🚀</tg-emoji> 𝐉ᴏɪɴ 𝐎ᴜʀ 𝐏ʀɪᴠᴀᴛᴇ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐂ᴏɴᴛɪɴᴜᴇ 𝐔ꜱɪɴɢ 𝐘ᴏᴜʀ 𝐂ʀᴇᴅɪᴛꜱ!\n\n'
+    '<tg-emoji emoji-id="5260282846706175038">⚡</tg-emoji> 𝐉ᴏɪɴ 𝐍ᴏᴡ 𝐀ɴᴅ 𝐔ꜱᴇ 𝐘ᴏᴜʀ 𝐑ᴇᴍᴀɪɴɪɴɢ 𝐂ʀᴇᴅɪᴛꜱ!\n\n'
+    '<tg-emoji emoji-id="6318808555059157803">❌</tg-emoji>\n'
+    '<tg-emoji emoji-id="6242480028362216755">💎</tg-emoji>\n'
+    '<tg-emoji emoji-id="6231283430873635587">🚀</tg-emoji>\n'
+    '<tg-emoji emoji-id="5260282846706175038">⚡</tg-emoji>'
 )
 SERVICE_UNAVAILABLE_MARKUP = InlineKeyboardMarkup(
     [[InlineKeyboardButton("🚀 𝐉ᴏɪɴ 𝐍ᴏᴡ", url="https://t.me/krishnaXotp/799")]]
@@ -62,26 +67,6 @@ SERVICE_UNAVAILABLE_MARKUP = InlineKeyboardMarkup(
 BROADCAST_CONFIRM_PREFIX = "broadcast_confirm_"
 BROADCAST_CANCEL_PREFIX = "broadcast_cancel_"
 BROADCAST_ACTIVE = False
-
-
-async def load_known_users(application: Application) -> None:
-    """Load the existing recipient map used by the previous bot version."""
-    try:
-        await mongo_client.admin.command("ping")
-        document = await users_collection.find_one(
-            {"_id": "referral_data"}, {"data.users": 1}
-        )
-        data = document.get("data", {}) if isinstance(document, dict) else {}
-        users = data.get("users", {}) if isinstance(data, dict) else {}
-        application.bot_data["known_users"] = {
-            int(user_id)
-            for user_id in users
-            if str(user_id).isdigit()
-        } if isinstance(users, dict) else set()
-        logger.info("Loaded %s broadcast recipients", len(application.bot_data["known_users"]))
-    except Exception:
-        application.bot_data["known_users"] = set()
-        logger.exception("Could not load existing broadcast recipients")
 
 
 async def remember_user(application: Application, user_id: int) -> None:
@@ -157,10 +142,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     if user.id != OWNER_ID:
-        await remember_user(context.application, user.id)
+        # Reply first; a slow/unavailable MongoDB must not delay the notice.
+        context.application.create_task(
+            remember_user(context.application, user.id),
+            update=update,
+            name=f"remember-broadcast-user-{user.id}",
+        )
         await message.reply_text(
             SERVICE_UNAVAILABLE_TEXT,
             reply_markup=SERVICE_UNAVAILABLE_MARKUP,
+            parse_mode="HTML",
         )
         return
 
@@ -340,7 +331,6 @@ def build_application() -> Application:
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .post_init(load_known_users)
         .post_shutdown(close_mongo_client)
         .build()
     )

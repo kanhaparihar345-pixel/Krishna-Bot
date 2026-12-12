@@ -19,6 +19,7 @@ except ImportError:
 from motor.motor_asyncio import AsyncIOMotorClient
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import RetryAfter
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -560,8 +561,25 @@ async def close_mongo_client(application: Application) -> None:
 
 
 def build_application() -> Application:
+    telegram_request = HTTPXRequest(
+        connection_pool_size=64,
+        connect_timeout=30.0,
+        read_timeout=60.0,
+        write_timeout=60.0,
+        pool_timeout=30.0,
+    )
+    updates_request = HTTPXRequest(
+        connection_pool_size=16,
+        connect_timeout=30.0,
+        read_timeout=90.0,
+        write_timeout=60.0,
+        pool_timeout=30.0,
+    )
     application = (
-        ApplicationBuilder().token(BOT_TOKEN)
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .request(telegram_request)
+        .get_updates_request(updates_request)
         .post_init(reconcile_checkpoint)
         .post_shutdown(close_mongo_client)
         .build()
@@ -572,7 +590,11 @@ def build_application() -> Application:
 
 
 def main() -> None:
-    build_application().run_polling(allowed_updates=Update.ALL_TYPES)
+    build_application().run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        bootstrap_retries=-1,
+        poll_interval=1.0,
+    )
 
 
 if __name__ == "__main__":

@@ -322,7 +322,16 @@ def message_kind_and_preview(message: Any) -> tuple[str, str]:
 
 
 async def create_preview(message: Any, context: ContextTypes.DEFAULT_TYPE, message_ids: list[int]) -> None:
-    recipients = await get_broadcast_recipients()
+    try:
+        recipients = await get_broadcast_recipients()
+    except Exception:
+        logger.exception("Could not load broadcast recipients")
+        context.user_data["waiting_for_broadcast"] = True
+        await message.reply_text(
+            "Broadcast preview nahi ban paya. MongoDB se users load nahi ho rahe. "
+            "Bot logs/MONGO_URI check karke dobara try karein."
+        )
+        return
     kind, preview_body = message_kind_and_preview(message)
     broadcast_id = uuid.uuid4().hex[:12]
     context.user_data["pending_broadcast"] = {
@@ -344,7 +353,14 @@ async def create_preview(message: Any, context: ContextTypes.DEFAULT_TYPE, messa
         InlineKeyboardButton("✅ Confirm & Send", callback_data=f"{BROADCAST_CONFIRM_PREFIX}{broadcast_id}"),
         InlineKeyboardButton("❌ Cancel", callback_data=f"{BROADCAST_CANCEL_PREFIX}{broadcast_id}"),
     ]])
-    await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+    try:
+        await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except Exception:
+        logger.exception("Could not send broadcast preview")
+        context.user_data["waiting_for_broadcast"] = True
+        await message.reply_text(
+            "Broadcast preview send nahi ho paya. Message dobara bhejein ya /cancel karein."
+        )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -394,7 +410,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             group["task"] = asyncio.create_task(finalize())
             return
         context.user_data.pop("waiting_for_broadcast", None)
-        await create_preview(message, context, [message.message_id])
+        try:
+            await create_preview(message, context, [message.message_id])
+        except Exception:
+            logger.exception("Broadcast preview handler failed")
+            context.user_data["waiting_for_broadcast"] = True
+            await message.reply_text(
+                "Broadcast preview me error aa gaya. Message dobara bhejein ya /cancel karein."
+            )
         return
 
     await message.reply_text("Owner controls: /broadcast se message send karein.")

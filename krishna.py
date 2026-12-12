@@ -47,7 +47,7 @@ mongo_client = AsyncIOMotorClient(
     MONGO_URI,
     serverSelectionTimeoutMS=5000,
     connectTimeoutMS=5000,
-    socketTimeoutMS=15000,
+    socketTimeoutMS=60000,
 )
 db = mongo_client["krishna_otp_bot"]
 users_collection = db["users"]
@@ -121,12 +121,29 @@ async def remember_user(user: Any) -> None:
 
 
 async def get_broadcast_recipients() -> list[str]:
-    doc = await users_collection.find_one({"_id": "referral_data"}, {"data.users": 1})
-    data = doc.get("data", {}) if isinstance(doc, dict) else {}
-    users = data.get("users", {}) if isinstance(data, dict) else {}
-    if not isinstance(users, dict):
+    # referral_data keeps users under one large Mongo document.  Do not project
+    # data.users to the bot: that downloads every balance/profile and can hit
+    # Atlas socket timeouts as the user base grows.  Extract only object keys
+    # on the MongoDB server and return the tiny ID-only result.
+    pipeline = [
+        {"$match": {"_id": "referral_data"}},
+        {"$project": {
+            "user_ids": {
+                "$map": {
+                    "input": {"$objectToArray": {"$ifNull": ["$data.users", {}]}},
+                    "as": "user",
+                    "in": "$$user.k",
+                }
+            }
+        }},
+    ]
+    rows = await users_collection.aggregate(pipeline, maxTimeMS=30000).to_list(length=1)
+    if not rows or not isinstance(rows[0], dict):
         return []
-    return sorted({str(uid) for uid in users if str(uid).isdigit()}, key=int)
+    user_ids = rows[0].get("user_ids", [])
+    if not isinstance(user_ids, list):
+        return []
+    return sorted({str(uid) for uid in user_ids if str(uid).isdigit()}, key=int)
 
 
 async def load_broadcast_state() -> dict[str, Any]:

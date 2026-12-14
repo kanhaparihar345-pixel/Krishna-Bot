@@ -10237,6 +10237,9 @@ async def _execute_full_cumulative_scan_unlocked(
                     reason = node.get("_scan_reason")
                     if node.get("_scan_ping_probe_unavailable"):
                         funnel["ping_recheck_inconclusive"] += 1
+                        add_owner_scan_review_record(
+                            number_review_snapshot, "ping_inconclusive",
+                            str(srv_name), node)
                     if reason in OWNER_SCAN_REASON_CATEGORIES:
                         add_owner_scan_review_record(
                             number_review_snapshot, OWNER_SCAN_REASON_CATEGORIES[reason],
@@ -18183,6 +18186,7 @@ async def send_deposit_qr_prompt(
 
 
 OWNER_SCAN_REVIEW_LABELS = {
+    "ping_inconclusive": "📡 Ping Recheck Inconclusive",
     "text_filter": "🧹 Admin Text Filter",
     "under_min_messages": f"📉 Removed: Under {FIREBASE_MIN_DEVICE_MESSAGES} Messages",
     "active_24h": "⏱ Active in Last 24 Hours",

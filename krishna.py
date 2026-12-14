@@ -14822,7 +14822,8 @@ async def background_sms_checker(
                             # deliver the actual incoming SMS to this active session.
                             notified = await deliver_session_sms_notification(
                                 context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name)
+                                latest_val, service_name=service_name,
+                                premium=True)
                             if not notified:
                                 logger.error(
                                     "SMS not notified after duplicate-number claim: user=%s device=%s message=%s reason=previous_session_claim_and_fallback_DM_failed",

@@ -9036,9 +9036,12 @@ async def check_number_command(
 async def perform_deep_firebase_scan() -> str:
     total_dbs = sum(len(urls) for urls in servers_data.values())
     stats = scan_telemetry_status.get("deep_stats", {})
+    funnel = stats.get("number_funnel", {})
+    funnel_values = dict(funnel) if isinstance(funnel, dict) else {}
     # Keep the report useful even before the first detailed scan completes.
     active_nodes = sum(
-        len(cached_servers_pool.get(server, [])) for server in servers_data)
+        len(pool) for pool in cached_servers_pool.values()
+        if isinstance(pool, list))
     available_by_server = {
         str(server): len(recent_otp_device_pool(server))
         for server in servers_data
@@ -9047,17 +9050,73 @@ async def perform_deep_firebase_scan() -> str:
     total_devices = int(stats.get("total_devices", 0))
     active_devices = int(stats.get("active_devices", 0))
     offline_devices = int(stats.get("offline_devices", 0))
+    database_scan_results = scan_telemetry_status.get("database_scan_results", [])
+    if not isinstance(database_scan_results, list):
+        database_scan_results = []
+    unknown_snapshot_devices = sum(
+        max(0, int(item.get("snapshot_unknown", item.get("unknown", 0)) or 0))
+        for item in database_scan_results if isinstance(item, dict)
+    )
+    failed_database_scans = sum(
+        1 for item in database_scan_results if isinstance(item, dict)
+        and str(item.get("outcome", "")).casefold() in {"failed", "exception"}
+    )
     under_30 = int(stats.get("under_30", 0))
     history_unavailable = int(stats.get("history_unavailable", 0))
     history_transient_failed = int(stats.get("history_transient_failed", 0))
     eligible_30_plus = int(stats.get("eligible_30_plus", 0))
     sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
-    available_pool = int(stats.get("available_user_pool", recent_numbers))
+    available_pool = recent_numbers
     status_accounted = active_devices + offline_devices
     status_gap = max(0, total_devices - status_accounted)
     discovered_not_cached = max(0, total_devices - active_nodes)
     cached_but_not_available = max(0, active_nodes - available_pool)
+    pool_cache_delta = available_pool - active_nodes
+    funnel_online = int(funnel.get("online", active_devices) or 0)
+    funnel_scope = str(funnel.get("scope", "full_scan"))
+    funnel_rows = [
+        ("Ping unavailable", "ping_unavailable"),
+        ("History transiently failed", "history_transient_failed"),
+        ("History missing/unavailable", "history_unavailable"),
+        ("Admin text filter", "admin_text_filtered"),
+        ("SIM/eSIM replacement request", "sim_replacement"),
+        ("No number extracted", "no_number"),
+        ("Blocked number", "blocked_number"),
+        ("Last OTP older than 48h", "stale_48h"),
+        ("Forwarding safety rule", "forwarding_safety"),
+        ("Ping became stale during inspection", "stale_ping"),
+        ("Other/uncategorized exclusions", "other_online_excluded"),
+    ]
+    if funnel:
+        categorized_removals = sum(
+            max(0, int(funnel.get(key, 0) or 0))
+            for label, key in funnel_rows if key != "other_online_excluded"
+        )
+        accepted_by_scan = max(0, int(funnel.get("accepted_scan", 0) or 0))
+        funnel_rows = [
+            (label, key) if key != "other_online_excluded"
+            else (label, "_computed_other")
+            for label, key in funnel_rows
+        ]
+        funnel_values["_computed_other"] = max(
+            0, funnel_online - categorized_removals - accepted_by_scan)
+    remaining = funnel_online
+    funnel_lines = []
+    for label, key in funnel_rows:
+        removed = max(0, int(funnel_values.get(key, 0) or 0))
+        remaining = max(0, remaining - removed)
+        funnel_lines.append(
+            f"− <b>{html.escape(label)}:</b> <code>{removed}</code> → "
+            f"<code>{remaining}</code> remain")
+    funnel_lines.append(
+        f"✅ <b>Accepted fresh in this scan:</b> <code>{int(funnel_values.get('accepted_scan', remaining) or 0)}</code>")
+    accepted_count = int(funnel_values.get("accepted_scan", remaining) or 0)
+    funnel_balance = remaining - accepted_count
+    if funnel_balance:
+        funnel_lines.append(
+            f"⚠️ <b>Funnel balance difference:</b> <code>{funnel_balance:+d}</code> (review uncategorized scan outcomes)")
+    funnel_report = "\n".join(funnel_lines)
     server_available_lines = "\n".join(
         f"• <b>{html.escape(server)}</b>: <code>{count}</code> available"
         for server, count in sorted(available_by_server.items())
@@ -9066,6 +9125,8 @@ async def perform_deep_firebase_scan() -> str:
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🌐 <b>Configured Firebase Databases:</b> <code>{total_dbs}</code>\n"
+        f"⚠️ <b>Firebase database reads failed in current scan:</b> <code>{failed_database_scans}</code>\n"
+        f"❔ <b>Unknown-status devices in current Firebase snapshots:</b> <code>{unknown_snapshot_devices}</code>\n"
         f"📱 <b>Devices Discovered:</b> <code>{total_devices}</code>\n"
         f"🟢 <b>Online:</b> <code>{active_devices}</code>\n"
         f"⚫ <b>Offline:</b> <code>{offline_devices}</code>\n"
@@ -9075,9 +9136,13 @@ async def perform_deep_firebase_scan() -> str:
         f"💎 <b>Available to Users:</b> <code>{available_pool}</code>\n"
         f"🟡 <b>Cached but currently filtered:</b> <code>{cached_but_not_available}</code>\n"
         f"📉 <b>Discovered but not in current cache:</b> <code>{discovered_not_cached}</code>\n"
-        f"<i>Online + offline = discovered snapshot; filter counters below can overlap.</i>\n\n"
+        f"{'⚠️ <b>Pool/cache count difference:</b> <code>+' + str(pool_cache_delta) + '</code> (available exceeds cached; live/cache snapshots differ)\n' if pool_cache_delta > 0 else ''}"
+        f"<i>Cache and available counts are live pool values; the funnel below is the latest scan snapshot and is not subtracted from cache totals.</i>\n\n"
+        f"🧮 <b>Sequential Online → Accepted Funnel</b>\n"
+        f"🟢 <b>{'Online in new-device scan batch' if funnel_scope == 'new_devices_only' else 'Online in scan snapshot'}:</b> <code>{funnel_online}</code>\n"
+        f"{funnel_report}\n\n"
         f"🖥 <b>Available Numbers by Server</b>\n{server_available_lines}\n\n"
-        f"🧮 <b>Eligibility &amp; active filters</b>\n"
+        f"🧮 <b>Scan diagnostics (reference only)</b>\n"
         f"⚠️ <b>History Missing/Unavailable:</b> <code>{history_unavailable}</code>\n"
         f"⚠️ <b>History Transiently Failed (old cache kept if available):</b> <code>{history_transient_failed}</code>\n"
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
@@ -9793,6 +9858,17 @@ async def _execute_full_cumulative_scan_unlocked(
         "history_transient_failed": 0, "blocked_number_filtered": 0,
         "repeated_spam_no_otp": 0,
         "stale_at_inspection": 0, "stale_last_seen_48h": 0,
+        "number_funnel": {
+            "discovered": 0, "online": 0, "offline": 0,
+            "scope": "new_devices_only" if skip_existing_devices else "full_scan",
+            "ping_unavailable": 0, "history_transient_failed": 0,
+            "history_unavailable": 0, "admin_text_filtered": 0,
+            "sim_replacement": 0, "no_number": 0,
+            "under_30": 0, "repeated_spam_no_otp": 0,
+            "blocked_number": 0, "stale_48h": 0,
+            "forwarding_safety": 0, "stale_ping": 0,
+            "other_online_excluded": 0, "accepted_scan": 0,
+        },
     }
     number_review_snapshot = empty_owner_scan_review(source="completed_scan")
     scan_telemetry_status["text_filter_rule_counts"] = {}
@@ -10136,10 +10212,14 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     scan_seen_devices.add(node_identity)
                     scan_stats["total_devices"] += 1
+                    funnel = scan_stats["number_funnel"]
+                    funnel["discovered"] += 1
                     if node.get("_scan_online"):
                         scan_stats["active_devices"] += 1
+                        funnel["online"] += 1
                     else:
                         scan_stats["offline_devices"] += 1
+                        funnel["offline"] += 1
                     reason = node.get("_scan_reason")
                     if reason in OWNER_SCAN_REASON_CATEGORIES:
                         add_owner_scan_review_record(
@@ -10162,18 +10242,30 @@ async def _execute_full_cumulative_scan_unlocked(
                             add_owner_scan_review_record(
                                 number_review_snapshot, "stale_at_inspection",
                                 str(srv_name), node)
-                    if reason == "history_transient_failure":
+                    if not node.get("_scan_online"):
+                        continue
+                    if reason == "ping_unavailable":
+                        funnel["ping_unavailable"] += 1
+                    elif reason == "admin_filtered":
+                        funnel["admin_text_filtered"] += 1
+                    elif reason == "history_transient_failure":
+                        funnel["history_transient_failed"] += 1
                         scan_stats["history_transient_failed"] += 1
                         transient_history_refresh[node_identity] = node
                     elif reason == "history_unavailable":
+                        funnel["history_unavailable"] += 1
                         scan_stats["history_unavailable"] += 1
                     elif reason == "under_30":
+                        funnel["under_30"] += 1
                         scan_stats["under_30"] += 1
                     elif reason == "sim_replacement":
+                        funnel["sim_replacement"] += 1
                         scan_stats["sim_replacement"] += 1
                     elif reason == "no_number":
+                        funnel["no_number"] += 1
                         scan_stats["no_number"] += 1
                     elif reason == "repeated_spam_no_otp":
+                        funnel["repeated_spam_no_otp"] += 1
                         scan_stats["repeated_spam_no_otp"] += 1
                     elif node.get("_scan_eligible"):
                         scan_stats["eligible_30_plus"] += 1
@@ -10182,6 +10274,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         else:
                             scan_stats["outside_24h"] += 1
                         if device_matches_24h_text_filter(node):
+                            funnel["admin_text_filtered"] += 1
                             scan_stats["admin_filtered"] += 1
                             rule_counts = scan_telemetry_status.setdefault(
                                 "text_filter_rule_counts", {})
@@ -10190,24 +10283,31 @@ async def _execute_full_cumulative_scan_unlocked(
                                 rule_counts[key] = rule_counts.get(key, 0) + 1
                             continue
                         if is_blocked_phone_number(node.get("sim")):
+                            funnel["blocked_number"] += 1
                             scan_stats["blocked_number_filtered"] += 1
                             continue
                         if last_otp_is_over_48_hours(node):
+                            funnel["stale_48h"] += 1
                             scan_stats["stale_last_seen_48h"] += 1
                             continue
                         if not forwarding_message_allows_number(node.get("source_message")):
+                            funnel["forwarding_safety"] += 1
                             continue
                         last_ping_ms = node.get("last_ping_ms")
                         if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:
+                            funnel["stale_ping"] += 1
                             scan_stats["stale_at_inspection"] += 1
                             continue
                         if node_identity not in seen_in_scan:
                             seen_in_scan.add(node_identity)
                             if has_24h_text_filter_otp_override(node):
                                 scan_stats["text_filter_otp_override"] += 1
+                            funnel["accepted_scan"] += 1
                             pool_node = {k: v for k, v in node.items() if not k.startswith("_scan_")}
                             new_fresh_pool[srv_name].append(pool_node)
                             pass_counts[p_idx] += 1
+                    else:
+                        funnel["other_online_excluded"] += 1
 
             partial_total = sum(len(pool) for pool in cached_servers_pool.values())
             scan_telemetry_status["pass_found_counts"] = pass_counts.copy()
@@ -10300,9 +10400,6 @@ async def _execute_full_cumulative_scan_unlocked(
                             # devices are maintained by the continuous ping
                             # health checker, not rescanned or removed here.
                             by_identity[identity] = item
-                            continue
-                        if (item_url in successful_urls
-                                and identity not in transient_history_refresh):
                             continue
                         if identity in transient_history_refresh:
                             refreshed_item = dict(item)
@@ -10407,7 +10504,8 @@ async def _execute_full_cumulative_scan_unlocked(
     total_found = sum(len(p) for p in cached_servers_pool.values())
     scan_stats["available_user_pool"] = sum(
         len(recent_otp_device_pool(server)) for server in cached_servers_pool)
-    scan_telemetry_status["deep_stats"] = scan_stats
+    if any_snapshot_succeeded:
+        scan_telemetry_status["deep_stats"] = scan_stats
     scan_telemetry_status["pass_found_counts"] = pass_counts
     scan_telemetry_status["total_cumulative_found"] = total_found
     scan_telemetry_status["is_scanning"] = False

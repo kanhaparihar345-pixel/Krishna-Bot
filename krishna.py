@@ -285,6 +285,9 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
+# The user requested that the admin 24-hour text-match device exclusion be
+# removed. Hard blocked sender/keyword and number safety checks remain intact.
+FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED = False
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
 # pool. Missing or invalid OTP timestamps are rejected too.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
@@ -4274,6 +4277,8 @@ def has_recent_otp_activity(item: Dict[str, Any], now_ms: Optional[float] = None
 
 
 def _configured_24h_text_rules() -> List[str]:
+    if not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED:
+        return []
     return sorted({
         str(rule).strip().casefold()
         for rule in (*blocked_sms_patterns, *blocked_sms_keywords)
@@ -4311,7 +4316,8 @@ def has_24h_text_filter_hit_in_recent_messages(
     messages: Any, rules: List[str], now_ms: Optional[float] = None,
 ) -> bool:
     """Check configured filter text only in the 20 newest messages from today."""
-    if not rules or messages is None:
+    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
+            or not rules or messages is None):
         return False
     current_ms = now_ms if now_ms is not None else time.time() * 1000
     today = current_ist_calendar_date(current_ms)
@@ -4442,7 +4448,8 @@ def matching_24h_text_filter_rules(item: Any) -> List[str]:
 
 def device_matches_24h_text_filter(item: Any) -> bool:
     """Whether inspection found configured filter text in today's recent window."""
-    if (not isinstance(item, dict)
+    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
+            or not isinstance(item, dict)
             or item.get("text_filter_trigger_found") is not True
             or item.get("text_filter_rule_signature")
             != _configured_24h_text_rule_signature()):
@@ -9080,7 +9087,6 @@ async def perform_deep_firebase_scan() -> str:
     funnel_rows = [
         ("History transiently failed", "history_transient_failed"),
         ("History missing/unavailable", "history_unavailable"),
-        ("Admin text filter", "admin_text_filtered"),
         ("SIM/eSIM replacement request", "sim_replacement"),
         ("No number extracted", "no_number"),
         ("Blocked number", "blocked_number"),
@@ -9095,6 +9101,12 @@ async def perform_deep_firebase_scan() -> str:
         # which treated an inconclusive second probe as an exclusion.
         funnel_rows.insert(
             0, ("Ping unavailable (previous scan policy)", "ping_unavailable"))
+    if ("admin_text_filter_enabled" not in funnel
+            and int(funnel.get("admin_text_filtered", 0) or 0) > 0):
+        # Keep the already-saved scan arithmetic truthful, but do not present
+        # this filter as active after the new policy is recorded.
+        funnel_rows.insert(
+            2, ("Admin text filter (previous scan policy)", "admin_text_filtered"))
     if funnel:
         categorized_removals = sum(
             max(0, int(funnel.get(key, 0) or 0))
@@ -9156,7 +9168,6 @@ async def perform_deep_firebase_scan() -> str:
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
         f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
-        f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
         f"🕒 <b>Filtered: Last OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
@@ -9875,6 +9886,7 @@ async def _execute_full_cumulative_scan_unlocked(
         "number_funnel": {
             "discovered": 0, "online": 0, "offline": 0,
             "scope": "new_devices_only" if skip_existing_devices else "full_scan",
+            "admin_text_filter_enabled": FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED,
             "ping_recheck_inconclusive": 0, "history_transient_failed": 0,
             "history_unavailable": 0, "admin_text_filtered": 0,
             "sim_replacement": 0, "no_number": 0,
@@ -18187,7 +18199,6 @@ async def send_deposit_qr_prompt(
 
 OWNER_SCAN_REVIEW_LABELS = {
     "ping_inconclusive": "📡 Ping Recheck Inconclusive",
-    "text_filter": "🧹 Admin Text Filter",
     "under_min_messages": f"📉 Removed: Under {FIREBASE_MIN_DEVICE_MESSAGES} Messages",
     "active_24h": "⏱ Active in Last 24 Hours",
     "outside_24h": "🕒 Outside Last 24 Hours",
@@ -18201,7 +18212,6 @@ OWNER_SCAN_REVIEW_LABELS = {
 }
 OWNER_SCAN_REASON_CATEGORIES = {
     "offline": "offline",
-    "admin_filtered": "text_filter",
     "history_transient_failure": "history_transient_failure",
     "history_unavailable": "history_unavailable",
     "under_30": "under_min_messages",
@@ -18361,24 +18371,6 @@ async def render_owner_scan_review(
              "Latest completed scan ke number/device records category-wise:"),
             "OTP codes aur SMS content yahan show nahi hote.",
         ]
-        scan_stats = scan_telemetry_status.get("deep_stats", {})
-        funnel = scan_stats.get("number_funnel", {}) if isinstance(scan_stats, dict) else {}
-        if isinstance(funnel, dict) and "online" in funnel:
-            online_count = max(0, int(funnel.get("online", 0) or 0))
-            admin_removed = max(0, int(funnel.get("admin_text_filtered", 0) or 0))
-            before_admin = online_count
-            # Legacy scans counted an inconclusive second ping probe as a
-            # removal. New scans keep that probe informational only.
-            if ("ping_recheck_inconclusive" not in funnel
-                    and int(funnel.get("ping_unavailable", 0) or 0) > 0):
-                before_admin -= max(0, int(funnel.get("ping_unavailable", 0) or 0))
-            before_admin -= max(0, int(funnel.get("history_transient_failed", 0) or 0))
-            before_admin -= max(0, int(funnel.get("history_unavailable", 0) or 0))
-            before_admin = max(0, before_admin)
-            after_admin = max(0, before_admin - admin_removed)
-            lines.append(
-                f"\n🧹 <b>Admin text filter:</b> <code>{admin_removed}</code> removed → "
-                f"<code>{after_admin}</code> remain at this stage")
         keyboard = []
         for key, label in OWNER_SCAN_REVIEW_LABELS.items():
             count = int(counts.get(key, 0) or 0)

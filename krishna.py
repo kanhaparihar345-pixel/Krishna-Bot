@@ -11423,7 +11423,7 @@ async def _live_ticker_background_job_impl(
                             ],
                         ]
 
-                    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+                    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
                     limit_suffix = ""
 
                     text_content = (
@@ -14532,7 +14532,7 @@ async def search_and_connect_device(
         srv_display = matched_srv_name
         limit_suffix = ""
 
-        service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+        service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -15509,7 +15509,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     srv_display = srv_name
     limit_suffix = ""
 
-    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
+    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"

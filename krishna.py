@@ -1449,6 +1449,8 @@ referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
+YONO_SERVICE_NAME = "Yono Service"
+YONO_SERVICE_SESSION = "__yono_service_session__"
 GMAIL_TOKEN_FILE = os.getenv("GMAIL_TOKEN_FILE", "/root/fampay_token.json")
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 custom_apps_data: Dict[str, Any] = {}
@@ -3375,6 +3377,30 @@ def match_custom_app_rule_otp(
         if value.casefold() in text.casefold():
             return extract_otp_from_message(text)
     return None
+
+
+def matches_any_custom_app_keyword(message: Any) -> bool:
+    """Return whether any configured App OTP keyword matches this SMS body."""
+    text = str(message or "").casefold()
+    if not text:
+        return False
+    for app_info in custom_apps_data.values():
+        if isinstance(app_info, dict):
+            rules = app_info.get("rules", [])
+        elif isinstance(app_info, list):
+            rules = app_info
+        else:
+            continue
+        if not isinstance(rules, list):
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            rule_type = str(rule.get("type", "format") or "format").strip().casefold()
+            keyword = str(rule.get("value", "") or "").strip().casefold()
+            if rule_type in {"keyword", "match"} and keyword and keyword in text:
+                return True
+    return False
 
 
 OTP_TOKEN_PATTERN = re.compile(r"(?<=\s)(\d{4,6})(?=$|[\s.,!?;:)\]}])")
@@ -7701,7 +7727,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
 
     owner_tools = []
     keyboard = [
-        [main_menu_button(btn_fancy(title_case("Get Number")), "6066743259533681175", callback_data="server_menu"),
+        [main_menu_button(btn_fancy(title_case("Yono Service")), "6066743259533681175", callback_data="yono_service_menu"),
          main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
          main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
@@ -11471,6 +11497,10 @@ async def _live_ticker_background_job_impl(
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
                     srv_display = html.escape(str(user_active_server_name.get(user_id, "Server 1")), quote=False)
+                    multi_service_name = user_custom_app_session.get(user_id)
+                    multi_service_line = (
+                        f'<b>sᴇʀᴠɪᴄᴇ:</b> <code>{html.escape(YONO_SERVICE_NAME if multi_service_name == YONO_SERVICE_SESSION else str(multi_service_name), quote=False)}</code>\n'
+                        if multi_service_name else "")
                     number_lines = []
                     for position, multiple_obj in enumerate(user_multiple_numbers[user_id], 1):
                         sim_value = exact_source_clean_number(multiple_obj.get("sim")) or multiple_obj.get("sim", "N/A")
@@ -11487,6 +11517,7 @@ async def _live_ticker_background_job_impl(
                         + "\n".join(number_lines) + "\n\n"
                         f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
                         f'<b>sᴇʀᴠᴇʀ:</b> <code>{srv_display}</code>\n'
+                        f"{multi_service_line}"
                         "━━━━━━━━━━━━━━━━━━━━━━ \n"
                         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> '
                         f'<b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {rem_time}\n'
@@ -11496,7 +11527,7 @@ async def _live_ticker_background_job_impl(
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
                         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
-                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
+                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("server_menu" if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
                     ])
                     try:
@@ -11555,12 +11586,14 @@ async def _live_ticker_background_job_impl(
                     is_grid_mode = user_selection_mode.get(user_id) == "grid"
                     g_page = user_grid_page.get(user_id, 0)
 
-                    if custom_app_name:
+                    if custom_app_name == YONO_SERVICE_SESSION:
+                        back_cb = "server_menu"
+                    elif custom_app_name:
                         back_cb = "apps_otp_menu"
                     else:
                         back_cb = f"grid_page_{srv_display}_{g_page}" if is_grid_mode else f"select_srv_{srv_display}"
 
-                    if custom_app_name:
+                    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
                         keyboard = [
                             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -14710,12 +14743,14 @@ async def search_and_connect_device(
         is_grid_mode = user_selection_mode.get(user_id) == "grid"
         g_page = user_grid_page.get(user_id, 0)
 
-        if custom_app_name:
+        if custom_app_name == YONO_SERVICE_SESSION:
+            back_cb = "server_menu"
+        elif custom_app_name:
             back_cb = "apps_otp_menu"
         else:
             back_cb = f"grid_page_{matched_srv_name}_{g_page}" if is_grid_mode else f"select_srv_{matched_srv_name}"
 
-        if custom_app_name:
+        if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
             keyboard = [
                 [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                 [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -14742,10 +14777,12 @@ async def search_and_connect_device(
         srv_display = matched_srv_name
         limit_suffix = ""
 
-        service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
+        service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
+        service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
         displayed_otp_cost = (
             get_custom_app_otp_cost(custom_app_name)
-            if custom_app_name else get_otp_cost())
+            if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
+            else get_otp_cost())
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -14893,7 +14930,20 @@ async def background_sms_checker(
                         matched = False
                         keyword_match_without_otp = False
 
-                        if custom_app_name:
+                        if custom_app_name == YONO_SERVICE_SESSION:
+                            if matches_any_custom_app_keyword(text_body):
+                                otp_processed_message_keys.setdefault(cache_key, set()).add(
+                                    latest_token)
+                                last_seen_msg_id[cache_key] = latest_token
+                                log_sms_skip_once(
+                                    cache_key, latest_key,
+                                    "yono_service_excluded_custom_app_keyword")
+                                return
+                            extracted_otp = extract_otp_from_message(text_body)
+                            if extracted_otp:
+                                matched = True
+                                service_name = YONO_SERVICE_NAME
+                        elif custom_app_name:
                             app_info = custom_apps_data.get(custom_app_name)
                             if isinstance(app_info, dict):
                                 app_entries = app_info.get("rules", [])
@@ -15005,7 +15055,8 @@ async def background_sms_checker(
                         # remain deliverable even if the balance reaches zero.
                         session_otp_cost = (
                             get_custom_app_otp_cost(custom_app_name)
-                            if custom_app_name else get_otp_cost())
+                            if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
+                            else get_otp_cost())
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
@@ -15446,8 +15497,9 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         user_active_index[user_id] = (srv_name, server_pool.index(selected_items[0]))
 
     custom_app_name = user_custom_app_session.get(user_id)
+    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
     service_line = (
-        f"\n📱 <b>Service:</b> <code>{html.escape(str(custom_app_name))}</code>"
+        f"\n📱 <b>Service:</b> <code>{html.escape(str(service_display_name))}</code>"
         if custom_app_name else "")
     number_lines = []
     for index, active in enumerate(multiple_numbers, 1):
@@ -15471,7 +15523,9 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal} '
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
-    back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
+    back_cb = (
+        "server_menu" if custom_app_name == YONO_SERVICE_SESSION else
+        "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}")
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -15694,12 +15748,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         "daily_sms_limit_message_ms": limit_message_ms}
 
     custom_app_name = user_custom_app_session.get(user_id)
-    if custom_app_name:
+    if custom_app_name == YONO_SERVICE_SESSION:
+        back_cb = "server_menu"
+    elif custom_app_name:
         back_cb = "apps_otp_menu"
     else:
         back_cb = f"grid_page_{srv_name}_{page_idx}" if return_to_grid else f"select_srv_{srv_name}"
 
-    if custom_app_name:
+    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -15726,10 +15782,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     srv_display = srv_name
     limit_suffix = ""
 
-    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
+    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
+    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
     displayed_otp_cost = (
         get_custom_app_otp_cost(custom_app_name)
-        if custom_app_name else get_otp_cost())
+        if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
+        else get_otp_cost())
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -22557,7 +22615,7 @@ async def button_handler(
         refer_msg, refer_markup = build_referral_choice_prompt(user_id)
         await safe_edit_message_html(query, refer_msg, refer_markup)
 
-    elif data == "server_menu":
+    elif data in {"server_menu", "yono_service_menu"}:
         current_bal = get_user_balance(user_id)
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
@@ -22567,6 +22625,11 @@ async def button_handler(
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
+
+        if data == "yono_service_menu":
+            user_custom_app_session[user_id] = YONO_SERVICE_SESSION
+        elif user_custom_app_session.get(user_id) != YONO_SERVICE_SESSION:
+            user_custom_app_session.pop(user_id, None)
 
         keyboard = []
         for srv_name in servers_data.keys():
@@ -22578,11 +22641,13 @@ async def button_handler(
             )])
         keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")])
 
-        user_custom_app_session.pop(user_id, None)
-
+        yono_hint = (
+            "<i>All OTPs appear here except messages matching keywords saved in any Custom App.</i>\n\n"
+            if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "")
         server_prompt = (
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
-            f'<b>{fancy("Select Your Preferred Server")}</b>\n\n'
+            f'<b>{fancy(YONO_SERVICE_NAME if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "Select Your Preferred Server")}</b>\n\n'
+            f"{yono_hint}"
             f'✦ {fancy("Choose The Server From Which You Want To Get Numbers.")}\n\n'
             f'⌁ {fancy("Select A Server To Continue")} ⌁'
         )

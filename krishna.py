@@ -1449,8 +1449,9 @@ referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
-YONO_SERVICE_NAME = "Yono Service"
+YONO_SERVICE_NAME = "Yono / Casino Service"
 YONO_SERVICE_SESSION = "__yono_service_session__"
+YONO_SERVICE_COST = 2
 GMAIL_TOKEN_FILE = os.getenv("GMAIL_TOKEN_FILE", "/root/fampay_token.json")
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 custom_apps_data: Dict[str, Any] = {}
@@ -1497,6 +1498,15 @@ def get_custom_app_otp_cost(app_name: Any) -> int:
     except (TypeError, ValueError, OverflowError):
         value = DEFAULT_OTP_COST
     return min(MAX_OTP_COST, max(0, value))
+
+
+def get_service_otp_cost(service_name: Any) -> int:
+    """Return the first-OTP/session charge for the active service."""
+    if service_name == YONO_SERVICE_SESSION:
+        return YONO_SERVICE_COST
+    if service_name:
+        return get_custom_app_otp_cost(service_name)
+    return get_otp_cost()
 
 
 def get_search_cost() -> int:
@@ -7727,11 +7737,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
 
     owner_tools = []
     keyboard = [
-        [main_menu_button(btn_fancy(title_case("Yono Service")), "6066743259533681175", callback_data="yono_service_menu"),
-         main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
+        [main_menu_button(btn_fancy(YONO_SERVICE_NAME), "6066743259533681175", callback_data="yono_service_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
+         main_menu_button(btn_fancy(title_case("Search")), "5039649904264217620", callback_data="search_prompt")],
+        [main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu"),
          main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
-        [main_menu_button(btn_fancy(title_case("Search Number")), "5039649904264217620", callback_data="search_prompt")],
         [
             main_menu_button(btn_fancy(title_case("Gift Code")), "6310073892954183468", callback_data="claim_gift_prompt"),
             main_menu_button(btn_fancy(title_case("Stats")), "6239868765555659354", callback_data="show_stats")
@@ -14779,10 +14789,7 @@ async def search_and_connect_device(
 
         service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
         service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
-        displayed_otp_cost = (
-            get_custom_app_otp_cost(custom_app_name)
-            if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
-            else get_otp_cost())
+        displayed_otp_cost = get_service_otp_cost(custom_app_name)
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -15053,10 +15060,7 @@ async def background_sms_checker(
                         # funds (or an explicit free/time entitlement). Once the
                         # first OTP is charged, later OTPs in the same session
                         # remain deliverable even if the balance reaches zero.
-                        session_otp_cost = (
-                            get_custom_app_otp_cost(custom_app_name)
-                            if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
-                            else get_otp_cost())
+                        session_otp_cost = get_service_otp_cost(custom_app_name)
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
@@ -15784,10 +15788,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
     service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
-    displayed_otp_cost = (
-        get_custom_app_otp_cost(custom_app_name)
-        if custom_app_name and custom_app_name != YONO_SERVICE_SESSION
-        else get_otp_cost())
+    displayed_otp_cost = get_service_otp_cost(custom_app_name)
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"

@@ -10977,27 +10977,18 @@ async def cached_node_health_loop_job(
 
 async def cached_node_health_scheduler_job(
     context: ContextTypes.DEFAULT_TYPE) -> None:
-    cancelled = False
     try:
         await cached_node_health_loop_job(context)
     except GeneratorExit:
         # The interpreter can close an APScheduler coroutine during process
-        # teardown. Do not reschedule after the event loop has gone away.
-        cancelled = True
+        # teardown. The repeating JobQueue entry will not be restarted.
         return
     except asyncio.CancelledError:
-        cancelled = True
         return
-    finally:
-        if (not cancelled and not application_stopping
-                and getattr(context, "job_queue", None)):
-            context.job_queue.run_once(
-                cached_node_health_scheduler_job,
-                when=10.0,
-                name="cached_node_health_loop",
-                job_kwargs={"max_instances": 1, "coalesce": True,
-                            "misfire_grace_time": 30},
-            )
+    except Exception as exc:
+        # Keep a transient Firebase/session error from taking down the health
+        # callback. run_repeating will invoke the next cycle automatically.
+        logger.exception("Cached node health cycle failed (%s)", type(exc).__name__)
 
 
 async def send_source_backup_file(bot: Any, chat_id: int) -> bool:
@@ -23414,9 +23405,10 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         when=0.5,
         name="event_loop_lag_probe",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 5})
-    job_queue.run_once(
+    job_queue.run_repeating(
         cached_node_health_scheduler_job,
-        when=10.0,
+        interval=10.0,
+        first=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
 async def post_init(application: ApplicationBuilder) -> None:

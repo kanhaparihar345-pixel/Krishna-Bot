@@ -4050,7 +4050,9 @@ async def deliver_session_sms_notification(
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
-    premium_prefix = f"{get_rand_emoji()} " if premium else ""
+    # SMS headings must stay visually consistent. Do not use the global random
+    # premium emoji list here; every SMS notification starts with the fixed
+    # premium down-arrow emoji below.
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
@@ -4058,7 +4060,6 @@ async def deliver_session_sms_notification(
         f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
         f"{fancy('Service:')}<code>{safe_service}</code>\n")
     private_text = (
-        f"{premium_prefix}"
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
         '<b>𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n\n'

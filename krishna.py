@@ -11332,33 +11332,18 @@ async def run_zero_pool_rescan_and_report(
     bot: Any, chat_id: int, message_id: int,
     skip_existing_devices: bool = False,
 ) -> None:
-    """Clear the device pool, then rebuild it through a complete 50-worker scan."""
+    """Run a complete 50-worker scan with the same safe merge behavior as auto scan.
+
+    Keep the current pool during discovery so a transient Firebase timeout or
+    partial scan cannot turn a healthy existing pool into a much smaller one.
+    Successful databases are fully re-inspected and the health checker removes
+    confirmed-down devices independently.
+    """
     global manual_scan_pending, zero_pool_rescan_active
     zero_pool_rescan_active = True
     begin_access_time_pause("zero_scan")
     try:
         await stop_active_broadcast_for_fast_scan()
-        if not await clear_cached_device_pool_for_rescan():
-            try:
-                await bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=(
-                        "⚠️ <b>Zero Scan stopped</b>\n\n"
-                        "Device pool clear nahi ho saka, isliye fresh scan start nahi kiya gaya. "
-                        "Existing pool ko safe rakha gaya hai."
-                    ),
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton(
-                            btn_fancy(title_case("Admin Panel")),
-                            callback_data="admin_panel",
-                        )
-                    ]]),
-                )
-            except Exception:
-                logger.warning("Could not report Zero Scan pool-clear failure")
-            return
         await run_manual_scan_and_report(
             bot, chat_id, message_id,
             report_label="Full replacement",
@@ -19475,7 +19460,7 @@ async def button_handler(
             query,
             "♻️ <b>Full Replacement Firebase scan starting (50 workers).</b>\n\n"
             f"{restart_note}\n"
-            "Pehle current device pool clear hoga. Uske baad sabhi configured Firebase devices ko fresh scan karke eligible devices dobara add kiye jayenge.",
+            "Auto Scan jaisa complete inspection chalega; current pool safe rahega aur successful Firebase results ke saath eligible devices refresh/merge honge. Confirmed down devices health checker remove karega.",
             InlineKeyboardMarkup([[
                 InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
             ]]),

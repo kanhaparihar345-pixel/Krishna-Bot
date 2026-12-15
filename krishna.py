@@ -2306,7 +2306,7 @@ RECENT_POOL_CACHE_SECONDS = 0.75
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 18, 2, 48)
+    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 20, 2, 48)
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}

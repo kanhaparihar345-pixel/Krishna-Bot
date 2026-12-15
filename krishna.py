@@ -1486,6 +1486,17 @@ def get_otp_cost() -> int:
     return min(MAX_OTP_COST, max(0, value))
 
 
+def get_custom_app_otp_cost(app_name: Any) -> int:
+    """Return the app-specific first-OTP/session charge (default: 2 points)."""
+    app_info = custom_apps_data.get(str(app_name)) if app_name is not None else None
+    raw_cost = app_info.get("price", DEFAULT_OTP_COST) if isinstance(app_info, dict) else DEFAULT_OTP_COST
+    try:
+        value = int(raw_cost)
+    except (TypeError, ValueError, OverflowError):
+        value = DEFAULT_OTP_COST
+    return min(MAX_OTP_COST, max(0, value))
+
+
 def get_search_cost() -> int:
     try:
         value = int(bot_settings.get("search_cost", DEFAULT_SEARCH_COST) or 0)
@@ -6386,7 +6397,9 @@ async def deduct_user_balance_async(
 
 
 async def deduct_otp_event_once_async(
-    user_id: int, event_key: str) -> tuple[bool, int, str]:
+    user_id: int, event_key: str,
+    cost_override: Optional[int] = None,
+) -> tuple[bool, int, str]:
     """Deduct the configured OTP cost once for an idempotency key.
 
     The event marker and balance mutation share one atomic MongoDB update, so
@@ -6412,7 +6425,8 @@ async def deduct_otp_event_once_async(
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        otp_cost = get_otp_cost()
+        otp_cost = min(MAX_OTP_COST, max(0, int(
+            cost_override if cost_override is not None else get_otp_cost())))
         new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
@@ -6491,7 +6505,6 @@ async def deduct_otp_event_once_async(
             if latest_record:
                 if isinstance(latest_record.get("balance_ledger"), list):
                     cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
-            otp_cost = get_otp_cost()
             if latest_balance < otp_cost:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
                                user_id, latest_balance, otp_cost)
@@ -6499,13 +6512,13 @@ async def deduct_otp_event_once_async(
             logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
             fallback_charged = await deduct_user_balance_async(
-                user_id, get_otp_cost(), require_sufficient_balance=True,
+                user_id, otp_cost, require_sufficient_balance=True,
                 charge_event_key=event_key,
                 allow_paused_active_session=True)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None
-                              else max(0, latest_balance - get_otp_cost())), "charged"
+                              else max(0, latest_balance - otp_cost)), "charged"
             return False, latest_balance, "balance_update_conflict"
 
         latest_doc = await col_users.find_one(
@@ -7779,9 +7792,10 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
         app_title = str(info.get("name", app_key) if isinstance(info, dict) else app_key)
         pin_label = "📌" if app_key in pinned_set else "📍"
         title_pin_label = "⭐" if app_key in official_set else pin_label
+        app_price = get_custom_app_otp_cost(app_key)
         keyboard.append([
             InlineKeyboardButton(
-                btn_fancy(f"{title_pin_label} {app_title}"),
+                btn_fancy(f"{title_pin_label} {app_title} · ₹{app_price}"),
                 callback_data=f"select_app_{app_key}"),
             InlineKeyboardButton(
                 pin_label,
@@ -7835,13 +7849,14 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
         app_text += f"<i>Page {page_idx + 1}/{total_pages}</i>\n\n"
     page_items = app_items[page_idx * items_per_page:(page_idx + 1) * items_per_page]
     for app_key, app_value in page_items:
+        app_price = get_custom_app_otp_cost(app_key)
         if isinstance(app_value, dict):
             app_title = html.escape(str(app_value.get("name", app_key)))
             raw_rules = app_value.get("rules", [])
             rules_list = raw_rules if isinstance(raw_rules, list) else []
             desc_val = html.escape(str(app_value.get("description", "None")))
             app_text += (
-                f"🔹 <b>{app_title}</b> (Rules: {len(rules_list)})\n"
+                f"🔹 <b>{app_title}</b> · Price: <code>₹{app_price}</code> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
             )
             if rules_list:
@@ -7857,9 +7872,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 app_text += "   ⚠️ <i>Koi keyword/rule add nahi hai!</i>\n"
             app_text += "\n"
         elif isinstance(app_value, list):
-            app_text += f"🔹 <b>{html.escape(app_key)}</b> (Legacy List · Rules: {len(app_value)})\n\n"
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (Legacy List · Rules: {len(app_value)})\n\n"
         else:
-            app_text += f"🔹 <b>{html.escape(app_key)}</b> (No rules configured)\n\n"
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (No rules configured)\n\n"
 
         keyboard.append([
             InlineKeyboardButton(
@@ -7869,6 +7884,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
         ])
+        keyboard.append([InlineKeyboardButton(
+            btn_fancy(f"💰 Set OTP Price · ₹{app_price}: {app_key}"),
+            callback_data=f"admin_set_app_price_{app_key}")])
         if user_id == OWNER_ID:
             official_label = (
                 "⭐ Unpin Official" if app_key in official_set
@@ -12107,6 +12125,59 @@ async def handle_incoming_text_or_file(
     if user_id in user_search_state and update.message:
         state = user_search_state.get(user_id)
 
+        if state == "waiting_custom_app_price" and update.message.text:
+            if not is_admin(user_id):
+                user_search_state[user_id] = None
+                context.user_data.pop("temp_custom_app_name", None)
+                await update.message.reply_text("❌ Admin-only action.")
+                return
+            app_name = str(context.user_data.get("temp_custom_app_name", ""))
+            raw_price = update.message.text.strip()
+            if not re.fullmatch(r"\d{1,7}", raw_price):
+                await update.message.reply_text(
+                    f"❌ 0 se {MAX_OTP_COST} tak ka poora number bhejein."
+                )
+                return
+            if app_name not in custom_apps_data:
+                user_search_state[user_id] = None
+                context.user_data.pop("temp_custom_app_name", None)
+                await update.message.reply_text("❌ App ab maujood nahi hai; menu se dobara chunein.")
+                return
+            new_price = int(raw_price)
+            if new_price > MAX_OTP_COST:
+                await update.message.reply_text(
+                    f"❌ Maximum price {MAX_OTP_COST} points hai."
+                )
+                return
+            app_key = app_name
+            old_value = custom_apps_data[app_key]
+            if isinstance(old_value, dict):
+                updated_value = dict(old_value)
+            elif isinstance(old_value, list):
+                updated_value = {"name": app_key, "rules": old_value}
+            else:
+                updated_value = {"name": app_key, "rules": []}
+            updated_value["price"] = new_price
+            custom_apps_data[app_key] = updated_value
+            async with json_lock:
+                saved = await db_save_doc(col_custom_apps, "custom_apps", custom_apps_data)
+            user_search_state[user_id] = None
+            context.user_data.pop("temp_custom_app_name", None)
+            if not saved:
+                custom_apps_data[app_key] = old_value
+                await update.message.reply_text(
+                    "❌ Price save nahi hua; purana price hi rahega."
+                )
+                return
+            await update.message.reply_text(
+                f"✅ <b>{html.escape(app_key)}</b> ka first OTP/session price "
+                f"<code>₹{new_price}</code> set ho gaya.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy(title_case("Manage Custom Apps")),
+                    callback_data="admin_manage_custom_apps")]]))
+            return
+
         if state == "waiting_verification_exempt_user_id" and update.message.text:
             if not is_admin(user_id):
                 user_search_state[user_id] = None
@@ -14672,6 +14743,9 @@ async def search_and_connect_device(
         limit_suffix = ""
 
         service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
+        displayed_otp_cost = (
+            get_custom_app_otp_cost(custom_app_name)
+            if custom_app_name else get_otp_cost())
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -14688,7 +14762,7 @@ async def search_and_connect_device(
             f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()}) "
+            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{displayed_otp_cost}) "
             "━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
@@ -14929,10 +15003,13 @@ async def background_sms_checker(
                         # funds (or an explicit free/time entitlement). Once the
                         # first OTP is charged, later OTPs in the same session
                         # remain deliverable even if the balance reaches zero.
+                        session_otp_cost = (
+                            get_custom_app_otp_cost(custom_app_name)
+                            if custom_app_name else get_otp_cost())
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
-                                and get_user_balance(user_id) < get_otp_cost()):
+                                and get_user_balance(user_id) < session_otp_cost):
                             if user_id not in zero_balance_notified_users:
                                 zero_balance_notified_users.add(user_id)
                                 try:
@@ -14988,7 +15065,7 @@ async def background_sms_checker(
                             f"otp-first-in-session:{claim_session_key}")
                         balance_before_otp = get_user_balance(user_id)
                         balance_after_otp = max(
-                            0, balance_before_otp - get_otp_cost())
+                            0, balance_before_otp - session_otp_cost)
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
@@ -15130,7 +15207,8 @@ async def background_sms_checker(
                                 async with charge_lock:
                                     live_charge_succeeded, charged_balance, charge_status = (
                                         await deduct_otp_event_once_async(
-                                            user_id, session_charge_event_key))
+                                            user_id, session_charge_event_key,
+                                            cost_override=session_otp_cost))
                             if charge_status in {
                                     "charged", "already_charged",
                                     "exempt_free_mode", "exempt_time_access"}:
@@ -15649,6 +15727,9 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     limit_suffix = ""
 
     service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
+    displayed_otp_cost = (
+        get_custom_app_otp_cost(custom_app_name)
+        if custom_app_name else get_otp_cost())
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -15665,7 +15746,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{displayed_otp_cost}) "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
@@ -19567,6 +19648,7 @@ async def button_handler(
             return
 
         user_custom_app_session[user_id] = app_name
+        app_price = get_custom_app_otp_cost(app_name)
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
@@ -19576,7 +19658,7 @@ async def button_handler(
             cnt = len(recent_otp_device_pool(srv_name))
             keyboard.append(
                 [InlineKeyboardButton(
-                    btn_fancy(f"{srv_name} [{app_name} | Nodes: {cnt}]"),
+                    btn_fancy(f"{srv_name} [{app_name} | ₹{app_price} | Nodes: {cnt}]"),
                     callback_data=f"app_srv_{app_name}_{srv_name}",
                     api_kwargs={"icon_custom_emoji_id": "6260359706632525394"},
                 )]
@@ -19593,6 +19675,7 @@ async def button_handler(
         prompt_text = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
             f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>'
+            f' · <b>First OTP/session: ₹{app_price}</b>'
             f"{app_desc}\n\n"
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
             f'<b>{fancy("Choose Your Preferred Server")}</b>\n\n'
@@ -19718,6 +19801,26 @@ async def button_handler(
             await safe_query_answer(query, "Admin access required.", show_alert=True)
             return
         await render_admin_custom_apps_menu(query, user_id, page_idx=0)
+        return
+
+    elif data.startswith("admin_set_app_price_"):
+        if not is_admin(user_id):
+            await safe_query_answer(query, "Admin access required.", show_alert=True)
+            return
+        app_name = data.removeprefix("admin_set_app_price_")
+        if app_name not in custom_apps_data:
+            await safe_query_answer(query, "App not found.", show_alert=True)
+            return
+        context.user_data["temp_custom_app_name"] = app_name
+        user_search_state[user_id] = "waiting_custom_app_price"
+        await safe_edit_message_html(
+            query,
+            f"💰 <b>OTP Price for {html.escape(str(app_name))}</b>\n\n"
+            f"Current price: <code>₹{get_custom_app_otp_cost(app_name)}</code> per session's first OTP.\n"
+            f"New price points bhejein (0 ya usse zyada; default ₹{DEFAULT_OTP_COST}):",
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]]),
+            parse_mode="HTML")
         return
 
     elif data == "admin_add_custom_app":

@@ -1457,6 +1457,7 @@ user_pinned_apps: Dict[int, List[str]] = {}
 official_pinned_apps: List[str] = []
 bot_settings: Dict[str, Any] = {
     "otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False,
+    "fast_deposit_enabled": True, "slow_deposit_enabled": True,
     "ref_bonus_balance": 10,
     "ref_bonus_time_hours": 1,
     # 0 means unlimited; positive values cap successful referrals per referrer per IST day.
@@ -1491,6 +1492,14 @@ def get_search_cost() -> int:
     except (TypeError, ValueError, OverflowError):
         value = DEFAULT_SEARCH_COST
     return min(MAX_SEARCH_COST, max(0, value))
+
+
+def is_fast_deposit_enabled() -> bool:
+    return bool(bot_settings.get("fast_deposit_enabled", True))
+
+
+def is_slow_deposit_enabled() -> bool:
+    return bool(bot_settings.get("slow_deposit_enabled", True))
 
 
 async def load_number_watch_requests() -> Dict[str, Any]:
@@ -2070,7 +2079,7 @@ async def load_all_from_mongodb():
         db_load_doc(col_settings, "admin_users", [OWNER_ID]),
         db_load_doc(col_settings, "premium_users", []),
         db_load_required_user_state(),
-        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
+        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "fast_deposit_enabled": True, "slow_deposit_enabled": True, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
         db_load_doc(col_channels, "required_channels", []),
         db_load_doc(col_groups, "required_groups", []),
         db_load_doc(col_join_requests, "join_requests", {}),
@@ -8030,6 +8039,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     verification_exempt_count = len(bot_settings.get("verification_exempt_user_ids", []))
     m_status = "🟢 OFF (Normal)" if not is_maintenance_active() else "🔴 ON (Maintenance)"
     pending_count = len([t for t, info in support_tickets.items() if info.get("status") == "pending"])
+    fast_deposit_status = "🟢 ON" if is_fast_deposit_enabled() else "🔴 OFF"
+    slow_deposit_status = "🟢 ON" if is_slow_deposit_enabled() else "🔴 OFF"
 
     admin_text = (
         f"⚡ <b>{fancy('Krishna Sentinel Admin Center')}</b> ⚡\n"
@@ -8044,6 +8055,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
         f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
         f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
+        f"⚡ <b>{fancy('Fast Deposit:')}</b> <code>{fast_deposit_status}</code>\n"
+        f"🐢 <b>{fancy('Slow Deposit:')}</b> <code>{slow_deposit_status}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
         f"🔘 <b>{fancy('Deposit Buttons:')}</b> <code>{deposit_presets}</code>\n"
         f"🌐 <b>{fancy('Active Servers:')}</b> <code>{total_servers}</code>\n"
@@ -8074,6 +8087,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi_1")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
+        [InlineKeyboardButton(btn_fancy(title_case(f"Fast Deposit: {'ON' if is_fast_deposit_enabled() else 'OFF'}")), callback_data="admin_toggle_fast_deposit")],
+        [InlineKeyboardButton(btn_fancy(title_case(f"Slow Deposit: {'ON' if is_slow_deposit_enabled() else 'OFF'}")), callback_data="admin_toggle_slow_deposit")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
@@ -20047,6 +20062,22 @@ async def button_handler(
         return
 
     elif data == "deposit_points":
+        if is_fast_deposit_enabled() and not is_slow_deposit_enabled():
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_autopay_account_keyboard("points"), parse_mode="HTML")
+            return
+        if is_slow_deposit_enabled() and not is_fast_deposit_enabled():
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_manual_upi_keyboard(), parse_mode="HTML")
+            return
+        if not is_fast_deposit_enabled() and not is_slow_deposit_enabled():
+            await safe_edit_message_html(
+                query, fancy("Payment methods abhi temporarily disabled hain."),
+                InlineKeyboardMarkup([[InlineKeyboardButton(
+                    deposit_button_label(title_case("Back")), callback_data="deposit_menu")]]))
+            return
         await safe_edit_message_html(
             query,
             f'{payment_premium_emoji("points")} <b>𝐏ᴏɪɴᴛs 𝐓ᴏᴘ-𝐔ᴘ</b>\n\n'
@@ -20100,6 +20131,18 @@ async def button_handler(
             await safe_query_answer(query, "Offer unavailable; refresh Time Top-up.", show_alert=True)
             return
         offer_duration = format_time_duration_minutes(offer_minutes)
+        if is_fast_deposit_enabled() and not is_slow_deposit_enabled():
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_autopay_account_keyboard("time", offer_amount, offer_minutes),
+                parse_mode="HTML")
+            return
+        if is_slow_deposit_enabled() and not is_fast_deposit_enabled():
+            context.user_data["manual_time_offer"] = (offer_amount, offer_minutes)
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_manual_upi_keyboard(), parse_mode="HTML")
+            return
         await safe_edit_message_html(
             query,
             payment_method_selection_prompt(),
@@ -20126,8 +20169,10 @@ async def button_handler(
             await safe_query_answer(query, "Offer unavailable; refresh Time Top-up.", show_alert=True)
             return
         if is_manual_time:
-            await send_manual_deposit_prompt(
-                update, context, offer_amount, topup_type="time", time_minutes=offer_minutes)
+            context.user_data["manual_time_offer"] = (offer_amount, offer_minutes)
+            await safe_edit_message_html(
+                query, payment_upi_selection_prompt(),
+                build_manual_upi_keyboard(), parse_mode="HTML")
         else:
             await safe_edit_message_html(
                 query,
@@ -20191,6 +20236,9 @@ async def button_handler(
         return
 
     elif data == "deposit_auto":
+        if not is_fast_deposit_enabled():
+            await safe_query_answer(query, "Fast Deposit abhi OFF hai.", show_alert=True)
+            return
         if not any(autopay_account_available(account) for account in (1, 2, 3, 4)):
             await safe_edit_message_html(
                 query,
@@ -20207,6 +20255,9 @@ async def button_handler(
         )
         return
     elif data == "deposit_manual":
+        if not is_slow_deposit_enabled():
+            await safe_query_answer(query, "Slow Deposit abhi OFF hai.", show_alert=True)
+            return
         await safe_edit_message_html(query, payment_upi_selection_prompt(),
                                      build_manual_upi_keyboard(), parse_mode="HTML")
         return
@@ -20220,6 +20271,13 @@ async def button_handler(
             await safe_query_answer(query, f"Manual UPI {manual_account} configured nahi hai.", show_alert=True)
             return
         context.user_data["manual_upi_account"] = manual_account
+        manual_time_offer = context.user_data.pop("manual_time_offer", None)
+        if manual_time_offer:
+            offer_amount, offer_minutes = manual_time_offer
+            await send_manual_deposit_prompt(
+                update, context, offer_amount, topup_type="time",
+                time_minutes=offer_minutes, manual_account=manual_account)
+            return
         await safe_edit_message_html(
             query, payment_amount_selection_prompt(),
             build_deposit_amount_keyboard(manual=True, manual_account=manual_account),
@@ -21466,6 +21524,37 @@ async def button_handler(
         except Exception:
             pass
 
+        await render_admin_panel_ui(query, user_id)
+        return
+
+    elif data in {"admin_toggle_fast_deposit", "admin_toggle_slow_deposit"}:
+        if not is_admin(user_id):
+            return
+        setting_key = (
+            "fast_deposit_enabled"
+            if data == "admin_toggle_fast_deposit"
+            else "slow_deposit_enabled")
+        other_key = (
+            "slow_deposit_enabled"
+            if setting_key == "fast_deposit_enabled"
+            else "fast_deposit_enabled")
+        if bool(bot_settings.get(setting_key, True)) and not bool(bot_settings.get(other_key, True)):
+            await safe_query_answer(
+                query, "Kam se kam ek deposit method ON rehna chahiye.", show_alert=True)
+            return
+        old_value = bool(bot_settings.get(setting_key, True))
+        bot_settings[setting_key] = not old_value
+        async with json_lock:
+            saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
+        if not saved:
+            bot_settings[setting_key] = old_value
+            await safe_query_answer(
+                query, "Deposit method setting save nahi hui; dobara try karein.", show_alert=True)
+            return
+        label = "Fast Deposit" if setting_key == "fast_deposit_enabled" else "Slow Deposit"
+        await safe_query_answer(
+            query, f"{label} is now {'ON' if bot_settings[setting_key] else 'OFF'}.",
+            show_alert=True)
         await render_admin_panel_ui(query, user_id)
         return
 

@@ -12824,17 +12824,18 @@ async def handle_incoming_text_or_file(
             if not re.fullmatch(r"[A-Z0-9]{8,35}", utr):
                 await update.message.reply_text(fancy("❌ Valid UTR/reference number bhejein (8-35 characters):"))
                 return
-            previous_info = copy.deepcopy(info)
             info["utr"] = utr
             info["utr_submitted_at"] = time.time()
-            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
-                info.clear()
-                info.update(previous_info)
-                await update.message.reply_text(
-                    fancy("❌ UTR save nahi hua. Thodi der baad dobara bhejein; approval abhi nahi bheja gaya."))
-                return
             user_search_state[user_id] = "waiting_manual_screenshot"
-            await update.message.reply_text(fancy("📸 Ab payment receipt ka screenshot/photo bhejein:"), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")]]))
+            create_background_task(
+                context,
+                _persist_deposit_request_patch(request_id, info),
+                name=f"manual-utr-save-{request_id}")
+            await update.message.reply_text(
+                fancy("📸 Ab payment receipt ka screenshot/photo bhejein:"),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")
+                ]]))
             return
         elif state == "waiting_manual_screenshot" and update.message.photo:
             request_id = context.user_data.get("manual_deposit_request_id")
@@ -12854,13 +12855,13 @@ async def handle_incoming_text_or_file(
                 user_search_state[user_id] = None
                 await update.message.reply_text(fancy("❌ Manual payment request nahi mila. Dobara start karein."))
                 return
-            previous_info = copy.deepcopy(info)
             info["screenshot_file_id"] = update.message.photo[-1].file_id
             info["screenshot_submitted_at"] = time.time()
             info["status"] = "awaiting_approval"
-            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
-                info.clear()
-                info.update(previous_info)
+            if not await _persist_deposit_request_patch(request_id, info):
+                info.pop("screenshot_file_id", None)
+                info.pop("screenshot_submitted_at", None)
+                info["status"] = "pending"
                 await update.message.reply_text(
                     fancy("❌ Receipt request save nahi hui. Please photo dobara bhejein; owner ko approval alert nahi gaya."))
                 return
@@ -12873,12 +12874,21 @@ async def handle_incoming_text_or_file(
                           f"🔖 UTR: <code>{html.escape(info['utr'])}</code>\n"
                           f"🧾 Request: <code>{request_id}</code>")
             owner_markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve", callback_data=f"manual_approve_{request_id}"), InlineKeyboardButton("❌ Reject", callback_data=f"manual_reject_{request_id}")]])
-            try:
-                await context.bot.send_photo(chat_id=OWNER_ID, photo=info["screenshot_file_id"], caption=owner_text, parse_mode="HTML", reply_markup=owner_markup)
-                info["owner_notification_sent"] = True
-                await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
-            except Exception as exc:
-                logger.error("Manual deposit owner notification failed: %s", exc)
+
+            async def notify_manual_deposit_owner() -> None:
+                try:
+                    await context.bot.send_photo(
+                        chat_id=OWNER_ID, photo=info["screenshot_file_id"],
+                        caption=owner_text, parse_mode="HTML",
+                        reply_markup=owner_markup)
+                    info["owner_notification_sent"] = True
+                    await _persist_deposit_request_patch(request_id, info)
+                except Exception as exc:
+                    logger.error("Manual deposit owner notification failed: %s", exc)
+
+            create_background_task(
+                context, notify_manual_deposit_owner(),
+                name=f"manual-owner-notification-{request_id}")
             await update.message.reply_text(fancy("✅ Screenshot owner ko bhej diya gaya hai. Approval ke baad balance add hoga."))
             return
         elif state == "waiting_deposit_utr" and update.message.text:

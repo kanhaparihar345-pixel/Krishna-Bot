@@ -3117,9 +3117,13 @@ def is_loan_account_number_message(message: Any) -> bool:
 
 
 def is_block_range_message(message: Any) -> bool:
-    """Ignore panel block-range text instead of treating its digits as a phone."""
+    """Ignore BLOCK range and BLOCK TO text instead of extracting its digits."""
     return bool(re.search(
-        r"\bblock\s+(?:\d+|\{\})(?!\w)\s+to\b\s+(?:\d+|\{\})(?!\w)",
+        r"\bblock\s+(?:"
+        r"(?:\d+|\{[^}\n]*\})(?!\w)\s+to\b\s+"
+        r"(?:\d+|\{[^}\n]*\})(?!\w)"
+        r"|to\b\s+(?:\d+|\{[^}\n]*\})(?!\w)"
+        r")",
         str(message or ""), re.IGNORECASE))
 
 

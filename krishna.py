@@ -3163,6 +3163,18 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     if is_forwarding_message(text):
         numbers = forwarding_message_phone_numbers(text)
         return numbers[0] if len(numbers) >= 2 else None
+    # Prefer a usable plain mobile from a verified operator sender.  This is
+    # the panel's primary source path; only when it has no valid number do the
+    # broader label-based extraction rules below get a chance.
+    if is_verified_operator_sender(sender):
+        operator_number = re.search(
+            r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)",
+            text,
+        )
+        if operator_number:
+            cleaned = exact_source_clean_number(operator_number.group(1))
+            if cleaned and not is_blocked_phone_number(cleaned):
+                return cleaned
     number_patterns = (
         r'(?:Jio|JIO)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',
         r'(?:Airtel|AIRTEL)\s+(?:Number|नंबर|Nambhar|नम्बर|No\.?|Num)\s*[:-]\s*([6-9](?:[-\s]?[0-9]){9})',

@@ -20044,8 +20044,8 @@ async def button_handler(
             '✦ 𝐂ʜᴏᴏꜱᴇ 𝐀ᴜᴛᴏ 𝐎ʀ 𝐌ᴀɴᴜᴀʟ 𝐏ᴀʏᴍᴇɴᴛ.\n\n'
             f'{payment_premium_emoji("minimum")} 𝐌ɪɴɪᴍᴜᴍ 𝐓ᴏᴘ-𝐔ᴘ: ₹{get_minimum_deposit_amount():,}',
             InlineKeyboardMarkup([
-                [InlineKeyboardButton(deposit_button_label("Auto Deposit"), callback_data="deposit_auto"),
-                 InlineKeyboardButton(deposit_button_label("Manual Deposit"), callback_data="deposit_manual")],
+                [InlineKeyboardButton(deposit_button_label("Fast Deposit"), callback_data="deposit_auto"),
+                 InlineKeyboardButton(deposit_button_label("Slow Deposit"), callback_data="deposit_manual")],
                 [InlineKeyboardButton(deposit_button_label(title_case("Back")), callback_data="deposit_menu")],
             ]),
         )
@@ -20224,7 +20224,7 @@ async def button_handler(
         context.user_data["manual_upi_account"] = manual_account
         if amt_str == "other":
             user_search_state[user_id] = "waiting_manual_custom_amount"
-            await safe_edit_message_html(query, f"➕ <b>{fancy('Enter Manual Deposit Amount')}</b>\n\n{fancy(f'Minimum ₹{get_minimum_deposit_amount():,} (maximum ₹{MAX_DEPOSIT_AMOUNT:,}):')}", InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_manual")]]))
+            await safe_edit_message_html(query, f"➕ <b>{fancy('Enter Slow Deposit Amount')}</b>\n\n{fancy(f'Minimum ₹{get_minimum_deposit_amount():,} (maximum ₹{MAX_DEPOSIT_AMOUNT:,}):')}", InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_manual")]]))
             return
         await send_manual_deposit_prompt(
             update, context, int(amt_str), manual_account=manual_account)

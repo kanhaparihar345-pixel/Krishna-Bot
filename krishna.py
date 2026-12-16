@@ -286,7 +286,7 @@ FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
 FIREBASE_POLL_BLOCK_KEYWORD = "100 sms used"
-FIREBASE_POLL_BLOCK_KEYWORD_WINDOW = 10
+FIREBASE_POLL_BLOCK_KEYWORD_WINDOW = 5
 # The admin 24-hour text-match device exclusion remains disabled.
 FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED = False
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
@@ -4396,7 +4396,7 @@ def has_24h_text_filter_hit_in_recent_messages(
 
 
 def has_poll_block_keyword_in_latest_messages(messages: Any) -> bool:
-    """Exclude a device only when its latest ten SMS contain the limit text."""
+    """Exclude a device only when its latest five SMS contain the limit text."""
     for message in itertools.islice(
             iter(messages or ()), FIREBASE_POLL_BLOCK_KEYWORD_WINDOW):
         if not isinstance(message, dict):

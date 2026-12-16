@@ -14720,6 +14720,7 @@ async def search_and_connect_device(
         active_copy["daily_sms_limit_exceeded_today"] = limit_exceeded_today
         active_copy["daily_sms_limit_date"] = today_ist if limit_exceeded_today else None
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
+        active_copy["service_session"] = user_custom_app_session.get(user_id)
         user_active_number[user_id] = active_copy
         user_active_server_name[user_id] = matched_srv_name
         user_session_expiry[user_id] = time.time() + 600
@@ -14905,7 +14906,8 @@ async def background_sms_checker(
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
                         text_body = firebase_message_text(latest_val)
                         sender = firebase_message_sender(latest_val)
-                        custom_app_name = user_custom_app_session.get(user_id)
+                        custom_app_name = active_obj.get(
+                            "service_session", user_custom_app_session.get(user_id))
 
                         # Active sessions deliver every newly detected OTP;
                         # phone-number blocks are rechecked before delivery.
@@ -15435,6 +15437,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
             "last_otp_ms": item.get("last_otp_ms"),
+            "service_session": user_custom_app_session.get(user_id),
         }
         multiple_numbers.append(active)
         cache_key = f"{user_id}_{active['key']}"

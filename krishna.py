@@ -285,9 +285,6 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
-# The user requested that the admin 24-hour text-match device exclusion be
-# removed. Hard blocked sender/keyword and number safety checks remain intact.
-FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED = False
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
 # pool. Missing or invalid OTP timestamps are rejected too.
 FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
@@ -1449,9 +1446,6 @@ referral_completion_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
-YONO_SERVICE_NAME = "Yono / Casino Service"
-YONO_SERVICE_SESSION = "__yono_service_session__"
-YONO_SERVICE_COST = 2
 GMAIL_TOKEN_FILE = os.getenv("GMAIL_TOKEN_FILE", "/root/fampay_token.json")
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 custom_apps_data: Dict[str, Any] = {}
@@ -1487,26 +1481,6 @@ def get_otp_cost() -> int:
     except (TypeError, ValueError, OverflowError):
         value = DEFAULT_OTP_COST
     return min(MAX_OTP_COST, max(0, value))
-
-
-def get_custom_app_otp_cost(app_name: Any) -> int:
-    """Return the app-specific first-OTP/session charge (default: 2 points)."""
-    app_info = custom_apps_data.get(str(app_name)) if app_name is not None else None
-    raw_cost = app_info.get("price", DEFAULT_OTP_COST) if isinstance(app_info, dict) else DEFAULT_OTP_COST
-    try:
-        value = int(raw_cost)
-    except (TypeError, ValueError, OverflowError):
-        value = DEFAULT_OTP_COST
-    return min(MAX_OTP_COST, max(0, value))
-
-
-def get_service_otp_cost(service_name: Any) -> int:
-    """Return the first-OTP/session charge for the active service."""
-    if service_name == YONO_SERVICE_SESSION:
-        return YONO_SERVICE_COST
-    if service_name:
-        return get_custom_app_otp_cost(service_name)
-    return get_otp_cost()
 
 
 def get_search_cost() -> int:
@@ -1866,7 +1840,7 @@ def _normalize_autopay_account(account: Any) -> int:
         account_id = int(account)
     except (TypeError, ValueError):
         raise ValueError("invalid AutoPay account")
-    if account_id not in {1, 2, 3, 4}:
+    if account_id not in {1, 2, 3}:
         raise ValueError("invalid AutoPay account")
     return account_id
 
@@ -1877,7 +1851,6 @@ def _autopay_api_key_env(account: Any) -> str:
         1: "NOBELOTS_API_KEY",
         2: "NOBELOTS_API_KEY_2",
         3: "NOBELOTS_API_KEY_3",
-        4: "NOBELOTS_API_KEY_4",
     }[account_id]
 
 
@@ -1989,7 +1962,7 @@ def build_autopay_account_keyboard(
     flow: str = "points", amount: int = 0, time_minutes: int = 0,
 ) -> InlineKeyboardMarkup:
     rows = []
-    for account_id in (1, 2, 3, 4):
+    for account_id in (1, 2, 3):
         if not autopay_account_available(account_id):
             continue
         button_text = deposit_button_label(f"UPI {account_id}")
@@ -2136,7 +2109,6 @@ async def load_all_from_mongodb():
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
-    upi_settings.setdefault("autopay_upi_4", "")
     saved_rewards = bot_settings.get("leaderboard_rewards")
     if not isinstance(saved_rewards, dict):
         saved_rewards = {}
@@ -2306,7 +2278,7 @@ RECENT_POOL_CACHE_SECONDS = 0.75
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 20, 2, 48)
+    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 18, 2, 48)
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
@@ -3096,14 +3068,6 @@ def is_loan_account_number_message(message: Any) -> bool:
         str(message or ""), re.IGNORECASE))
 
 
-def is_bank_block_instruction_message(message: Any) -> bool:
-    """Reject mobile numbers that appear in bank SMS BLOCK <acct> to <phone> text."""
-    return bool(re.search(
-        r"\bBLOCK\s+(?:\d{4}|[X*]{4})\s+TO\s+"
-        r"(?:\+?91[-\s]?)?[6-9](?:[-\s]?\d){9}(?!\d)",
-        str(message or ""), re.IGNORECASE))
-
-
 def is_forwarding_message(message: Any) -> bool:
     """Recognize carrier call-forwarding messages needing special extraction."""
     return bool(re.search(r"\bforwarding\b", str(message or ""), re.IGNORECASE))
@@ -3135,8 +3099,6 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     blocklist remains a separate final safeguard.
     """
     text = str(message or "")
-    if is_bank_block_instruction_message(text):
-        return None
     if is_loan_account_number_message(text):
         return None
     if is_forwarding_message(text):
@@ -3236,8 +3198,6 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
     reasons = []
     if is_loan_account_number_message(text):
         reasons.append("loan account number safeguard")
-    if is_bank_block_instruction_message(text):
-        reasons.append("bank BLOCK account-to-phone instruction safeguard")
     if is_sender_blocked(sender):
         reasons.append("sender is blocked")
     if is_message_keyword_blocked(text):
@@ -3387,30 +3347,6 @@ def match_custom_app_rule_otp(
         if value.casefold() in text.casefold():
             return extract_otp_from_message(text)
     return None
-
-
-def matches_any_custom_app_keyword(message: Any) -> bool:
-    """Return whether any configured App OTP keyword matches this SMS body."""
-    text = str(message or "").casefold()
-    if not text:
-        return False
-    for app_info in custom_apps_data.values():
-        if isinstance(app_info, dict):
-            rules = app_info.get("rules", [])
-        elif isinstance(app_info, list):
-            rules = app_info
-        else:
-            continue
-        if not isinstance(rules, list):
-            continue
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-            rule_type = str(rule.get("type", "format") or "format").strip().casefold()
-            keyword = str(rule.get("value", "") or "").strip().casefold()
-            if rule_type in {"keyword", "match"} and keyword and keyword in text:
-                return True
-    return False
 
 
 OTP_TOKEN_PATTERN = re.compile(r"(?<=\s)(\d{4,6})(?=$|[\s.,!?;:)\]}])")
@@ -4050,9 +3986,7 @@ async def deliver_session_sms_notification(
     safe_time = html.escape(str(time_value), quote=False)
     safe_body = html.escape(body, quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
-    # SMS headings must stay visually consistent. Do not use the global random
-    # premium emoji list here; every SMS notification starts with the fixed
-    # premium down-arrow emoji below.
+    premium_prefix = f"{get_rand_emoji()} " if premium else ""
     service_line_private = (
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
         f"<b>{fancy('Service:')}</b> <code>{safe_service}</code>\n")
@@ -4060,6 +3994,7 @@ async def deliver_session_sms_notification(
         f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
         f"{fancy('Service:')}<code>{safe_service}</code>\n")
     private_text = (
+        f"{premium_prefix}"
         '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
         '<b>𝐍ᴇᴡ 𝐒𝐌𝐒 𝐑ᴇᴄᴇɪᴠᴇᴅ</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n\n'
@@ -4325,8 +4260,6 @@ def has_recent_otp_activity(item: Dict[str, Any], now_ms: Optional[float] = None
 
 
 def _configured_24h_text_rules() -> List[str]:
-    if not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED:
-        return []
     return sorted({
         str(rule).strip().casefold()
         for rule in (*blocked_sms_patterns, *blocked_sms_keywords)
@@ -4364,8 +4297,7 @@ def has_24h_text_filter_hit_in_recent_messages(
     messages: Any, rules: List[str], now_ms: Optional[float] = None,
 ) -> bool:
     """Check configured filter text only in the 20 newest messages from today."""
-    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
-            or not rules or messages is None):
+    if not rules or messages is None:
         return False
     current_ms = now_ms if now_ms is not None else time.time() * 1000
     today = current_ist_calendar_date(current_ms)
@@ -4496,8 +4428,7 @@ def matching_24h_text_filter_rules(item: Any) -> List[str]:
 
 def device_matches_24h_text_filter(item: Any) -> bool:
     """Whether inspection found configured filter text in today's recent window."""
-    if (not FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED
-            or not isinstance(item, dict)
+    if (not isinstance(item, dict)
             or item.get("text_filter_trigger_found") is not True
             or item.get("text_filter_rule_signature")
             != _configured_24h_text_rule_signature()):
@@ -4854,7 +4785,7 @@ def get_referral_penalty_details(referred_user_record: Dict[str, Any]) -> Dict[s
         ) or "points"
     ).strip().lower()
     if reward_mode != "time":
-        return {"reward_mode": "points", "points": 10, "time_minutes": 0}
+        return {"reward_mode": "points", "points": 2, "time_minutes": 0}
     try:
         time_minutes = int(
             referred_user_record.get("referral_reward_duration_minutes")
@@ -6434,9 +6365,7 @@ async def deduct_user_balance_async(
 
 
 async def deduct_otp_event_once_async(
-    user_id: int, event_key: str,
-    cost_override: Optional[int] = None,
-) -> tuple[bool, int, str]:
+    user_id: int, event_key: str) -> tuple[bool, int, str]:
     """Deduct the configured OTP cost once for an idempotency key.
 
     The event marker and balance mutation share one atomic MongoDB update, so
@@ -6462,8 +6391,7 @@ async def deduct_otp_event_once_async(
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        otp_cost = min(MAX_OTP_COST, max(0, int(
-            cost_override if cost_override is not None else get_otp_cost())))
+        otp_cost = get_otp_cost()
         new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
@@ -6542,6 +6470,7 @@ async def deduct_otp_event_once_async(
             if latest_record:
                 if isinstance(latest_record.get("balance_ledger"), list):
                     cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
+            otp_cost = get_otp_cost()
             if latest_balance < otp_cost:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
                                user_id, latest_balance, otp_cost)
@@ -6549,13 +6478,13 @@ async def deduct_otp_event_once_async(
             logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
             fallback_charged = await deduct_user_balance_async(
-                user_id, otp_cost, require_sufficient_balance=True,
+                user_id, get_otp_cost(), require_sufficient_balance=True,
                 charge_event_key=event_key,
                 allow_paused_active_session=True)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None
-                              else max(0, latest_balance - otp_cost)), "charged"
+                              else max(0, latest_balance - get_otp_cost())), "charged"
             return False, latest_balance, "balance_update_conflict"
 
         latest_doc = await col_users.find_one(
@@ -7738,11 +7667,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
 
     owner_tools = []
     keyboard = [
-        [main_menu_button(btn_fancy(YONO_SERVICE_NAME), "6066743259533681175", callback_data="yono_service_menu")],
+        [main_menu_button(btn_fancy(title_case("Get Number")), "6066743259533681175", callback_data="server_menu"),
+         main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu")],
         [main_menu_button("ɴᴏᴛɪꜰɪᴇʀ", "5039649904264217620", callback_data="notifier_menu"),
-         main_menu_button(btn_fancy(title_case("Search")), "5039649904264217620", callback_data="search_prompt")],
-        [main_menu_button(btn_fancy(title_case("App Otp")), "5798875804368637832", callback_data="apps_otp_menu"),
          main_menu_button(btn_fancy(title_case("Deposit Money")), "6129870117619634982", callback_data="deposit_menu")],
+        [main_menu_button(btn_fancy(title_case("Search Number")), "5039649904264217620", callback_data="search_prompt")],
         [
             main_menu_button(btn_fancy(title_case("Gift Code")), "6310073892954183468", callback_data="claim_gift_prompt"),
             main_menu_button(btn_fancy(title_case("Stats")), "6239868765555659354", callback_data="show_stats")
@@ -7829,10 +7758,9 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
         app_title = str(info.get("name", app_key) if isinstance(info, dict) else app_key)
         pin_label = "📌" if app_key in pinned_set else "📍"
         title_pin_label = "⭐" if app_key in official_set else pin_label
-        app_price = get_custom_app_otp_cost(app_key)
         keyboard.append([
             InlineKeyboardButton(
-                btn_fancy(f"{title_pin_label} {app_title} · ₹{app_price}"),
+                btn_fancy(f"{title_pin_label} {app_title}"),
                 callback_data=f"select_app_{app_key}"),
             InlineKeyboardButton(
                 pin_label,
@@ -7886,14 +7814,13 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
         app_text += f"<i>Page {page_idx + 1}/{total_pages}</i>\n\n"
     page_items = app_items[page_idx * items_per_page:(page_idx + 1) * items_per_page]
     for app_key, app_value in page_items:
-        app_price = get_custom_app_otp_cost(app_key)
         if isinstance(app_value, dict):
             app_title = html.escape(str(app_value.get("name", app_key)))
             raw_rules = app_value.get("rules", [])
             rules_list = raw_rules if isinstance(raw_rules, list) else []
             desc_val = html.escape(str(app_value.get("description", "None")))
             app_text += (
-                f"🔹 <b>{app_title}</b> · Price: <code>₹{app_price}</code> (Rules: {len(rules_list)})\n"
+                f"🔹 <b>{app_title}</b> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
             )
             if rules_list:
@@ -7909,9 +7836,9 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 app_text += "   ⚠️ <i>Koi keyword/rule add nahi hai!</i>\n"
             app_text += "\n"
         elif isinstance(app_value, list):
-            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (Legacy List · Rules: {len(app_value)})\n\n"
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> (Legacy List · Rules: {len(app_value)})\n\n"
         else:
-            app_text += f"🔹 <b>{html.escape(app_key)}</b> · Price: <code>₹{app_price}</code> (No rules configured)\n\n"
+            app_text += f"🔹 <b>{html.escape(app_key)}</b> (No rules configured)\n\n"
 
         keyboard.append([
             InlineKeyboardButton(
@@ -7921,9 +7848,6 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
         ])
-        keyboard.append([InlineKeyboardButton(
-            btn_fancy(f"💰 Set OTP Price · ₹{app_price}: {app_key}"),
-            callback_data=f"admin_set_app_price_{app_key}")])
         if user_id == OWNER_ID:
             official_label = (
                 "⭐ Unpin Official" if app_key in official_set
@@ -8075,8 +7999,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_2', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 3:')}</b> <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
-        f"💳 <b>{fancy('AutoPay UPI 4:')}</b> <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code> "
-        f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
         f"🧾 <b>{fancy('Manual UPI ID:')}</b> <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id', ''))))}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
         f"🔘 <b>{fancy('Deposit Buttons:')}</b> <code>{deposit_presets}</code>\n"
@@ -8105,7 +8027,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 1")), callback_data="admin_set_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI")), callback_data="admin_set_manual_upi")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
@@ -9098,12 +9019,9 @@ async def check_number_command(
 async def perform_deep_firebase_scan() -> str:
     total_dbs = sum(len(urls) for urls in servers_data.values())
     stats = scan_telemetry_status.get("deep_stats", {})
-    funnel = stats.get("number_funnel", {})
-    funnel_values = dict(funnel) if isinstance(funnel, dict) else {}
     # Keep the report useful even before the first detailed scan completes.
     active_nodes = sum(
-        len(pool) for pool in cached_servers_pool.values()
-        if isinstance(pool, list))
+        len(cached_servers_pool.get(server, [])) for server in servers_data)
     available_by_server = {
         str(server): len(recent_otp_device_pool(server))
         for server in servers_data
@@ -9112,85 +9030,17 @@ async def perform_deep_firebase_scan() -> str:
     total_devices = int(stats.get("total_devices", 0))
     active_devices = int(stats.get("active_devices", 0))
     offline_devices = int(stats.get("offline_devices", 0))
-    database_scan_results = scan_telemetry_status.get("database_scan_results", [])
-    if not isinstance(database_scan_results, list):
-        database_scan_results = []
-    unknown_snapshot_devices = sum(
-        max(0, int(item.get("snapshot_unknown", item.get("unknown", 0)) or 0))
-        for item in database_scan_results if isinstance(item, dict)
-    )
-    failed_database_scans = sum(
-        1 for item in database_scan_results if isinstance(item, dict)
-        and str(item.get("outcome", "")).casefold() in {"failed", "exception"}
-    )
     under_30 = int(stats.get("under_30", 0))
     history_unavailable = int(stats.get("history_unavailable", 0))
     history_transient_failed = int(stats.get("history_transient_failed", 0))
     eligible_30_plus = int(stats.get("eligible_30_plus", 0))
     sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
-    available_pool = recent_numbers
+    available_pool = int(stats.get("available_user_pool", recent_numbers))
     status_accounted = active_devices + offline_devices
     status_gap = max(0, total_devices - status_accounted)
     discovered_not_cached = max(0, total_devices - active_nodes)
     cached_but_not_available = max(0, active_nodes - available_pool)
-    pool_cache_delta = available_pool - active_nodes
-    funnel_online = int(funnel.get("online", active_devices) or 0)
-    ping_recheck_inconclusive = int(
-        funnel_values.get("ping_recheck_inconclusive", 0) or 0)
-    funnel_scope = str(funnel.get("scope", "full_scan"))
-    funnel_rows = [
-        ("History transiently failed", "history_transient_failed"),
-        ("History missing/unavailable", "history_unavailable"),
-        ("SIM/eSIM replacement request", "sim_replacement"),
-        ("No number extracted", "no_number"),
-        ("Blocked number", "blocked_number"),
-        ("Last OTP older than 48h", "stale_48h"),
-        ("Forwarding safety rule", "forwarding_safety"),
-        ("Ping became stale during inspection", "stale_ping"),
-        ("Other/uncategorized exclusions", "other_online_excluded"),
-    ]
-    if ("ping_recheck_inconclusive" not in funnel
-            and int(funnel.get("ping_unavailable", 0) or 0) > 0):
-        # Preserve arithmetic for a saved report generated by the old policy,
-        # which treated an inconclusive second probe as an exclusion.
-        funnel_rows.insert(
-            0, ("Ping unavailable (previous scan policy)", "ping_unavailable"))
-    if ("admin_text_filter_enabled" not in funnel
-            and int(funnel.get("admin_text_filtered", 0) or 0) > 0):
-        # Keep the already-saved scan arithmetic truthful, but do not present
-        # this filter as active after the new policy is recorded.
-        funnel_rows.insert(
-            2, ("Admin text filter (previous scan policy)", "admin_text_filtered"))
-    if funnel:
-        categorized_removals = sum(
-            max(0, int(funnel.get(key, 0) or 0))
-            for label, key in funnel_rows if key != "other_online_excluded"
-        )
-        accepted_by_scan = max(0, int(funnel.get("accepted_scan", 0) or 0))
-        funnel_rows = [
-            (label, key) if key != "other_online_excluded"
-            else (label, "_computed_other")
-            for label, key in funnel_rows
-        ]
-        funnel_values["_computed_other"] = max(
-            0, funnel_online - categorized_removals - accepted_by_scan)
-    remaining = funnel_online
-    funnel_lines = []
-    for label, key in funnel_rows:
-        removed = max(0, int(funnel_values.get(key, 0) or 0))
-        remaining = max(0, remaining - removed)
-        funnel_lines.append(
-            f"− <b>{html.escape(label)}:</b> <code>{removed}</code> → "
-            f"<code>{remaining}</code> remain")
-    funnel_lines.append(
-        f"✅ <b>Accepted fresh in this scan:</b> <code>{int(funnel_values.get('accepted_scan', remaining) or 0)}</code>")
-    accepted_count = int(funnel_values.get("accepted_scan", remaining) or 0)
-    funnel_balance = remaining - accepted_count
-    if funnel_balance:
-        funnel_lines.append(
-            f"⚠️ <b>Funnel balance difference:</b> <code>{funnel_balance:+d}</code> (review uncategorized scan outcomes)")
-    funnel_report = "\n".join(funnel_lines)
     server_available_lines = "\n".join(
         f"• <b>{html.escape(server)}</b>: <code>{count}</code> available"
         for server, count in sorted(available_by_server.items())
@@ -9199,8 +9049,6 @@ async def perform_deep_firebase_scan() -> str:
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🌐 <b>Configured Firebase Databases:</b> <code>{total_dbs}</code>\n"
-        f"⚠️ <b>Firebase database reads failed in current scan:</b> <code>{failed_database_scans}</code>\n"
-        f"❔ <b>Unknown-status devices in current Firebase snapshots:</b> <code>{unknown_snapshot_devices}</code>\n"
         f"📱 <b>Devices Discovered:</b> <code>{total_devices}</code>\n"
         f"🟢 <b>Online:</b> <code>{active_devices}</code>\n"
         f"⚫ <b>Offline:</b> <code>{offline_devices}</code>\n"
@@ -9210,19 +9058,15 @@ async def perform_deep_firebase_scan() -> str:
         f"💎 <b>Available to Users:</b> <code>{available_pool}</code>\n"
         f"🟡 <b>Cached but currently filtered:</b> <code>{cached_but_not_available}</code>\n"
         f"📉 <b>Discovered but not in current cache:</b> <code>{discovered_not_cached}</code>\n"
-        f"{'⚠️ <b>Pool/cache count difference:</b> <code>+' + str(pool_cache_delta) + '</code> (available exceeds cached; live/cache snapshots differ)\n' if pool_cache_delta > 0 else ''}"
-        f"<i>Cache and available counts are live pool values; the funnel below is the latest scan snapshot and is not subtracted from cache totals.</i>\n\n"
-        f"🧮 <b>Sequential Online → Accepted Funnel</b>\n"
-        f"🟢 <b>{'Online in new-device scan batch' if funnel_scope == 'new_devices_only' else 'Online in scan snapshot'}:</b> <code>{funnel_online}</code>\n"
-        f"ℹ️ <b>Second ping inconclusive (kept, not removed):</b> <code>{ping_recheck_inconclusive}</code>\n"
-        f"{funnel_report}\n\n"
+        f"<i>Online + offline = discovered snapshot; filter counters below can overlap.</i>\n\n"
         f"🖥 <b>Available Numbers by Server</b>\n{server_available_lines}\n\n"
-        f"🧮 <b>Scan diagnostics (reference only)</b>\n"
+        f"🧮 <b>Eligibility &amp; active filters</b>\n"
         f"⚠️ <b>History Missing/Unavailable:</b> <code>{history_unavailable}</code>\n"
         f"⚠️ <b>History Transiently Failed (old cache kept if available):</b> <code>{history_transient_failed}</code>\n"
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
         f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
+        f"🔓 <b>Text-filter releases (5+ OTPs after match):</b> <code>{int(stats.get('text_filter_otp_override', 0) or 0)}</code>\n"
         f"🕒 <b>Filtered: Last OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
@@ -9611,12 +9455,10 @@ async def inspect_firebase_for_node(
         return None
 
     clean_url = base_url.rstrip("/")
-    ping_probe_unavailable = False
     def scan_diagnostic(reason: str, online: bool) -> Dict[str, Any]:
         return {
             "url": clean_url, "key": dev_id.strip(),
             "_scan_online": online, "_scan_reason": reason,
-            "_scan_ping_probe_unavailable": ping_probe_unavailable,
         }
     status_val = dev_val.get("status")
     is_status_true = is_firebase_device_active(status_val)
@@ -9637,10 +9479,7 @@ async def inspect_firebase_for_node(
     if ping_latency == float("inf"):
         return scan_diagnostic("offline", False)
     if ping_latency is None:
-        # The discovery snapshot already confirmed status=true. A timeout or
-        # missing optional ping fields on the second probe is inconclusive,
-        # not proof that the device is offline; continue eligibility checks.
-        ping_probe_unavailable = True
+        return scan_diagnostic("ping_unavailable", True)
     extracted_num = None
     matched_operator = "Unknown"
     source_sender = "Firebase device field"
@@ -9833,7 +9672,6 @@ async def inspect_firebase_for_node(
         "_scan_online": True,
         "_scan_reason": "eligible_30_plus",
         "_scan_eligible": True,
-        "_scan_ping_probe_unavailable": ping_probe_unavailable,
         "sim": extracted_num,
         "source_sender": source_sender,
         "source_network": panel_network_from_sms(source_message, source_sender),
@@ -9938,18 +9776,6 @@ async def _execute_full_cumulative_scan_unlocked(
         "history_transient_failed": 0, "blocked_number_filtered": 0,
         "repeated_spam_no_otp": 0,
         "stale_at_inspection": 0, "stale_last_seen_48h": 0,
-        "number_funnel": {
-            "discovered": 0, "online": 0, "offline": 0,
-            "scope": "new_devices_only" if skip_existing_devices else "full_scan",
-            "admin_text_filter_enabled": FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED,
-            "ping_recheck_inconclusive": 0, "history_transient_failed": 0,
-            "history_unavailable": 0, "admin_text_filtered": 0,
-            "sim_replacement": 0, "no_number": 0,
-            "under_30": 0, "repeated_spam_no_otp": 0,
-            "blocked_number": 0, "stale_48h": 0,
-            "forwarding_safety": 0, "stale_ping": 0,
-            "other_online_excluded": 0, "accepted_scan": 0,
-        },
     }
     number_review_snapshot = empty_owner_scan_review(source="completed_scan")
     scan_telemetry_status["text_filter_rule_counts"] = {}
@@ -10293,20 +10119,11 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     scan_seen_devices.add(node_identity)
                     scan_stats["total_devices"] += 1
-                    funnel = scan_stats["number_funnel"]
-                    funnel["discovered"] += 1
                     if node.get("_scan_online"):
                         scan_stats["active_devices"] += 1
-                        funnel["online"] += 1
                     else:
                         scan_stats["offline_devices"] += 1
-                        funnel["offline"] += 1
                     reason = node.get("_scan_reason")
-                    if node.get("_scan_ping_probe_unavailable"):
-                        funnel["ping_recheck_inconclusive"] += 1
-                        add_owner_scan_review_record(
-                            number_review_snapshot, "ping_inconclusive",
-                            str(srv_name), node)
                     if reason in OWNER_SCAN_REASON_CATEGORIES:
                         add_owner_scan_review_record(
                             number_review_snapshot, OWNER_SCAN_REASON_CATEGORIES[reason],
@@ -10328,28 +10145,18 @@ async def _execute_full_cumulative_scan_unlocked(
                             add_owner_scan_review_record(
                                 number_review_snapshot, "stale_at_inspection",
                                 str(srv_name), node)
-                    if not node.get("_scan_online"):
-                        continue
-                    if reason == "admin_filtered":
-                        funnel["admin_text_filtered"] += 1
-                    elif reason == "history_transient_failure":
-                        funnel["history_transient_failed"] += 1
+                    if reason == "history_transient_failure":
                         scan_stats["history_transient_failed"] += 1
                         transient_history_refresh[node_identity] = node
                     elif reason == "history_unavailable":
-                        funnel["history_unavailable"] += 1
                         scan_stats["history_unavailable"] += 1
                     elif reason == "under_30":
-                        funnel["under_30"] += 1
                         scan_stats["under_30"] += 1
                     elif reason == "sim_replacement":
-                        funnel["sim_replacement"] += 1
                         scan_stats["sim_replacement"] += 1
                     elif reason == "no_number":
-                        funnel["no_number"] += 1
                         scan_stats["no_number"] += 1
                     elif reason == "repeated_spam_no_otp":
-                        funnel["repeated_spam_no_otp"] += 1
                         scan_stats["repeated_spam_no_otp"] += 1
                     elif node.get("_scan_eligible"):
                         scan_stats["eligible_30_plus"] += 1
@@ -10358,7 +10165,6 @@ async def _execute_full_cumulative_scan_unlocked(
                         else:
                             scan_stats["outside_24h"] += 1
                         if device_matches_24h_text_filter(node):
-                            funnel["admin_text_filtered"] += 1
                             scan_stats["admin_filtered"] += 1
                             rule_counts = scan_telemetry_status.setdefault(
                                 "text_filter_rule_counts", {})
@@ -10367,31 +10173,24 @@ async def _execute_full_cumulative_scan_unlocked(
                                 rule_counts[key] = rule_counts.get(key, 0) + 1
                             continue
                         if is_blocked_phone_number(node.get("sim")):
-                            funnel["blocked_number"] += 1
                             scan_stats["blocked_number_filtered"] += 1
                             continue
                         if last_otp_is_over_48_hours(node):
-                            funnel["stale_48h"] += 1
                             scan_stats["stale_last_seen_48h"] += 1
                             continue
                         if not forwarding_message_allows_number(node.get("source_message")):
-                            funnel["forwarding_safety"] += 1
                             continue
                         last_ping_ms = node.get("last_ping_ms")
                         if last_ping_ms is not None and last_ping_ms > 0 and time.time() * 1000 - last_ping_ms >= 300000:
-                            funnel["stale_ping"] += 1
                             scan_stats["stale_at_inspection"] += 1
                             continue
                         if node_identity not in seen_in_scan:
                             seen_in_scan.add(node_identity)
                             if has_24h_text_filter_otp_override(node):
                                 scan_stats["text_filter_otp_override"] += 1
-                            funnel["accepted_scan"] += 1
                             pool_node = {k: v for k, v in node.items() if not k.startswith("_scan_")}
                             new_fresh_pool[srv_name].append(pool_node)
                             pass_counts[p_idx] += 1
-                    else:
-                        funnel["other_online_excluded"] += 1
 
             partial_total = sum(len(pool) for pool in cached_servers_pool.values())
             scan_telemetry_status["pass_found_counts"] = pass_counts.copy()
@@ -10484,6 +10283,9 @@ async def _execute_full_cumulative_scan_unlocked(
                             # devices are maintained by the continuous ping
                             # health checker, not rescanned or removed here.
                             by_identity[identity] = item
+                            continue
+                        if (item_url in successful_urls
+                                and identity not in transient_history_refresh):
                             continue
                         if identity in transient_history_refresh:
                             refreshed_item = dict(item)
@@ -10588,8 +10390,7 @@ async def _execute_full_cumulative_scan_unlocked(
     total_found = sum(len(p) for p in cached_servers_pool.values())
     scan_stats["available_user_pool"] = sum(
         len(recent_otp_device_pool(server)) for server in cached_servers_pool)
-    if any_snapshot_succeeded:
-        scan_telemetry_status["deep_stats"] = scan_stats
+    scan_telemetry_status["deep_stats"] = scan_stats
     scan_telemetry_status["pass_found_counts"] = pass_counts
     scan_telemetry_status["total_cumulative_found"] = total_found
     scan_telemetry_status["is_scanning"] = False
@@ -10978,18 +10779,27 @@ async def cached_node_health_loop_job(
 
 async def cached_node_health_scheduler_job(
     context: ContextTypes.DEFAULT_TYPE) -> None:
+    cancelled = False
     try:
         await cached_node_health_loop_job(context)
     except GeneratorExit:
         # The interpreter can close an APScheduler coroutine during process
-        # teardown. The repeating JobQueue entry will not be restarted.
+        # teardown. Do not reschedule after the event loop has gone away.
+        cancelled = True
         return
     except asyncio.CancelledError:
+        cancelled = True
         return
-    except Exception as exc:
-        # Keep a transient Firebase/session error from taking down the health
-        # callback. run_repeating will invoke the next cycle automatically.
-        logger.exception("Cached node health cycle failed (%s)", type(exc).__name__)
+    finally:
+        if (not cancelled and not application_stopping
+                and getattr(context, "job_queue", None)):
+            context.job_queue.run_once(
+                cached_node_health_scheduler_job,
+                when=10.0,
+                name="cached_node_health_loop",
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 30},
+            )
 
 
 async def send_source_backup_file(bot: Any, chat_id: int) -> bool:
@@ -11333,18 +11143,33 @@ async def run_zero_pool_rescan_and_report(
     bot: Any, chat_id: int, message_id: int,
     skip_existing_devices: bool = False,
 ) -> None:
-    """Run a complete 50-worker scan with the same safe merge behavior as auto scan.
-
-    Keep the current pool during discovery so a transient Firebase timeout or
-    partial scan cannot turn a healthy existing pool into a much smaller one.
-    Successful databases are fully re-inspected and the health checker removes
-    confirmed-down devices independently.
-    """
+    """Clear the device pool, then rebuild it through a complete 50-worker scan."""
     global manual_scan_pending, zero_pool_rescan_active
     zero_pool_rescan_active = True
     begin_access_time_pause("zero_scan")
     try:
         await stop_active_broadcast_for_fast_scan()
+        if not await clear_cached_device_pool_for_rescan():
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=(
+                        "⚠️ <b>Zero Scan stopped</b>\n\n"
+                        "Device pool clear nahi ho saka, isliye fresh scan start nahi kiya gaya. "
+                        "Existing pool ko safe rakha gaya hai."
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            btn_fancy(title_case("Admin Panel")),
+                            callback_data="admin_panel",
+                        )
+                    ]]),
+                )
+            except Exception:
+                logger.warning("Could not report Zero Scan pool-clear failure")
+            return
         await run_manual_scan_and_report(
             bot, chat_id, message_id,
             report_label="Full replacement",
@@ -11484,10 +11309,6 @@ async def _live_ticker_background_job_impl(
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
                     srv_display = html.escape(str(user_active_server_name.get(user_id, "Server 1")), quote=False)
-                    multi_service_name = user_custom_app_session.get(user_id)
-                    multi_service_line = (
-                        f'<b>sᴇʀᴠɪᴄᴇ:</b> <code>{html.escape(YONO_SERVICE_NAME if multi_service_name == YONO_SERVICE_SESSION else str(multi_service_name), quote=False)}</code>\n'
-                        if multi_service_name else "")
                     number_lines = []
                     for position, multiple_obj in enumerate(user_multiple_numbers[user_id], 1):
                         sim_value = exact_source_clean_number(multiple_obj.get("sim")) or multiple_obj.get("sim", "N/A")
@@ -11504,7 +11325,6 @@ async def _live_ticker_background_job_impl(
                         + "\n".join(number_lines) + "\n\n"
                         f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
                         f'<b>sᴇʀᴠᴇʀ:</b> <code>{srv_display}</code>\n'
-                        f"{multi_service_line}"
                         "━━━━━━━━━━━━━━━━━━━━━━ \n"
                         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> '
                         f'<b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {rem_time}\n'
@@ -11514,7 +11334,7 @@ async def _live_ticker_background_job_impl(
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
                         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
-                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("server_menu" if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
+                        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
                     ])
                     try:
@@ -11573,14 +11393,12 @@ async def _live_ticker_background_job_impl(
                     is_grid_mode = user_selection_mode.get(user_id) == "grid"
                     g_page = user_grid_page.get(user_id, 0)
 
-                    if custom_app_name == YONO_SERVICE_SESSION:
-                        back_cb = "server_menu"
-                    elif custom_app_name:
+                    if custom_app_name:
                         back_cb = "apps_otp_menu"
                     else:
                         back_cb = f"grid_page_{srv_display}_{g_page}" if is_grid_mode else f"select_srv_{srv_display}"
 
-                    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
+                    if custom_app_name:
                         keyboard = [
                             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -11600,7 +11418,7 @@ async def _live_ticker_background_job_impl(
                             ],
                         ]
 
-                    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{custom_app_name}</code>\n' if custom_app_name else "")
+                    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
                     limit_suffix = ""
 
                     text_content = (
@@ -12144,59 +11962,6 @@ async def handle_incoming_text_or_file(
 
     if user_id in user_search_state and update.message:
         state = user_search_state.get(user_id)
-
-        if state == "waiting_custom_app_price" and update.message.text:
-            if not is_admin(user_id):
-                user_search_state[user_id] = None
-                context.user_data.pop("temp_custom_app_name", None)
-                await update.message.reply_text("❌ Admin-only action.")
-                return
-            app_name = str(context.user_data.get("temp_custom_app_name", ""))
-            raw_price = update.message.text.strip()
-            if not re.fullmatch(r"\d{1,7}", raw_price):
-                await update.message.reply_text(
-                    f"❌ 0 se {MAX_OTP_COST} tak ka poora number bhejein."
-                )
-                return
-            if app_name not in custom_apps_data:
-                user_search_state[user_id] = None
-                context.user_data.pop("temp_custom_app_name", None)
-                await update.message.reply_text("❌ App ab maujood nahi hai; menu se dobara chunein.")
-                return
-            new_price = int(raw_price)
-            if new_price > MAX_OTP_COST:
-                await update.message.reply_text(
-                    f"❌ Maximum price {MAX_OTP_COST} points hai."
-                )
-                return
-            app_key = app_name
-            old_value = custom_apps_data[app_key]
-            if isinstance(old_value, dict):
-                updated_value = dict(old_value)
-            elif isinstance(old_value, list):
-                updated_value = {"name": app_key, "rules": old_value}
-            else:
-                updated_value = {"name": app_key, "rules": []}
-            updated_value["price"] = new_price
-            custom_apps_data[app_key] = updated_value
-            async with json_lock:
-                saved = await db_save_doc(col_custom_apps, "custom_apps", custom_apps_data)
-            user_search_state[user_id] = None
-            context.user_data.pop("temp_custom_app_name", None)
-            if not saved:
-                custom_apps_data[app_key] = old_value
-                await update.message.reply_text(
-                    "❌ Price save nahi hua; purana price hi rahega."
-                )
-                return
-            await update.message.reply_text(
-                f"✅ <b>{html.escape(app_key)}</b> ka first OTP/session price "
-                f"<code>₹{new_price}</code> set ho gaya.",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                    btn_fancy(title_case("Manage Custom Apps")),
-                    callback_data="admin_manage_custom_apps")]]))
-            return
 
         if state == "waiting_verification_exempt_user_id" and update.message.text:
             if not is_admin(user_id):
@@ -13131,13 +12896,12 @@ async def handle_incoming_text_or_file(
 
         elif state in {
             "waiting_set_upi_id", "waiting_set_autopay_upi_2",
-            "waiting_set_autopay_upi_3", "waiting_set_autopay_upi_4",
+            "waiting_set_autopay_upi_3",
         } and update.message.text:
             account_id = {
                 "waiting_set_upi_id": 1,
                 "waiting_set_autopay_upi_2": 2,
                 "waiting_set_autopay_upi_3": 3,
-                "waiting_set_autopay_upi_4": 4,
             }[state]
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
@@ -14720,10 +14484,9 @@ async def search_and_connect_device(
         active_copy["daily_sms_limit_exceeded_today"] = limit_exceeded_today
         active_copy["daily_sms_limit_date"] = today_ist if limit_exceeded_today else None
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
-        active_copy["service_session"] = user_custom_app_session.get(user_id)
         user_active_number[user_id] = active_copy
         user_active_server_name[user_id] = matched_srv_name
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + 300
         user_initial_msg_count.pop(user_id, None)
         user_current_screen[user_id] = "dashboard"
 
@@ -14731,14 +14494,12 @@ async def search_and_connect_device(
         is_grid_mode = user_selection_mode.get(user_id) == "grid"
         g_page = user_grid_page.get(user_id, 0)
 
-        if custom_app_name == YONO_SERVICE_SESSION:
-            back_cb = "server_menu"
-        elif custom_app_name:
+        if custom_app_name:
             back_cb = "apps_otp_menu"
         else:
             back_cb = f"grid_page_{matched_srv_name}_{g_page}" if is_grid_mode else f"select_srv_{matched_srv_name}"
 
-        if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
+        if custom_app_name:
             keyboard = [
                 [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                 [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -14765,9 +14526,7 @@ async def search_and_connect_device(
         srv_display = matched_srv_name
         limit_suffix = ""
 
-        service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
-        service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
-        displayed_otp_cost = get_service_otp_cost(custom_app_name)
+        service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
 
         text_content = (
             "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -14784,7 +14543,7 @@ async def search_and_connect_device(
             f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{displayed_otp_cost}) "
+            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()}) "
             "━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
@@ -14854,7 +14613,7 @@ async def background_sms_checker(
                 user_custom_app_session.pop(user_id, None)
                 await clear_user_previous_messages(context, user_id)
                 try:
-                    expiry_label = "15 minute" if was_multiple_session else "10 minute"
+                    expiry_label = "10 minute" if was_multiple_session else "5 minute"
                     exp_msg = await context.bot.send_message(
                         chat_id=user_id,
                         text=fancy(title_case(f"{expiry_label} session expire ho gaya hai! Kripya naya number lein.")))
@@ -14906,8 +14665,7 @@ async def background_sms_checker(
                 if latest_token not in otp_processed_message_keys.get(cache_key, set()):
                         text_body = firebase_message_text(latest_val)
                         sender = firebase_message_sender(latest_val)
-                        custom_app_name = active_obj.get(
-                            "service_session", user_custom_app_session.get(user_id))
+                        custom_app_name = user_custom_app_session.get(user_id)
 
                         # Active sessions deliver every newly detected OTP;
                         # phone-number blocks are rechecked before delivery.
@@ -14916,20 +14674,7 @@ async def background_sms_checker(
                         matched = False
                         keyword_match_without_otp = False
 
-                        if custom_app_name == YONO_SERVICE_SESSION:
-                            if matches_any_custom_app_keyword(text_body):
-                                otp_processed_message_keys.setdefault(cache_key, set()).add(
-                                    latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
-                                log_sms_skip_once(
-                                    cache_key, latest_key,
-                                    "yono_service_excluded_custom_app_keyword")
-                                return
-                            extracted_otp = extract_otp_from_message(text_body)
-                            if extracted_otp:
-                                matched = True
-                                service_name = YONO_SERVICE_NAME
-                        elif custom_app_name:
+                        if custom_app_name:
                             app_info = custom_apps_data.get(custom_app_name)
                             if isinstance(app_info, dict):
                                 app_entries = app_info.get("rules", [])
@@ -15039,11 +14784,10 @@ async def background_sms_checker(
                         # funds (or an explicit free/time entitlement). Once the
                         # first OTP is charged, later OTPs in the same session
                         # remain deliverable even if the balance reaches zero.
-                        session_otp_cost = get_service_otp_cost(custom_app_name)
                         if (cache_key not in session_otp_deducted_keys
                                 and not is_free_mode_active()
                                 and not has_referral_time_access(user_id)
-                                and get_user_balance(user_id) < session_otp_cost):
+                                and get_user_balance(user_id) < get_otp_cost()):
                             if user_id not in zero_balance_notified_users:
                                 zero_balance_notified_users.add(user_id)
                                 try:
@@ -15078,8 +14822,7 @@ async def background_sms_checker(
                             # deliver the actual incoming SMS to this active session.
                             notified = await deliver_session_sms_notification(
                                 context, user_id, active_obj, latest_key,
-                                latest_val, service_name=service_name,
-                                premium=True)
+                                latest_val, service_name=service_name)
                             if not notified:
                                 logger.error(
                                     "SMS not notified after duplicate-number claim: user=%s device=%s message=%s reason=previous_session_claim_and_fallback_DM_failed",
@@ -15099,7 +14842,7 @@ async def background_sms_checker(
                             f"otp-first-in-session:{claim_session_key}")
                         balance_before_otp = get_user_balance(user_id)
                         balance_after_otp = max(
-                            0, balance_before_otp - session_otp_cost)
+                            0, balance_before_otp - get_otp_cost())
 
                         time_str = latest_val.get("dateTime") or latest_val.get("date")
                         if not time_str:
@@ -15241,8 +14984,7 @@ async def background_sms_checker(
                                 async with charge_lock:
                                     live_charge_succeeded, charged_balance, charge_status = (
                                         await deduct_otp_event_once_async(
-                                            user_id, session_charge_event_key,
-                                            cost_override=session_otp_cost))
+                                            user_id, session_charge_event_key))
                             if charge_status in {
                                     "charged", "already_charged",
                                     "exempt_free_mode", "exempt_time_access"}:
@@ -15395,7 +15137,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id)
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
-    user_session_expiry[user_id] = time.time() + 900
+    user_session_expiry[user_id] = time.time() + 600
     user_active_server_name[user_id] = srv_name
     user_selection_mode[user_id] = "multiple"
     user_current_screen[user_id] = "dashboard"
@@ -15437,7 +15179,6 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             "last_message_sender": item.get("last_message_sender", ""),
             "last_message_timestamp_ms": item.get("last_message_timestamp_ms"),
             "last_otp_ms": item.get("last_otp_ms"),
-            "service_session": user_custom_app_session.get(user_id),
         }
         multiple_numbers.append(active)
         cache_key = f"{user_id}_{active['key']}"
@@ -15481,9 +15222,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         user_active_index[user_id] = (srv_name, server_pool.index(selected_items[0]))
 
     custom_app_name = user_custom_app_session.get(user_id)
-    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
     service_line = (
-        f"\n📱 <b>Service:</b> <code>{html.escape(str(service_display_name))}</code>"
+        f"\n📱 <b>Service:</b> <code>{html.escape(str(custom_app_name))}</code>"
         if custom_app_name else "")
     number_lines = []
     for index, active in enumerate(multiple_numbers, 1):
@@ -15507,9 +15247,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal} '
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
-    back_cb = (
-        "server_menu" if custom_app_name == YONO_SERVICE_SESSION else
-        "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}")
+    back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -15565,7 +15303,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         await clear_user_previous_messages(context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id)
     user_active_server_name[user_id] = srv_name
     if not preserve_current:
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + 300
         user_initial_msg_count.pop(user_id, None)
     user_current_screen[user_id] = "dashboard"
     user_selection_mode[user_id] = "grid" if return_to_grid else "single"
@@ -15732,14 +15470,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         "daily_sms_limit_message_ms": limit_message_ms}
 
     custom_app_name = user_custom_app_session.get(user_id)
-    if custom_app_name == YONO_SERVICE_SESSION:
-        back_cb = "server_menu"
-    elif custom_app_name:
+    if custom_app_name:
         back_cb = "apps_otp_menu"
     else:
         back_cb = f"grid_page_{srv_name}_{page_idx}" if return_to_grid else f"select_srv_{srv_name}"
 
-    if custom_app_name and custom_app_name != YONO_SERVICE_SESSION:
+    if custom_app_name:
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
@@ -15766,9 +15502,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     srv_display = srv_name
     limit_suffix = ""
 
-    service_display_name = YONO_SERVICE_NAME if custom_app_name == YONO_SERVICE_SESSION else custom_app_name
-    service_line = (f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>{fancy("Service:")}</b> <code>{service_display_name}</code>\n' if custom_app_name else "")
-    displayed_otp_cost = get_service_otp_cost(custom_app_name)
+    service_line = f"<b>{fancy('Service:')}</b> <code>{custom_app_name}</code>\n" if custom_app_name else ""
 
     text = (
         "┏━━━━━━━━━━━━━━━━━━━━┓\n"
@@ -15785,7 +15519,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{displayed_otp_cost}) "
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
@@ -16705,14 +16439,14 @@ def _payment_analytics_snapshot(now: Optional[datetime] = None) -> Dict[str, Any
     today_count = 0
     today_manual_amount = 0
     today_manual_count = 0
-    today_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-    today_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+    today_autopay_amounts = {1: 0, 2: 0, 3: 0}
+    today_autopay_counts = {1: 0, 2: 0, 3: 0}
     lifetime_amount = 0
     successful_count = 0
     lifetime_manual_amount = 0
     lifetime_manual_count = 0
-    lifetime_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-    lifetime_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+    lifetime_autopay_amounts = {1: 0, 2: 0, 3: 0}
+    lifetime_autopay_counts = {1: 0, 2: 0, 3: 0}
     verification_failures = 0
     failed_sessions = 0
     expired_sessions = 0
@@ -16885,8 +16619,8 @@ def _payment_analytics_message(
         manual_count = len(manual_rows)
         autopay_amount = sum(int(row.get("amount", 0) or 0) for row in autopay_rows)
         autopay_count = len(autopay_rows)
-        autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-        autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+        autopay_amounts = {1: 0, 2: 0, 3: 0}
+        autopay_counts = {1: 0, 2: 0, 3: 0}
         for row in autopay_rows:
             try:
                 account_id = _normalize_autopay_account(
@@ -16911,10 +16645,8 @@ def _payment_analytics_message(
         f"{autopay_counts[1]} payments</code>\n"
         f"　├ {fancy('UPI 2')}: <code>₹{autopay_amounts[2]:,} · "
         f"{autopay_counts[2]} payments</code>\n"
-        f"　├ {fancy('UPI 3')}: <code>₹{autopay_amounts.get(3, 0):,} · "
+        f"　└ {fancy('UPI 3')}: <code>₹{autopay_amounts.get(3, 0):,} · "
         f"{autopay_counts.get(3, 0)} payments</code>\n"
-        f"　└ {fancy('UPI 4')}: <code>₹{autopay_amounts.get(4, 0):,} · "
-        f"{autopay_counts.get(4, 0)} payments</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f'{payment_premium_emoji("metric")} {fancy("Total Earnings")}: <b>₹{total_amount:,} · '
         f'{total_count} {fancy("Successful Transactions")}</b>\n\n'
@@ -16928,10 +16660,8 @@ def _payment_analytics_message(
         f"{stats['lifetime_autopay_counts'][1]} payments</code>\n"
         f"　├ {fancy('UPI 2')}: <code>₹{stats['lifetime_autopay_amounts'][2]:,} · "
         f"{stats['lifetime_autopay_counts'][2]} payments</code>\n"
-        f"　├ {fancy('UPI 3')}: <code>₹{stats['lifetime_autopay_amounts'].get(3, 0):,} · "
+        f"　└ {fancy('UPI 3')}: <code>₹{stats['lifetime_autopay_amounts'].get(3, 0):,} · "
         f"{stats['lifetime_autopay_counts'].get(3, 0)} payments</code>\n"
-        f"　└ {fancy('UPI 4')}: <code>₹{stats['lifetime_autopay_amounts'].get(4, 0):,} · "
-        f"{stats['lifetime_autopay_counts'].get(4, 0)} payments</code>\n"
         f'{payment_premium_emoji("metric")} {fancy("Verification Failures")}: <b>{stats["verification_failures"]}</b>\n'
         f'{payment_premium_emoji("metric")} {fancy("Failed / Expired Sessions")}: <b>{stats["failed_sessions"]}</b>\n'
         f"🚫 {fancy('Cancelled')}: <b>{stats['cancelled_sessions']}</b>\n"
@@ -17173,9 +16903,7 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['today_autopay_amounts'][2]:,} "
         f"({snapshot['today_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['today_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['today_autopay_counts'].get(3, 0)} payments) | "
-        f"UPI 4 INR {snapshot['today_autopay_amounts'].get(4, 0):,} "
-        f"({snapshot['today_autopay_counts'].get(4, 0)} payments)",
+        f"({snapshot['today_autopay_counts'].get(3, 0)} payments)",
     )
 
     chart_x, chart_y, chart_w, chart_h = 54, height - 438, width - 100, 190
@@ -17221,9 +16949,7 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['lifetime_autopay_amounts'][2]:,} "
         f"({snapshot['lifetime_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['lifetime_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments) | "
-        f"UPI 4 INR {snapshot['lifetime_autopay_amounts'].get(4, 0):,} "
-        f"({snapshot['lifetime_autopay_counts'].get(4, 0)} payments)",
+        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments)",
     )
     pdf.setFillColor(colors.HexColor("#53657B"))
     pdf.setFont("Helvetica-Oblique", 8)
@@ -17461,7 +17187,6 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "payment_reference_hash": ledger_key,
                 "payment_provider": (
                     "manual_admin" if provider_account is None
-                    else "nobelots_api_4" if provider_account == 4
                     else "nobelots_api_3" if provider_account == 3
                     else "nobelots_api_2" if provider_account == 2
                     else "nobelots_api"
@@ -17740,8 +17465,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             "payment_reference_hash": ledger_key,
             "payment_provider": (
                 "manual_admin" if manual_mode else
-                ("nobelots_api_4" if provider_account == 4 else
-                 "nobelots_api_3" if provider_account == 3 else
+                ("nobelots_api_3" if provider_account == 3 else
                  "nobelots_api_2" if provider_account == 2 else "nobelots_api")
             ),
             "paid_at": paid_at,
@@ -18318,7 +18042,7 @@ async def send_deposit_qr_prompt(
 
 
 OWNER_SCAN_REVIEW_LABELS = {
-    "ping_inconclusive": "📡 Ping Recheck Inconclusive",
+    "text_filter": "🧹 SMS Text-Filter Matches",
     "under_min_messages": f"📉 Removed: Under {FIREBASE_MIN_DEVICE_MESSAGES} Messages",
     "active_24h": "⏱ Active in Last 24 Hours",
     "outside_24h": "🕒 Outside Last 24 Hours",
@@ -19464,7 +19188,7 @@ async def button_handler(
             query,
             "♻️ <b>Full Replacement Firebase scan starting (50 workers).</b>\n\n"
             f"{restart_note}\n"
-            "Auto Scan jaisa complete inspection chalega; current pool safe rahega aur successful Firebase results ke saath eligible devices refresh/merge honge. Confirmed down devices health checker remove karega.",
+            "Pehle current device pool clear hoga. Uske baad sabhi configured Firebase devices ko fresh scan karke eligible devices dobara add kiye jayenge.",
             InlineKeyboardMarkup([[
                 InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
             ]]),
@@ -19687,7 +19411,6 @@ async def button_handler(
             return
 
         user_custom_app_session[user_id] = app_name
-        app_price = get_custom_app_otp_cost(app_name)
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
@@ -19697,7 +19420,7 @@ async def button_handler(
             cnt = len(recent_otp_device_pool(srv_name))
             keyboard.append(
                 [InlineKeyboardButton(
-                    btn_fancy(f"{srv_name} [{app_name} | ₹{app_price} | Nodes: {cnt}]"),
+                    btn_fancy(f"{srv_name} [{app_name} | Nodes: {cnt}]"),
                     callback_data=f"app_srv_{app_name}_{srv_name}",
                     api_kwargs={"icon_custom_emoji_id": "6260359706632525394"},
                 )]
@@ -19714,7 +19437,6 @@ async def button_handler(
         prompt_text = (
             '<tg-emoji emoji-id="6066881823768583619">☑️</tg-emoji> '
             f'<b>{fancy("Selected App:")} {html.escape(str(app_name))}</b>'
-            f' · <b>First OTP/session: ₹{app_price}</b>'
             f"{app_desc}\n\n"
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
             f'<b>{fancy("Choose Your Preferred Server")}</b>\n\n'
@@ -19840,26 +19562,6 @@ async def button_handler(
             await safe_query_answer(query, "Admin access required.", show_alert=True)
             return
         await render_admin_custom_apps_menu(query, user_id, page_idx=0)
-        return
-
-    elif data.startswith("admin_set_app_price_"):
-        if not is_admin(user_id):
-            await safe_query_answer(query, "Admin access required.", show_alert=True)
-            return
-        app_name = data.removeprefix("admin_set_app_price_")
-        if app_name not in custom_apps_data:
-            await safe_query_answer(query, "App not found.", show_alert=True)
-            return
-        context.user_data["temp_custom_app_name"] = app_name
-        user_search_state[user_id] = "waiting_custom_app_price"
-        await safe_edit_message_html(
-            query,
-            f"💰 <b>OTP Price for {html.escape(str(app_name))}</b>\n\n"
-            f"Current price: <code>₹{get_custom_app_otp_cost(app_name)}</code> per session's first OTP.\n"
-            f"New price points bhejein (0 ya usse zyada; default ₹{DEFAULT_OTP_COST}):",
-            InlineKeyboardMarkup([[InlineKeyboardButton(
-                btn_fancy(title_case("Cancel")), callback_data="admin_manage_custom_apps")]]),
-            parse_mode="HTML")
         return
 
     elif data == "admin_add_custom_app":
@@ -20303,7 +20005,7 @@ async def button_handler(
         return
 
     elif data == "deposit_auto":
-        if not any(autopay_account_available(account) for account in (1, 2, 3, 4)):
+        if not any(autopay_account_available(account) for account in (1, 2, 3)):
             await safe_edit_message_html(
                 query,
                 fancy("AutoPay UPI/API accounts configure nahi hain. Admin se dono account settings check karwayein."),
@@ -20419,23 +20121,6 @@ async def button_handler(
             "💳 <b>Set AutoPay UPI 3</b>\n\n"
             f"Current: <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code>\n"
             "This account uses server environment variable <code>NOBELOTS_API_KEY_3</code>.\n"
-            "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
-        )
-        markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
-            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]
-        ])
-        await safe_edit_message_html(query, upi_ui_text, markup, parse_mode="HTML")
-        return
-
-    elif data == "admin_set_autopay_upi_4":
-        if not is_admin(user_id):
-            return
-        user_search_state[user_id] = "waiting_set_autopay_upi_4"
-        upi_ui_text = (
-            "💳 <b>Set AutoPay UPI 4</b>\n\n"
-            f"Current: <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code>\n"
-            "This account uses server environment variable <code>NOBELOTS_API_KEY_4</code>.\n"
             "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
         )
         markup = InlineKeyboardMarkup([
@@ -22596,7 +22281,7 @@ async def button_handler(
         refer_msg, refer_markup = build_referral_choice_prompt(user_id)
         await safe_edit_message_html(query, refer_msg, refer_markup)
 
-    elif data in {"server_menu", "yono_service_menu"}:
+    elif data == "server_menu":
         current_bal = get_user_balance(user_id)
         if not can_use_paid_service(user_id):
             lock_text, lock_markup = build_access_locked_prompt()
@@ -22606,11 +22291,6 @@ async def button_handler(
         if not servers_data:
             await safe_edit_message_html(query, fancy("No servers configured."))
             return
-
-        if data == "yono_service_menu":
-            user_custom_app_session[user_id] = YONO_SERVICE_SESSION
-        elif user_custom_app_session.get(user_id) != YONO_SERVICE_SESSION:
-            user_custom_app_session.pop(user_id, None)
 
         keyboard = []
         for srv_name in servers_data.keys():
@@ -22622,13 +22302,11 @@ async def button_handler(
             )])
         keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")])
 
-        yono_hint = (
-            "<i>All OTPs appear here except messages matching keywords saved in any Custom App.</i>\n\n"
-            if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "")
+        user_custom_app_session.pop(user_id, None)
+
         server_prompt = (
             '<tg-emoji emoji-id="5042186567783809934">🌐</tg-emoji> '
-            f'<b>{fancy(YONO_SERVICE_NAME if user_custom_app_session.get(user_id) == YONO_SERVICE_SESSION else "Select Your Preferred Server")}</b>\n\n'
-            f"{yono_hint}"
+            f'<b>{fancy("Select Your Preferred Server")}</b>\n\n'
             f'✦ {fancy("Choose The Server From Which You Want To Get Numbers.")}\n\n'
             f'⌁ {fancy("Select A Server To Continue")} ⌁'
         )
@@ -23394,10 +23072,9 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         when=0.5,
         name="event_loop_lag_probe",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 5})
-    job_queue.run_repeating(
+    job_queue.run_once(
         cached_node_health_scheduler_job,
-        interval=10.0,
-        first=10.0,
+        when=10.0,
         name="cached_node_health_loop",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
 async def post_init(application: ApplicationBuilder) -> None:
@@ -23842,113 +23519,6 @@ async def admin_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await status_msg.edit_text(report, parse_mode="HTML")
 
 
-async def owner_number_history_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    """Show the latest ten Firebase messages for a number to the owner only."""
-    user = update.effective_user
-    message = update.effective_message
-    if not user or user.id != OWNER_ID or not message:
-        return
-    if getattr(update.effective_chat, "type", None) != "private":
-        await context.bot.send_message(
-            chat_id=OWNER_ID,
-            text="For privacy, run /history in this bot's private chat.",
-        )
-        return
-    if len(context.args or []) != 1:
-        await message.reply_text("Usage: /history 9876543210")
-        return
-
-    target_number = exact_source_clean_number(context.args[0])
-    if not target_number:
-        await message.reply_text(
-            "Please provide a valid 10-digit Indian mobile number (or +91 number).")
-        return
-
-    matching_node = None
-    for server_name, pool in cached_servers_pool.items():
-        for node in searchable_device_pool(server_name):
-            if exact_source_clean_number(node.get("sim")) == target_number:
-                matching_node = node
-                break
-        if matching_node:
-            break
-
-    if matching_node is None:
-        try:
-            await load_number_watch_requests()
-            for watch in number_watch_requests.values():
-                if (isinstance(watch, dict)
-                        and watch.get("status") == "online"
-                        and exact_source_clean_number(watch.get("number")) == target_number
-                        and watch.get("url") and watch.get("key")):
-                    matching_node = {
-                        "url": watch["url"], "key": str(watch["key"]),
-                    }
-                    break
-        except Exception as exc:
-            logger.warning("Owner /history watch lookup failed (%s)", type(exc).__name__)
-
-    if matching_node is None:
-        await message.reply_text(
-            f"No cached Firebase node found for {target_number}.")
-        return
-
-    status_message = await message.reply_text(
-        f"Loading latest messages for {target_number}…")
-    try:
-        session = await get_http_session()
-        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 10})
-        feed_url = (
-            f"{str(matching_node['url']).rstrip('/')}/messages/"
-            f"{quote(str(matching_node['key']), safe='')}.json?{history_query}"
-        )
-        messages = await fetch_json_async(
-            session, feed_url, timeout=4.0, source="owner.number_history")
-    except Exception as exc:
-        logger.warning("Owner /history feed read failed (%s)", type(exc).__name__)
-        await status_message.edit_text("Could not read this number's Firebase message feed.")
-        return
-
-    ordered_entries = [
-        (key, entry) for key, entry in _lookup_message_items(messages)
-        if isinstance(entry, dict)
-    ]
-    def history_timestamp(entry: Dict[str, Any]) -> Optional[float]:
-        return _parse_sms_timestamp_ms(
-            entry.get("dateTime") or entry.get("date") or entry.get("timestamp"))
-
-    if any(history_timestamp(entry) is not None for _, entry in ordered_entries):
-        def latest_first(row: tuple) -> float:
-            timestamp_ms = history_timestamp(row[1])
-            return timestamp_ms if timestamp_ms is not None else -1
-
-        ordered_entries.sort(key=latest_first, reverse=True)
-    latest = [entry for _, entry in ordered_entries[:10]]
-    if not latest:
-        await status_message.edit_text(
-            f"No messages found for {target_number}.")
-        return
-
-    lines = [f"Latest {len(latest)} messages for {target_number} (newest first):\n"]
-    for index, entry in enumerate(latest, 1):
-        timestamp = str(entry.get("dateTime") or entry.get("date")
-                        or entry.get("timestamp") or "Time unavailable")
-        sender = str(entry.get("sender") or entry.get("from") or "Unknown")
-        body = firebase_message_text(entry) or "(empty message)"
-        timestamp = re.sub(r"\s+", " ", timestamp)[:48]
-        sender = re.sub(r"\s+", " ", sender)[:32]
-        body = re.sub(r"\s+", " ", body)[:220]
-        lines.append(f"\n{index}. {timestamp} | {sender}\n{body}")
-
-    report = "\n".join(lines)
-    # Keep the response below Telegram's 4096-character message limit.
-    if len(report) > 3900:
-        report = report[:3880].rstrip() + "\n[Remaining text truncated]"
-    await status_message.edit_text(report)
-
-
 async def block_firebase_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin command: /blockfirebase <Firebase root URL>."""
     user = update.effective_user
@@ -24034,7 +23604,6 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("check", check_number_command))
-    app.add_handler(CommandHandler("history", owner_number_history_command))
     app.add_handler(CommandHandler("check_firebase", check_firebase_command))
     app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
     app.add_handler(CommandHandler("lookup", admin_lookup_command))

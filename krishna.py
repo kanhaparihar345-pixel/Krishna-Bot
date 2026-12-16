@@ -285,6 +285,8 @@ FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
 FIREBASE_SCAN_HISTORY_MESSAGE_LIMIT = 300
 FIREBASE_SCAN_24H_FILTER_MESSAGE_LIMIT = 20
+FIREBASE_POLL_BLOCK_KEYWORD = "100 sms used"
+FIREBASE_POLL_BLOCK_KEYWORD_WINDOW = 10
 # The admin 24-hour text-match device exclusion remains disabled.
 FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED = False
 # Nodes whose last OTP is 48 hours old or older are excluded from the number
@@ -4389,6 +4391,18 @@ def has_24h_text_filter_hit_in_recent_messages(
         if timestamp_ms - current_ms > 300_000:
             continue
         if _matches_configured_24h_text_rules(message, rules):
+            return True
+    return False
+
+
+def has_poll_block_keyword_in_latest_messages(messages: Any) -> bool:
+    """Exclude a device only when its latest ten SMS contain the limit text."""
+    for message in itertools.islice(
+            iter(messages or ()), FIREBASE_POLL_BLOCK_KEYWORD_WINDOW):
+        if not isinstance(message, dict):
+            continue
+        body = firebase_message_text(message)
+        if FIREBASE_POLL_BLOCK_KEYWORD in body.casefold():
             return True
     return False
 
@@ -9693,6 +9707,10 @@ async def inspect_firebase_for_node(
     if has_24h_text_filter_hit_in_recent_messages(
             recent_filter_messages, current_day_filter_rules):
         result = scan_diagnostic("admin_filtered", True)
+        result["message_count"] = msg_count
+        return result
+    if has_poll_block_keyword_in_latest_messages(recent_filter_messages):
+        result = scan_diagnostic("poll_keyword_filtered", True)
         result["message_count"] = msg_count
         return result
     message_values = itertools.chain(recent_filter_messages, message_values)

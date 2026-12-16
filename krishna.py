@@ -1842,7 +1842,7 @@ def _normalize_autopay_account(account: Any) -> int:
         account_id = int(account)
     except (TypeError, ValueError):
         raise ValueError("invalid AutoPay account")
-    if account_id not in {1, 2, 3}:
+    if account_id not in {1, 2, 3, 4}:
         raise ValueError("invalid AutoPay account")
     return account_id
 
@@ -1853,6 +1853,7 @@ def _autopay_api_key_env(account: Any) -> str:
         1: "NOBELOTS_API_KEY",
         2: "NOBELOTS_API_KEY_2",
         3: "NOBELOTS_API_KEY_3",
+        4: "NOBELOTS_API_KEY_4",
     }[account_id]
 
 
@@ -1921,8 +1922,38 @@ def deposit_button_label(text: str) -> str:
 def payment_upi_selection_prompt() -> str:
     return (
         f'{payment_premium_emoji("upi")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐔𝐏𝐈 𝐈𝐃</b>\n\n'
-        f'✦ <b>𝐒ᴇʟᴇᴄᴛ 𝐎ɴᴇ 𝐔𝐏𝐈 𝐈𝐃 𝐅ʀᴏᴍ 𝐁ᴇʟᴏᴡ</b> {payment_premium_emoji("below_upi")}'
+        f'✦ <b>𝐒ᴇʟᴇᴄᴛ 𝐎ɴᴇ 𝐔𝐏𝐈 𝐈ᴅ 𝐅ʀᴏᴍ 𝐁ᴇʟᴏᴡ</b> {payment_premium_emoji("below_upi")}'
     )
+
+
+def get_manual_upi_id(account: Any) -> str:
+    try:
+        account_id = int(account)
+    except (TypeError, ValueError):
+        return ""
+    if account_id == 1:
+        return str(upi_settings.get("manual_upi_1", upi_settings.get(
+            "manual_upi_id", upi_settings.get("upi_id", ""))) or "").strip()
+    if account_id == 2:
+        return str(upi_settings.get("manual_upi_2", "") or "").strip()
+    return ""
+
+
+def manual_upi_available(account: Any) -> bool:
+    return bool(get_manual_upi_id(account))
+
+
+def build_manual_upi_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for account_id in (1, 2):
+        if manual_upi_available(account_id):
+            rows.append([InlineKeyboardButton(
+                deposit_button_label(f"UPI {account_id}"),
+                callback_data=f"manual_upi_{account_id}",
+            )])
+    rows.append([InlineKeyboardButton(
+        deposit_button_label("Back"), callback_data="deposit_points")])
+    return InlineKeyboardMarkup(rows)
 
 
 def payment_method_selection_prompt() -> str:
@@ -1964,7 +1995,7 @@ def build_autopay_account_keyboard(
     flow: str = "points", amount: int = 0, time_minutes: int = 0,
 ) -> InlineKeyboardMarkup:
     rows = []
-    for account_id in (1, 2, 3):
+    for account_id in (1, 2, 3, 4):
         if not autopay_account_available(account_id):
             continue
         button_text = deposit_button_label(f"UPI {account_id}")
@@ -1982,9 +2013,11 @@ def build_autopay_account_keyboard(
 
 def build_deposit_amount_keyboard(
     manual: bool = False, provider_account: Optional[int] = None,
+    manual_account: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
     min_amount = get_minimum_deposit_amount()
-    prefix = "manual_amt_" if manual else (
+    prefix = (f"manual_amt_{int(manual_account)}_" if manual and manual_account is not None
+              else "manual_amt_") if manual else (
         f"autodep_{_normalize_autopay_account(provider_account)}_"
         if provider_account is not None else "dep_amt_"
     )
@@ -2012,6 +2045,7 @@ def is_payment_flow_callback(data: str) -> bool:
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
         "autopay_select_", "autopay_time_", "autodep_",
+        "manual_upi_",
     ))
 
 
@@ -2108,9 +2142,12 @@ async def load_all_from_mongodb():
     bot_settings["deposit_preset_amounts"] = normalize_deposit_preset_amounts(
         bot_settings.get("deposit_preset_amounts", DEFAULT_DEPOSIT_PRESET_AMOUNTS))
     upi_settings.setdefault("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))
+    upi_settings.setdefault("manual_upi_1", upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi")))
+    upi_settings.setdefault("manual_upi_2", "")
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
+    upi_settings.setdefault("autopay_upi_4", "")
     saved_rewards = bot_settings.get("leaderboard_rewards")
     if not isinstance(saved_rewards, dict):
         saved_rewards = {}
@@ -8005,7 +8042,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 4:')}</b> <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
-        f"🧾 <b>{fancy('Manual UPI ID:')}</b> <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id', ''))))}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
         f"🔘 <b>{fancy('Deposit Buttons:')}</b> <code>{deposit_presets}</code>\n"
         f"🌐 <b>{fancy('Active Servers:')}</b> <code>{total_servers}</code>\n"
@@ -8034,7 +8072,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI")), callback_data="admin_set_manual_upi")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi_1")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
@@ -13008,12 +13047,13 @@ async def handle_incoming_text_or_file(
 
         elif state in {
             "waiting_set_upi_id", "waiting_set_autopay_upi_2",
-            "waiting_set_autopay_upi_3",
+            "waiting_set_autopay_upi_3", "waiting_set_autopay_upi_4",
         } and update.message.text:
             account_id = {
                 "waiting_set_upi_id": 1,
                 "waiting_set_autopay_upi_2": 2,
                 "waiting_set_autopay_upi_3": 3,
+                "waiting_set_autopay_upi_4": 4,
             }[state]
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
@@ -13047,17 +13087,30 @@ async def handle_incoming_text_or_file(
             )
             return
 
-        elif state == "waiting_set_manual_upi" and update.message.text:
+        elif state in {"waiting_set_manual_upi", "waiting_set_manual_upi_1", "waiting_set_manual_upi_2"} and update.message.text:
+            manual_account = 2 if state == "waiting_set_manual_upi_2" else 1
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
                 await update.message.reply_text(fancy("❌ Valid Manual UPI ID bhejein, jaise name@upi:"))
                 return
-            upi_settings["manual_upi_id"] = new_upi
+            setting_key = "manual_upi_1" if manual_account == 1 else "manual_upi_2"
+            old_value = upi_settings.get(setting_key)
+            upi_settings[setting_key] = new_upi
+            if manual_account == 1:
+                upi_settings["manual_upi_id"] = new_upi
             async with json_lock:
-                await db_save_doc(col_upi, "upi_settings", upi_settings)
+                saved = await db_save_doc(col_upi, "upi_settings", upi_settings)
+            if not saved:
+                if old_value is None:
+                    upi_settings.pop(setting_key, None)
+                else:
+                    upi_settings[setting_key] = old_value
+                user_search_state[user_id] = None
+                await update.message.reply_text("❌ Manual UPI setting save nahi hui; purani value unchanged hai.")
+                return
             user_search_state[user_id] = None
             await update.message.reply_text(
-                f"✅ <b>Manual UPI updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
+                f"✅ <b>Manual UPI {manual_account} updated</b>\n\n💳 <code>{html.escape(new_upi)}</code>",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]),
                 parse_mode="HTML")
             return
@@ -16551,14 +16604,14 @@ def _payment_analytics_snapshot(now: Optional[datetime] = None) -> Dict[str, Any
     today_count = 0
     today_manual_amount = 0
     today_manual_count = 0
-    today_autopay_amounts = {1: 0, 2: 0, 3: 0}
-    today_autopay_counts = {1: 0, 2: 0, 3: 0}
+    today_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
+    today_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
     lifetime_amount = 0
     successful_count = 0
     lifetime_manual_amount = 0
     lifetime_manual_count = 0
-    lifetime_autopay_amounts = {1: 0, 2: 0, 3: 0}
-    lifetime_autopay_counts = {1: 0, 2: 0, 3: 0}
+    lifetime_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
+    lifetime_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
     verification_failures = 0
     failed_sessions = 0
     expired_sessions = 0
@@ -16731,8 +16784,8 @@ def _payment_analytics_message(
         manual_count = len(manual_rows)
         autopay_amount = sum(int(row.get("amount", 0) or 0) for row in autopay_rows)
         autopay_count = len(autopay_rows)
-        autopay_amounts = {1: 0, 2: 0, 3: 0}
-        autopay_counts = {1: 0, 2: 0, 3: 0}
+        autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
+        autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
         for row in autopay_rows:
             try:
                 account_id = _normalize_autopay_account(
@@ -16757,8 +16810,10 @@ def _payment_analytics_message(
         f"{autopay_counts[1]} payments</code>\n"
         f"　├ {fancy('UPI 2')}: <code>₹{autopay_amounts[2]:,} · "
         f"{autopay_counts[2]} payments</code>\n"
-        f"　└ {fancy('UPI 3')}: <code>₹{autopay_amounts.get(3, 0):,} · "
+        f"　├ {fancy('UPI 3')}: <code>₹{autopay_amounts.get(3, 0):,} · "
         f"{autopay_counts.get(3, 0)} payments</code>\n"
+        f"　└ {fancy('UPI 4')}: <code>₹{autopay_amounts.get(4, 0):,} · "
+        f"{autopay_counts.get(4, 0)} payments</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f'{payment_premium_emoji("metric")} {fancy("Total Earnings")}: <b>₹{total_amount:,} · '
         f'{total_count} {fancy("Successful Transactions")}</b>\n\n'
@@ -16772,8 +16827,10 @@ def _payment_analytics_message(
         f"{stats['lifetime_autopay_counts'][1]} payments</code>\n"
         f"　├ {fancy('UPI 2')}: <code>₹{stats['lifetime_autopay_amounts'][2]:,} · "
         f"{stats['lifetime_autopay_counts'][2]} payments</code>\n"
-        f"　└ {fancy('UPI 3')}: <code>₹{stats['lifetime_autopay_amounts'].get(3, 0):,} · "
+        f"　├ {fancy('UPI 3')}: <code>₹{stats['lifetime_autopay_amounts'].get(3, 0):,} · "
         f"{stats['lifetime_autopay_counts'].get(3, 0)} payments</code>\n"
+        f"　└ {fancy('UPI 4')}: <code>₹{stats['lifetime_autopay_amounts'].get(4, 0):,} · "
+        f"{stats['lifetime_autopay_counts'].get(4, 0)} payments</code>\n"
         f'{payment_premium_emoji("metric")} {fancy("Verification Failures")}: <b>{stats["verification_failures"]}</b>\n'
         f'{payment_premium_emoji("metric")} {fancy("Failed / Expired Sessions")}: <b>{stats["failed_sessions"]}</b>\n'
         f"🚫 {fancy('Cancelled')}: <b>{stats['cancelled_sessions']}</b>\n"
@@ -17015,7 +17072,9 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['today_autopay_amounts'][2]:,} "
         f"({snapshot['today_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['today_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['today_autopay_counts'].get(3, 0)} payments)",
+        f"({snapshot['today_autopay_counts'].get(3, 0)} payments) | "
+        f"UPI 4 INR {snapshot['today_autopay_amounts'].get(4, 0):,} "
+        f"({snapshot['today_autopay_counts'].get(4, 0)} payments)",
     )
 
     chart_x, chart_y, chart_w, chart_h = 54, height - 438, width - 100, 190
@@ -17061,7 +17120,9 @@ def _make_payment_analytics_pdf(snapshot: Dict[str, Any]) -> BytesIO:
         f"UPI 2 INR {snapshot['lifetime_autopay_amounts'][2]:,} "
         f"({snapshot['lifetime_autopay_counts'][2]} payments) | "
         f"UPI 3 INR {snapshot['lifetime_autopay_amounts'].get(3, 0):,} "
-        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments)",
+        f"({snapshot['lifetime_autopay_counts'].get(3, 0)} payments) | "
+        f"UPI 4 INR {snapshot['lifetime_autopay_amounts'].get(4, 0):,} "
+        f"({snapshot['lifetime_autopay_counts'].get(4, 0)} payments)",
     )
     pdf.setFillColor(colors.HexColor("#53657B"))
     pdf.setFont("Helvetica-Oblique", 8)
@@ -17299,8 +17360,7 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "payment_reference_hash": ledger_key,
                 "payment_provider": (
                     "manual_admin" if provider_account is None
-                    else "nobelots_api_3" if provider_account == 3
-                    else "nobelots_api_2" if provider_account == 2
+                    else f"nobelots_api_{provider_account}" if provider_account > 1
                     else "nobelots_api"
                 ),
                 "provider_account": provider_account,
@@ -17577,8 +17637,8 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             "payment_reference_hash": ledger_key,
             "payment_provider": (
                 "manual_admin" if manual_mode else
-                ("nobelots_api_3" if provider_account == 3 else
-                 "nobelots_api_2" if provider_account == 2 else "nobelots_api")
+                (f"nobelots_api_{provider_account}" if provider_account > 1
+                 else "nobelots_api")
             ),
             "paid_at": paid_at,
             "new_balance": new_balance,
@@ -17889,7 +17949,9 @@ async def process_custom_deposit_amount(
             fancy("⏳ Amount mil gaya. Payment QR bana raha hoon; please wait.")
         )
         if manual:
-            completed = await send_manual_deposit_prompt(update, context, amount)
+            completed = await send_manual_deposit_prompt(
+                update, context, amount,
+                manual_account=context.user_data.get("manual_upi_account", 1))
         else:
             completed = await send_deposit_qr_prompt(
                 update, context, amount, provider_account=provider_account)
@@ -17925,9 +17987,10 @@ async def process_custom_deposit_amount(
 async def send_manual_deposit_prompt(
     update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
     topup_type: str = "points", time_hours: Optional[float] = None,
-    time_minutes: Optional[int] = None,
+    time_minutes: Optional[int] = None, manual_account: int = 1,
 ) -> bool:
     amount = int(amount)
+    manual_account = int(manual_account) if int(manual_account) in (1, 2) else 1
     topup_type = "time" if topup_type == "time" else "points"
     if topup_type == "time":
         try:
@@ -17959,7 +18022,7 @@ async def send_manual_deposit_prompt(
         await update.effective_message.reply_text(
             active_deposit_message(active_request[0]), parse_mode="HTML")
         return False
-    upi_id = str(upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))).strip()
+    upi_id = get_manual_upi_id(manual_account) or get_manual_upi_id(1) or "merchant@upi"
     request_id = "M" + uuid.uuid4().hex[:11].upper()
     created_ms = int(time.time() * 1000)
     qr_uri = f"upi://pay?pa={quote(upi_id)}&pn={quote(upi_settings.get('name', 'Krishna Store'))}&am={amount}&cu=INR"
@@ -17990,6 +18053,7 @@ async def send_manual_deposit_prompt(
         "topup_type": topup_type, "time_minutes": time_minutes, "time_hours": time_hours,
         "message_id": sent.message_id, "chat_id": int(update.effective_chat.id), "caption_template": caption,
         "upi_id": upi_id,
+        "manual_account": manual_account,
     }
     try:
         saved = await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
@@ -20117,7 +20181,7 @@ async def button_handler(
         return
 
     elif data == "deposit_auto":
-        if not any(autopay_account_available(account) for account in (1, 2, 3)):
+        if not any(autopay_account_available(account) for account in (1, 2, 3, 4)):
             await safe_edit_message_html(
                 query,
                 fancy("AutoPay UPI/API accounts configure nahi hain. Admin se dono account settings check karwayein."),
@@ -20133,20 +20197,37 @@ async def button_handler(
         )
         return
     elif data == "deposit_manual":
+        await safe_edit_message_html(query, payment_upi_selection_prompt(),
+                                     build_manual_upi_keyboard(), parse_mode="HTML")
+        return
+    elif data.startswith("manual_upi_"):
+        try:
+            manual_account = int(data.rsplit("_", 1)[-1])
+        except ValueError:
+            await safe_query_answer(query, "Manual UPI option invalid hai.", show_alert=True)
+            return
+        if not manual_upi_available(manual_account):
+            await safe_query_answer(query, f"Manual UPI {manual_account} configured nahi hai.", show_alert=True)
+            return
+        context.user_data["manual_upi_account"] = manual_account
         await safe_edit_message_html(
-            query,
-            f'{payment_premium_emoji("amount")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐃ᴇᴘᴏꜱɪᴛ 𝐀ᴍᴏᴜɴᴛ</b>\n\n'
-            f'{payment_premium_emoji("below_amount")} <b>𝐒ᴇʟᴇᴄᴛ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐀ᴍᴏᴜɴᴛ 𝐁ᴇʟᴏᴡ</b>',
-            build_deposit_amount_keyboard(manual=True),
-        )
+            query, payment_amount_selection_prompt(),
+            build_deposit_amount_keyboard(manual=True, manual_account=manual_account),
+            parse_mode="HTML")
         return
     elif data.startswith("manual_amt_"):
-        amt_str = data.replace("manual_amt_", "")
+        amt_str = data.replace("manual_amt_", "", 1)
+        manual_account = context.user_data.get("manual_upi_account", 1)
+        parts = amt_str.split("_", 1)
+        if len(parts) == 2 and parts[0] in {"1", "2"}:
+            manual_account, amt_str = int(parts[0]), parts[1]
+        context.user_data["manual_upi_account"] = manual_account
         if amt_str == "other":
             user_search_state[user_id] = "waiting_manual_custom_amount"
             await safe_edit_message_html(query, f"➕ <b>{fancy('Enter Manual Deposit Amount')}</b>\n\n{fancy(f'Minimum ₹{get_minimum_deposit_amount():,} (maximum ₹{MAX_DEPOSIT_AMOUNT:,}):')}", InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Back"), callback_data="deposit_manual")]]))
             return
-        await send_manual_deposit_prompt(update, context, int(amt_str))
+        await send_manual_deposit_prompt(
+            update, context, int(amt_str), manual_account=manual_account)
         return
     elif data.startswith("autodep_"):
         try:
@@ -20185,11 +20266,18 @@ async def button_handler(
         await send_deposit_qr_prompt(update, context, amt, provider_account=1)
         return
 
-    elif data == "admin_set_manual_upi":
+    elif data in {"admin_set_manual_upi", "admin_set_manual_upi_1", "admin_set_manual_upi_2"}:
         if not is_admin(user_id):
             return
-        user_search_state[user_id] = "waiting_set_manual_upi"
-        await safe_edit_message_html(query, f"💳 <b>{fancy('Set Manual UPI ID')}</b>\n\nCurrent: <code>{html.escape(str(upi_settings.get('manual_upi_id', upi_settings.get('upi_id'))))}</code>\n\n{fancy('Nayi UPI ID type karke bhejein:')}", InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]), parse_mode="HTML")
+        manual_account = 2 if data == "admin_set_manual_upi_2" else 1
+        user_search_state[user_id] = f"waiting_set_manual_upi_{manual_account}"
+        await safe_edit_message_html(
+            query,
+            f"💳 <b>{fancy(f'Set Manual UPI {manual_account}')}</b>\n\n"
+            f"Current: <code>{html.escape(get_manual_upi_id(manual_account) or 'Not set')}</code>\n\n"
+            f"{fancy('Nayi UPI ID type karke bhejein:')}",
+            InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Admin Panel"), callback_data="admin_panel")]]),
+            parse_mode="HTML")
         return
     elif data == "admin_set_upi":
         if not is_admin(user_id):
@@ -20233,6 +20321,23 @@ async def button_handler(
             "💳 <b>Set AutoPay UPI 3</b>\n\n"
             f"Current: <code>{html.escape(get_autopay_upi_id(3) or 'Not set')}</code>\n"
             "This account uses server environment variable <code>NOBELOTS_API_KEY_3</code>.\n"
+            "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
+        )
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
+            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]
+        ])
+        await safe_edit_message_html(query, upi_ui_text, markup, parse_mode="HTML")
+        return
+
+    elif data == "admin_set_autopay_upi_4":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_autopay_upi_4"
+        upi_ui_text = (
+            "💳 <b>Set AutoPay UPI 4</b>\n\n"
+            f"Current: <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code>\n"
+            "This account uses server environment variable <code>NOBELOTS_API_KEY_4</code>.\n"
             "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
         )
         markup = InlineKeyboardMarkup([

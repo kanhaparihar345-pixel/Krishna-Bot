@@ -3116,6 +3116,13 @@ def is_loan_account_number_message(message: Any) -> bool:
         str(message or ""), re.IGNORECASE))
 
 
+def is_block_range_message(message: Any) -> bool:
+    """Ignore panel block-range text instead of treating its digits as a phone."""
+    return bool(re.search(
+        r"\bblock\s+(?:\d+|\{\})(?!\w)\s+to\b\s+(?:\d+|\{\})(?!\w)",
+        str(message or ""), re.IGNORECASE))
+
+
 def is_forwarding_message(message: Any) -> bool:
     """Recognize carrier call-forwarding messages needing special extraction."""
     return bool(re.search(r"\bforwarding\b", str(message or ""), re.IGNORECASE))
@@ -3147,7 +3154,7 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     blocklist remains a separate final safeguard.
     """
     text = str(message or "")
-    if is_loan_account_number_message(text):
+    if is_loan_account_number_message(text) or is_block_range_message(text):
         return None
     if is_forwarding_message(text):
         numbers = forwarding_message_phone_numbers(text)
@@ -3246,6 +3253,8 @@ def explain_phone_extraction(raw_number: Any, message: Any, sender: Any) -> Dict
     reasons = []
     if is_loan_account_number_message(text):
         reasons.append("loan account number safeguard")
+    if is_block_range_message(text):
+        reasons.append("BLOCK range message safeguard")
     if is_sender_blocked(sender):
         reasons.append("sender is blocked")
     if is_message_keyword_blocked(text):

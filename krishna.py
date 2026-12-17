@@ -2574,6 +2574,19 @@ async def import_firebase_urls(server_name: str, candidates: List[str],
     return result
 
 
+def configured_firebase_servers_for_url(raw_url: Any) -> List[str]:
+    """Return every configured server containing the same canonical Firebase URL."""
+    normalized = normalize_firebase_database_url(raw_url)
+    if not normalized:
+        return []
+    matches = []
+    for server_name, urls in servers_data.items():
+        if isinstance(urls, (list, tuple)) and any(
+                normalize_firebase_database_url(url) == normalized for url in urls):
+            matches.append(str(server_name))
+    return matches
+
+
 async def block_firebase_url(raw_url: str) -> Dict[str, Any]:
     """Persist a Firebase block and remove it from config and cached pool."""
     global blocked_firebase_urls
@@ -11928,6 +11941,45 @@ async def handle_incoming_text_or_file(
         and update.message
         and getattr(update.message, "forward_origin", None)
     )
+    # Admins can paste a Firebase URL at any time without opening Manage
+    # Servers.  Keep this path idle-only so active admin prompts retain their
+    # existing meaning.
+    if (not current_input_state and is_admin(user_id) and update.message
+            and update.message.text):
+        direct_candidates = extract_firebase_url_candidates(update.message.text)
+        if len(direct_candidates) > 1:
+            await update.message.reply_text(
+                "⚠️ Ek baar mein ek Firebase URL bhejein.")
+            return
+        if direct_candidates:
+            direct_url = normalize_firebase_database_url(direct_candidates[0])
+            if not direct_url:
+                await update.message.reply_text("⚠️ Valid Firebase root URL nahi mila.")
+                return
+            if is_firebase_url_blocked(direct_url):
+                await update.message.reply_text(
+                    f"🚫 Yeh Firebase blocked hai:\n<code>{html.escape(direct_url)}</code>",
+                    parse_mode="HTML")
+                return
+            duplicate_servers = configured_firebase_servers_for_url(direct_url)
+            if duplicate_servers:
+                server_text = ", ".join(html.escape(name) for name in duplicate_servers)
+                await update.message.reply_text(
+                    f"↪️ <b>Duplicate Firebase</b>\n\n"
+                    f"<code>{html.escape(direct_url)}</code>\n"
+                    f"Already added in: <b>{server_text}</b>",
+                    parse_mode="HTML")
+                return
+            token = uuid.uuid4().hex[:12]
+            context.user_data[f"direct_firebase:{token}"] = direct_url
+            await update.message.reply_text(
+                f"✅ <b>New Firebase</b>\n\n<code>{html.escape(direct_url)}</code>\n\n"
+                "Add karne ke liye button dabayein:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("➕ Add Firebase", callback_data=f"direct_firebase_add:{token}")
+                ]]))
+            return
     # This handler is also registered for normal text/media so that the many
     # button-driven input flows can receive their next message. Do not let it
     # answer idle chat: only an active prompt, an intentional admin reply, or
@@ -19148,6 +19200,74 @@ async def button_handler(
 
     user_id = query.from_user.id
     chat = update.effective_chat
+    if data.startswith("direct_firebase_add:"):
+        if not is_admin(user_id):
+            return
+        token = data.split(":", 1)[1]
+        direct_url = context.user_data.get(f"direct_firebase:{token}")
+        if not direct_url:
+            await safe_query_answer(query, "Firebase request expire ho gayi; URL dobara bhejein.", show_alert=True)
+            return
+        if not servers_data:
+            await safe_query_answer(query, "Pehle ek server create karein.", show_alert=True)
+            return
+        server_keyboard = [[
+            InlineKeyboardButton(
+                btn_fancy(f"🌐 {srv_name}"),
+                callback_data=(
+                    f"direct_firebase_server:{token}:{index}:"
+                    f"{hashlib.sha256(str(srv_name).encode()).hexdigest()[:8]}")),
+        ] for index, srv_name in enumerate(servers_data)]
+        server_keyboard.append([InlineKeyboardButton(
+            btn_fancy(title_case("Cancel")), callback_data="admin_panel")])
+        await safe_edit_message_html(
+            query,
+            f"➕ <b>Firebase Add</b>\n\n<code>{html.escape(direct_url)}</code>\n\n"
+            "Kis server mein add karna hai?",
+            InlineKeyboardMarkup(server_keyboard), parse_mode="HTML")
+        return
+
+    if data.startswith("direct_firebase_server:"):
+        if not is_admin(user_id):
+            return
+        try:
+            _, token, index_text, callback_token = data.split(":", 3)
+            server_index = int(index_text)
+            srv_name = list(servers_data.keys())[server_index]
+            expected_token = hashlib.sha256(str(srv_name).encode()).hexdigest()[:8]
+            if callback_token != expected_token:
+                raise ValueError("stale server menu")
+            direct_url = context.user_data.get(f"direct_firebase:{token}")
+            if not direct_url:
+                raise ValueError("expired URL")
+        except (TypeError, ValueError, IndexError):
+            await safe_query_answer(query, "Server ya Firebase request expire ho gayi; URL dobara bhejein.", show_alert=True)
+            return
+        import_result = await import_firebase_urls(srv_name, [direct_url])
+        context.user_data.pop(f"direct_firebase:{token}", None)
+        if import_result["save_failed"]:
+            await safe_edit_message_html(
+                query, "❌ Firebase save nahi hua; changes rollback kar diye gaye.",
+                InlineKeyboardMarkup([[InlineKeyboardButton(
+                    btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]))
+            return
+        if import_result["added"]:
+            result_text = (
+                f"✅ <b>Firebase add ho gaya</b>\n\n"
+                f"Server: <b>{html.escape(srv_name)}</b>\n"
+                f"<code>{html.escape(direct_url)}</code>\n\n"
+                "Ab yeh database next scan mein check hoga.")
+        else:
+            result_text = (
+                f"↪️ <b>Duplicate Firebase</b>\n\n"
+                f"Yeh URL already configured hai; <b>{html.escape(srv_name)}</b> mein add nahi kiya gaya.")
+        await safe_edit_message_html(
+            query, result_text,
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
+                [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
+            ]), parse_mode="HTML")
+        return
     if (payment_callback and chat is not None
             and chat.type != "private"):
         try:

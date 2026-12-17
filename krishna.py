@@ -602,7 +602,9 @@ async def event_loop_lag_probe_scheduler_job(context: Any) -> None:
 json_lock = asyncio.Lock()
 # Keep membership checks bounded so a /start burst cannot consume Telegram's
 # whole HTTP pool or trigger a burst of rate-limit failures.
-channel_check_semaphore = asyncio.Semaphore(32)
+MEMBERSHIP_CHECK_WORKER_LIMIT = _bounded_env_int(
+    "MEMBERSHIP_CHECK_WORKER_LIMIT", 48, 8, 96)
+channel_check_semaphore = asyncio.Semaphore(MEMBERSHIP_CHECK_WORKER_LIMIT)
 sms_checker_lock = asyncio.Lock()
 # Share Firebase capacity across simultaneous admin lookups; three /lookup
 # updates can each make progress without each creating a 24-request burst.
@@ -2382,8 +2384,10 @@ MEMBERSHIP_ERROR_CACHE_TTL_SECONDS = 2.0
 MEMBERSHIP_STALE_GRACE_SECONDS = 900.0
 MEMBERSHIP_API_TIMEOUT_SECONDS = _bounded_env_float(
     "MEMBERSHIP_API_TIMEOUT_SECONDS", 5.0, 1.0, 8.0)
+# Leave room for the per-request timeout, semaphore queueing, and retry before
+# the force-join batch falls back to the temporary "unverified" state.
 FORCE_JOIN_BATCH_TIMEOUT_SECONDS = _bounded_env_float(
-    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 4.0, 0.75, 6.0)
+    "FORCE_JOIN_BATCH_TIMEOUT_SECONDS", 8.0, 0.75, 12.0)
 BOT_ADMIN_CACHE_TTL_SECONDS = 900.0
 BOT_ADMIN_ERROR_CACHE_TTL_SECONDS = 5.0
 membership_cache: Dict[str, tuple] = {}

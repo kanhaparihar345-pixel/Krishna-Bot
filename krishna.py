@@ -10202,6 +10202,7 @@ async def _execute_full_cumulative_scan_unlocked(
     successful_urls_by_server: Dict[str, set] = {}
     deactivated_firebase_report: List[Dict[str, Any]] = []
     invalid_scan_urls_by_server: Dict[str, set] = {}
+    failed_scan_urls_by_server: Dict[str, set] = {}
     processed_urls = 0
     processed_scan_nodes = 0
 
@@ -10234,6 +10235,7 @@ async def _execute_full_cumulative_scan_unlocked(
         new_fresh_pool[srv_name] = []
         successful_urls_by_server[srv_name] = set()
         invalid_scan_urls_by_server[srv_name] = set()
+        failed_scan_urls_by_server[srv_name] = set()
         seen_in_scan_by_server[srv_name] = set()
         for raw_url in urls:
             if not isinstance(raw_url, str) or not raw_url.strip():
@@ -10279,6 +10281,11 @@ async def _execute_full_cumulative_scan_unlocked(
                 continue
             if (isinstance(res, tuple) and len(res) == 2 and res[0] is None
                     and isinstance(res[1], dict)):
+                failed_url = normalize_firebase_database_url(res[1].get("url"))
+                if failed_url and str(res[1].get("outcome", "")).casefold() in {
+                        "failed", "exception"}:
+                    failed_scan_urls_by_server.setdefault(
+                        str(srv_name), set()).add(failed_url)
                 scan_telemetry_status["database_scan_results"].append({
                     "server": str(srv_name), **res[1]
                 })
@@ -10296,15 +10303,13 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
-            if (str(scan_result_meta.get("outcome", "")).casefold() == "empty"
-                    and result_url):
+            scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
+            if scan_outcome == "empty" and result_url:
                 invalid_scan_urls_by_server.setdefault(str(srv_name), set()).add(
                     normalize_firebase_database_url(result_url) or result_url)
-            scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
-            # Empty, timed-out, or otherwise failed reads are transient scan
-            # results, not proof that an admin-configured Firebase URL should
-            # be deleted. Keep the URL in MongoDB and retain its old cache;
-            # only the explicit deactivation audit below may trigger cleanup.
+            elif scan_outcome in {"failed", "exception"} and result_url:
+                failed_scan_urls_by_server.setdefault(str(srv_name), set()).add(
+                    normalize_firebase_database_url(result_url) or result_url)
             scan_telemetry_status["database_scan_results"].append({
                 "server": str(srv_name),
                 "url": result_url or "unknown",
@@ -10456,8 +10461,12 @@ async def _execute_full_cumulative_scan_unlocked(
     invalid_scan_urls = {
         url for urls in invalid_scan_urls_by_server.values() for url in urls
     }
-    any_invalid_scan_url = bool(invalid_scan_urls)
-    update_pool = any_snapshot_succeeded or any_deactivated or any_invalid_scan_url
+    failed_scan_urls = {
+        url for urls in failed_scan_urls_by_server.values() for url in urls
+    }
+    scan_cleanup_urls = invalid_scan_urls | failed_scan_urls
+    any_scan_cleanup_url = bool(scan_cleanup_urls)
+    update_pool = any_snapshot_succeeded or any_deactivated or any_scan_cleanup_url
     cleanup_failed = False
     committed_deactivated_urls: List[Dict[str, Any]] = []
 
@@ -10486,11 +10495,14 @@ async def _execute_full_cumulative_scan_unlocked(
                 if isinstance(urls, (list, tuple)):
                     server_invalid_urls = invalid_scan_urls_by_server.get(
                         str(server), set())
+                    server_failed_urls = failed_scan_urls_by_server.get(
+                        str(server), set())
                     updated_servers[server] = [
                         url.strip().rstrip("/") for url in urls
                         if isinstance(url, str) and url.strip()
                         and normalize_firebase_database_url(url) not in deactivated_normalized_urls
                         and normalize_firebase_database_url(url) not in server_invalid_urls
+                        and normalize_firebase_database_url(url) not in server_failed_urls
                     ]
                 else:
                     updated_servers[server] = urls
@@ -10515,6 +10527,9 @@ async def _execute_full_cumulative_scan_unlocked(
                         if (normalized_item_url in deactivated_normalized_urls
                                 or normalized_item_url in invalid_scan_urls_by_server.get(
                                     str(server), set())):
+                            continue
+                        if normalized_item_url in failed_scan_urls_by_server.get(
+                                str(server), set()):
                             continue
                         identity = (item_url, str(item.get("key", "")))
                         if skip_existing_devices:
@@ -10570,10 +10585,10 @@ async def _execute_full_cumulative_scan_unlocked(
                 if update_pool:
                     cached_device_pool_initialized = True
                     node_failure_counts.clear()
-                if any_invalid_scan_url:
+                if any_scan_cleanup_url:
                     logger.info(
                         "Removed %s failed/empty Firebase URLs from config and cache",
-                        len(invalid_scan_urls))
+                        len(scan_cleanup_urls))
                 if any_deactivated:
                     original_urls = {
                         normalize_firebase_database_url(url)
@@ -10592,7 +10607,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         if normalize_firebase_database_url(item["url"]) in removed_normalized
                     ]
             else:
-                cleanup_failed = any_deactivated or any_invalid_scan_url
+                cleanup_failed = any_deactivated or any_scan_cleanup_url
                 if not application_stopping:
                     rollback_results = await asyncio.gather(
                         db_save_doc(col_servers, "servers_config", original_servers),

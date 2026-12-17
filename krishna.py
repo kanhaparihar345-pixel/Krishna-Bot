@@ -279,7 +279,9 @@ ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
-FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 64 * 1024
+# Live SMS feeds are latency-sensitive; offload even medium-sized JSON parses
+# so a large Firebase response cannot monopolize the asyncio event loop.
+FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 16 * 1024
 FIREBASE_SCAN_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES = 32 * 1024
 FIREBASE_HISTORY_SORT_OFFLOAD_THRESHOLD = 2000
 FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY = 32
@@ -299,7 +301,7 @@ OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
-OTP_POLL_MAX_DRAIN_PER_SESSION = 1
+OTP_POLL_MAX_DRAIN_PER_SESSION = 5
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
 
@@ -2402,7 +2404,9 @@ firebase_message_cache: Dict[str, tuple] = {}
 firebase_message_failure_cache: Dict[str, float] = {}
 firebase_message_inflight: Dict[str, asyncio.Task] = {}
 firebase_message_cache_last_cleanup = 0.0
-FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS = 5.0
+# A transient feed timeout should not suppress the next OTP poll for five
+# seconds. Keep a short deduplication window while allowing fast recovery.
+FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS = 1.5
 SMS_POLL_FAILURE_LOG_COOLDOWN_SECONDS = 30.0
 sms_poll_failure_log_last: Dict[str, float] = {}
 

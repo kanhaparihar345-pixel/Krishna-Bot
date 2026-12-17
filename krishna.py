@@ -10212,8 +10212,6 @@ async def _execute_full_cumulative_scan_unlocked(
     new_fresh_pool: Dict[str, List[Dict[str, Any]]] = {}
     successful_urls_by_server: Dict[str, set] = {}
     deactivated_firebase_report: List[Dict[str, Any]] = []
-    invalid_scan_urls_by_server: Dict[str, set] = {}
-    failed_scan_urls_by_server: Dict[str, set] = {}
     processed_urls = 0
     processed_scan_nodes = 0
 
@@ -10245,8 +10243,6 @@ async def _execute_full_cumulative_scan_unlocked(
         urls = urls if isinstance(urls, (list, tuple)) else []
         new_fresh_pool[srv_name] = []
         successful_urls_by_server[srv_name] = set()
-        invalid_scan_urls_by_server[srv_name] = set()
-        failed_scan_urls_by_server[srv_name] = set()
         seen_in_scan_by_server[srv_name] = set()
         for raw_url in urls:
             if not isinstance(raw_url, str) or not raw_url.strip():
@@ -10292,11 +10288,6 @@ async def _execute_full_cumulative_scan_unlocked(
                 continue
             if (isinstance(res, tuple) and len(res) == 2 and res[0] is None
                     and isinstance(res[1], dict)):
-                failed_url = normalize_firebase_database_url(res[1].get("url"))
-                if failed_url and str(res[1].get("outcome", "")).casefold() in {
-                        "failed", "exception"}:
-                    failed_scan_urls_by_server.setdefault(
-                        str(srv_name), set()).add(failed_url)
                 scan_telemetry_status["database_scan_results"].append({
                     "server": str(srv_name), **res[1]
                 })
@@ -10314,13 +10305,6 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
-            scan_outcome = str(scan_result_meta.get("outcome", "")).casefold()
-            if scan_outcome == "empty" and result_url:
-                invalid_scan_urls_by_server.setdefault(str(srv_name), set()).add(
-                    normalize_firebase_database_url(result_url) or result_url)
-            elif scan_outcome in {"failed", "exception"} and result_url:
-                failed_scan_urls_by_server.setdefault(str(srv_name), set()).add(
-                    normalize_firebase_database_url(result_url) or result_url)
             scan_telemetry_status["database_scan_results"].append({
                 "server": str(srv_name),
                 "url": result_url or "unknown",
@@ -10463,27 +10447,13 @@ async def _execute_full_cumulative_scan_unlocked(
         raise
 
     any_snapshot_succeeded = any(successful_urls_by_server.values())
-    any_deactivated = bool(deactivated_firebase_report)
-    deactivated_normalized_urls = {
-        normalize_firebase_database_url(item["url"])
-        for item in deactivated_firebase_report
-    }
-    deactivated_normalized_urls.discard(None)
-    invalid_scan_urls = {
-        url for urls in invalid_scan_urls_by_server.values() for url in urls
-    }
-    failed_scan_urls = {
-        url for urls in failed_scan_urls_by_server.values() for url in urls
-    }
-    scan_cleanup_urls = invalid_scan_urls | failed_scan_urls
-    any_scan_cleanup_url = bool(scan_cleanup_urls)
-    update_pool = any_snapshot_succeeded or any_deactivated or any_scan_cleanup_url
+    # Scan outcomes are informational only: empty, failed, and deactivated
+    # URLs remain configured, and their existing cached devices are retained.
+    update_pool = any_snapshot_succeeded
     cleanup_failed = False
-    committed_deactivated_urls: List[Dict[str, Any]] = []
 
-    # Commit audit-based URL removals and cache purges together, only after the
-    # complete scan has finished. Failed/empty URLs are removed automatically;
-    # a cancelled scan never reaches this commit block.
+    # A cancelled scan never reaches this commit block. Successful discovery
+    # can add/update pool entries, but scan results never remove URL entries.
     async with json_lock:
         async with pool_lock:
             # A server/Firebase import may have completed while this scan was
@@ -10501,22 +10471,7 @@ async def _execute_full_cumulative_scan_unlocked(
                 server: list(pool) if isinstance(pool, list) else pool
                 for server, pool in authoritative_pool.items()
             }
-            updated_servers = {}
-            for server, urls in authoritative_servers.items():
-                if isinstance(urls, (list, tuple)):
-                    server_invalid_urls = invalid_scan_urls_by_server.get(
-                        str(server), set())
-                    server_failed_urls = failed_scan_urls_by_server.get(
-                        str(server), set())
-                    updated_servers[server] = [
-                        url.strip().rstrip("/") for url in urls
-                        if isinstance(url, str) and url.strip()
-                        and normalize_firebase_database_url(url) not in deactivated_normalized_urls
-                        and normalize_firebase_database_url(url) not in server_invalid_urls
-                        and normalize_firebase_database_url(url) not in server_failed_urls
-                    ]
-                else:
-                    updated_servers[server] = urls
+            updated_servers = copy.deepcopy(authoritative_servers)
 
             configured_server_names = {str(name) for name in authoritative_servers}
             updated_pool = {
@@ -10535,13 +10490,6 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
                         normalized_item_url = normalize_firebase_database_url(item_url)
-                        if (normalized_item_url in deactivated_normalized_urls
-                                or normalized_item_url in invalid_scan_urls_by_server.get(
-                                    str(server), set())):
-                            continue
-                        if normalized_item_url in failed_scan_urls_by_server.get(
-                                str(server), set()):
-                            continue
                         identity = (item_url, str(item.get("key", "")))
                         if skip_existing_devices:
                             # Automatic discovery is add-only. Existing
@@ -10596,29 +10544,7 @@ async def _execute_full_cumulative_scan_unlocked(
                 if update_pool:
                     cached_device_pool_initialized = True
                     node_failure_counts.clear()
-                if any_scan_cleanup_url:
-                    logger.info(
-                        "Removed %s failed/empty Firebase URLs from config and cache",
-                        len(scan_cleanup_urls))
-                if any_deactivated:
-                    original_urls = {
-                        normalize_firebase_database_url(url)
-                        for urls in original_servers.values()
-                        if isinstance(urls, (list, tuple))
-                        for url in urls
-                    }
-                    removed_normalized = original_urls - {
-                        normalize_firebase_database_url(url)
-                        for urls in updated_servers.values()
-                        if isinstance(urls, (list, tuple))
-                        for url in urls
-                    }
-                    committed_deactivated_urls = [
-                        item for item in deactivated_firebase_report
-                        if normalize_firebase_database_url(item["url"]) in removed_normalized
-                    ]
             else:
-                cleanup_failed = any_deactivated or any_scan_cleanup_url
                 if not application_stopping:
                     rollback_results = await asyncio.gather(
                         db_save_doc(col_servers, "servers_config", original_servers),
@@ -10629,7 +10555,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         logger.error("Firebase scan cleanup persistence rollback failed")
 
     scan_telemetry_status["deactivated_firebase_detected"] = deactivated_firebase_report
-    scan_telemetry_status["deactivated_firebase_urls"] = committed_deactivated_urls
+    scan_telemetry_status["deactivated_firebase_urls"] = []
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = cleanup_failed
 
     if any_snapshot_succeeded:
@@ -11110,19 +11036,13 @@ async def send_source_backup_file(bot: Any, chat_id: int) -> bool:
         except OSError:
             pass
 def build_deactivated_firebase_report(
-    detected: List[Dict[str, Any]], removed: List[Dict[str, Any]],
-    cleanup_failed: bool,
+    detected: List[Dict[str, Any]],
 ) -> str:
-    removed_keys = {
-        (str(item.get("server", "")),
-         normalize_firebase_database_url(item.get("url")))
-        for item in removed
-    }
     lines = [
-        "Firebase scan: removed empty/zero-online database URLs",
+        "Firebase scan: detected empty/deactivated database URLs are retained",
         f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-        "Confirmation rule: a successful complete snapshot had zero online devices and zero unknown device states; HTTP 404/410 roots are also confirmed deactivated.",
-        "Only the bot's server configuration and cached device pool are changed; Firebase data is untouched.",
+        "Detection rule: a complete snapshot had zero online devices and zero unknown states, or both roots returned HTTP 404/410.",
+        "Scans do not remove configured URLs or their cached devices based on empty, failed, or deactivated results. Firebase data is untouched.",
         "",
     ]
     if not detected:
@@ -11132,12 +11052,7 @@ def build_deactivated_firebase_report(
     for item in detected:
         url = str(item.get("url", ""))
         server = str(item.get("server", ""))
-        normalized = normalize_firebase_database_url(url)
-        status = (
-            "REMOVED FROM BOT CONFIG AND DEVICE CACHE"
-            if (server, normalized) in removed_keys else
-            "DETECTED; REMOVAL NOT CONFIRMED"
-        )
+        status = "DETECTED; RETAINED IN BOT CONFIG AND DEVICE CACHE"
         lines.extend([
             f"Status: {status}",
             f"Server: {server}",
@@ -11151,22 +11066,18 @@ def build_deactivated_firebase_report(
             f"/devices.json: HTTP {item.get('devices_status', 'unknown')}",
             "",
         ])
-    if cleanup_failed:
-        lines.append("Cleanup persistence failed and was rolled back; try another scan.")
     return "\n".join(lines) + "\n"
 
 
 async def send_deactivated_firebase_report(
     bot: Any, chat_id: int, detected: List[Dict[str, Any]],
-    removed: List[Dict[str, Any]], cleanup_failed: bool,
 ) -> None:
-    report_bytes = BytesIO(build_deactivated_firebase_report(
-        detected, removed, cleanup_failed).encode("utf-8"))
+    report_bytes = BytesIO(build_deactivated_firebase_report(detected).encode("utf-8"))
     filename = f"deactivated_firebase_urls_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     report_bytes.name = filename
     caption = (
-        f"Firebase scan TXT report: {len(detected)} confirmed deactivated URL(s); "
-        f"{len(removed)} removed from bot config/cache."
+        f"Firebase scan TXT report: {len(detected)} empty/deactivated URL(s) detected; "
+        "all configured URLs and cached devices are retained."
     )
     await bot.send_document(
         chat_id=chat_id, document=report_bytes, filename=filename, caption=caption)
@@ -11227,24 +11138,17 @@ async def run_manual_scan_and_report(
         scan_completed = True
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
-        removed = scan_telemetry_status.get("deactivated_firebase_urls", [])
-        cleanup_failed = bool(scan_telemetry_status.get("deactivated_firebase_cleanup_failed"))
-        if cleanup_failed:
-            cleanup_summary = (
-                f"⚠️ Confirmed deactivated URLs detected: <code>{len(detected)}</code>; "
-                "database save failed, so cleanup was rolled back."
-            )
-        else:
-            cleanup_summary = (
-                f"🗑 Confirmed deactivated Firebase URLs removed: <code>{len(removed)}</code>"
-            )
+        cleanup_summary = (
+            f"🛡 Empty/deactivated URLs detected: <code>{len(detected)}</code>; "
+            "URLs and cached devices are retained. Failed scan URLs are retained too."
+        )
         report = (
             f"✅ <b>{html.escape(report_label)} Firebase scan complete</b>\n\n"
             f"📱 Active devices now: <code>{after_count}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
-            "Only complete verified empty/zero-online snapshots or confirmed HTTP 404/410 roots are removed; "
-            "timeouts, permission errors, unknown device states and server errors are preserved."
+            "The scan does not automatically remove URLs or cached devices based on empty, failed, "
+            "or deactivated results."
         )
     except Exception as exc:
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -11273,8 +11177,6 @@ async def run_manual_scan_and_report(
             await send_deactivated_firebase_report(
                 bot, chat_id,
                 scan_telemetry_status.get("deactivated_firebase_detected", []),
-                scan_telemetry_status.get("deactivated_firebase_urls", []),
-                bool(scan_telemetry_status.get("deactivated_firebase_cleanup_failed")),
             )
         except Exception as exc:
             logger.warning("Could not send deactivated Firebase TXT report (%s)", type(exc).__name__)
@@ -23409,8 +23311,6 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if detected:
             await send_deactivated_firebase_report(
                 context.bot, OWNER_ID, detected,
-                scan_telemetry_status.get("deactivated_firebase_urls", []),
-                bool(scan_telemetry_status.get("deactivated_firebase_cleanup_failed")),
             )
         logger.info("Automatic Firebase full scan cycle completed")
     except Exception as exc:

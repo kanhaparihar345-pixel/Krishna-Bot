@@ -299,7 +299,10 @@ FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
     "OTP_POLL_INTERVAL_SECONDS", 0.20, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
-    "OTP_POLL_CACHE_TTL_SECONDS", 0.25, 0.0, 60.0)
+    # Reuse unchanged full Firebase feeds across adjacent poll cycles; half a
+    # second cuts redundant history downloads/parsing while keeping OTP checks
+    # responsive for busy session pools.
+    "OTP_POLL_CACHE_TTL_SECONDS", 0.50, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
 OTP_POLL_MAX_DRAIN_PER_SESSION = 5
 # Poll the complete active-device feed. A fixed recent-window limit can silently

@@ -10094,11 +10094,6 @@ async def _execute_full_cumulative_scan_unlocked(
     global_concurrency_limit = asyncio.Semaphore(scan_worker_limit)
     device_inspect_limit = asyncio.Semaphore(scan_worker_limit)
 
-    async def wait_for_otp_poll_idle():
-        """Yield a scan window only while the current OTP poll is active."""
-        while sms_checker_lock.locked():
-            await asyncio.sleep(0.05)
-
     async def scan_single_firebase_url(url_clean):
         # Discovery is paused completely during a broadcast. OTP polling uses
         # its separate live session and continues independently.
@@ -10123,7 +10118,6 @@ async def _execute_full_cumulative_scan_unlocked(
                 "http_requests_by_source", {})
             request_counts["scan.clients"] = request_counts.get("scan.clients", 0) + 1
             try:
-                await wait_for_otp_poll_idle()
                 async with session.get(
                     f"{url_clean}/clients.json",
                     timeout=FIREBASE_CLIENTS_REQUEST_TIMEOUT, ssl=False
@@ -10230,7 +10224,9 @@ async def _execute_full_cumulative_scan_unlocked(
             if valid_clients:
                 async def inspect_one(d_id, d_val):
                     async with device_inspect_limit:
-                        await wait_for_otp_poll_idle()
+                        # Discovery has its own HTTP connector; do not block
+                        # behind the live OTP poller's full-cycle lock.
+                        await asyncio.sleep(0)
                         identity = (url_clean, str(d_id))
                         # clients.json is already the fresh, complete snapshot
                         # for this root. Classify each row's status/pingTime
@@ -10296,10 +10292,8 @@ async def _execute_full_cumulative_scan_unlocked(
                             found_nodes_with_phase.append((fastest_p_idx, node))
                     scan_telemetry_status["live_discovered_nodes"] += sum(
                         1 for node in dev_results if isinstance(node, dict))
-                    # Do not let a long device list monopolize the loop after
-                    # an OTP session starts while this Firebase URL is being
-                    # inspected.  The next batch will resume automatically.
-                    await wait_for_otp_poll_idle()
+                    # Yield between batches without waiting for the OTP poller.
+                    await asyncio.sleep(0)
 
             if snapshot_ok:
                 outcome = "success" if valid_clients else "empty"
@@ -10571,7 +10565,7 @@ async def _execute_full_cumulative_scan_unlocked(
     async def ping_missing_existing_node(entry: tuple) -> None:
         identity, (_server_name, _cached_node) = entry
         async with device_inspect_limit:
-            await wait_for_otp_poll_idle()
+            await asyncio.sleep(0)
             latency = await scan_ping_device(identity[0], identity[1])
         cached_ping_results[identity] = latency
         scan_seen_devices.add(identity)

@@ -240,10 +240,10 @@ NUMBER_ALERT_CHANNEL_ID = -1004335927455
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
 FIREBASE_SCAN_HTTP_LIMIT = _bounded_env_int(
-    "FIREBASE_SCAN_HTTP_LIMIT", 16, 1, 64)
+    "FIREBASE_SCAN_HTTP_LIMIT", 64, 1, 64)
 FIREBASE_SCAN_HTTP_PER_HOST_LIMIT = min(
     FIREBASE_SCAN_HTTP_LIMIT,
-    _bounded_env_int("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT", 4, 1, 16),
+    _bounded_env_int("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT", 8, 1, 16),
 )
 FIREBASE_CHECKER_MAX_CONCURRENCY = 25
 BOT_MAX_CONCURRENT_UPDATES = _bounded_env_int(
@@ -260,15 +260,15 @@ FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_WORKER_LIMIT", 15, 1, 32)
-# Normal discovery and startup use fifteen bounded workers. Live OTP polling
+    "FIREBASE_SCAN_WORKER_LIMIT", 30, 1, 32)
+# Normal discovery and startup use thirty bounded workers. Live OTP polling
 # has its own worker pool and must not downgrade Firebase discovery.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 15, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 30, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 15, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 30, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(

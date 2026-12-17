@@ -255,8 +255,6 @@ FIREBASE_SCAN_TIMEOUTS = (
 )
 FIREBASE_CLIENTS_REQUEST_TIMEOUT = 12.0
 FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
-FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS = _bounded_env_int(
-    "FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS", 120, 30, 300)
 # A verified operator SMS containing a usable number is sufficient for pool
 # eligibility; do not require a minimum history length.
 FIREBASE_MIN_DEVICE_MESSAGES = 0
@@ -303,7 +301,8 @@ OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     # second cuts redundant history downloads/parsing while keeping OTP checks
     # responsive for busy session pools.
     "OTP_POLL_CACHE_TTL_SECONDS", 0.50, 0.0, 60.0)
-OTP_POLL_REQUEST_TIMEOUT_SECONDS = 1.0
+OTP_POLL_REQUEST_TIMEOUT_SECONDS = _bounded_env_float(
+    "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 4.0, 1.0, 10.0)
 OTP_POLL_MAX_DRAIN_PER_SESSION = 5
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
@@ -8874,6 +8873,13 @@ async def status_command(
         len(cached_servers_pool.get(server, [])) for server in servers_data)
     total_recent_numbers = sum(
         len(recent_otp_device_pool(server)) for server in servers_data)
+    last_scan_stats = scan_telemetry_status.get("deep_stats", {})
+    last_scan_online = int(last_scan_stats.get("active_devices", 0) or 0)
+    last_scan_offline = int(last_scan_stats.get("offline_devices", 0) or 0)
+    last_scan_unknown = int(last_scan_stats.get("unknown_devices", 0) or 0)
+    last_scan_total = int(last_scan_stats.get("total_devices", 0) or 0)
+    last_scan_roots_ok = int(last_scan_stats.get("root_snapshots_succeeded", 0) or 0)
+    last_scan_roots_total = int(last_scan_stats.get("root_snapshots_total", 0) or 0)
     active_poll_targets = len(user_active_number) + sum(
         1 for user_id, numbers in user_multiple_numbers.items()
         for item in numbers
@@ -8949,6 +8955,9 @@ async def status_command(
         f"⏱ <b>Uptime:</b> <code>{uptime_str}</code>\n"
         f"🌐 <b>Configured Servers:</b> <code>{len(servers_data)}</code>\n"
         f"🔢 <b>Cached Active Nodes:</b> <code>{total_active_nodes}</code>\n"
+        f"📊 <b>Last completed scan (known devices pinged):</b> 🟢 Online <code>{last_scan_online}</code> / "
+        f"⚫ Offline <code>{last_scan_offline}</code> / ❔ Ping inconclusive <code>{last_scan_unknown}</code> / "
+        f"Total <code>{last_scan_total}</code>; root snapshots <code>{last_scan_roots_ok}/{last_scan_roots_total}</code> succeeded\n"
         f"📱 <b>Numbers available (verified operator):</b> <code>{total_recent_numbers}</code>\n"
         f"👥 <b>Registered Users:</b> <code>{len(referral_data.get('users', {}))}</code>\n"
         f"🔎 <b>Active OTP poll targets / dashboards:</b> <code>{active_poll_targets} / {len(user_active_dashboard_msg)}</code>\n"
@@ -9157,6 +9166,9 @@ async def perform_deep_firebase_scan() -> str:
     total_devices = int(stats.get("total_devices", 0))
     active_devices = int(stats.get("active_devices", 0))
     offline_devices = int(stats.get("offline_devices", 0))
+    unknown_devices = int(stats.get("unknown_devices", 0) or 0)
+    root_snapshots_succeeded = int(stats.get("root_snapshots_succeeded", 0) or 0)
+    root_snapshots_total = int(stats.get("root_snapshots_total", 0) or 0)
     database_scan_results = scan_telemetry_status.get("database_scan_results", [])
     if not isinstance(database_scan_results, list):
         database_scan_results = []
@@ -9175,7 +9187,7 @@ async def perform_deep_firebase_scan() -> str:
     sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
     available_pool = recent_numbers
-    status_accounted = active_devices + offline_devices
+    status_accounted = active_devices + offline_devices + unknown_devices
     status_gap = max(0, total_devices - status_accounted)
     discovered_not_cached = max(0, total_devices - active_nodes)
     cached_but_not_available = max(0, active_nodes - available_pool)
@@ -9244,12 +9256,14 @@ async def perform_deep_firebase_scan() -> str:
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"🌐 <b>Configured Firebase Databases:</b> <code>{total_dbs}</code>\n"
-        f"⚠️ <b>Firebase database reads failed in current scan:</b> <code>{failed_database_scans}</code>\n"
+        f"⚠️ <b>Firebase database reads failed in latest scan:</b> <code>{failed_database_scans}</code>\n"
+        f"📡 <b>Root snapshots succeeded:</b> <code>{root_snapshots_succeeded}/{root_snapshots_total}</code>\n"
         f"❔ <b>Unknown-status devices in current Firebase snapshots:</b> <code>{unknown_snapshot_devices}</code>\n"
-        f"📱 <b>Devices Discovered:</b> <code>{total_devices}</code>\n"
+        f"📱 <b>Known devices ping-checked in latest completed scan:</b> <code>{total_devices}</code>\n"
         f"🟢 <b>Online:</b> <code>{active_devices}</code>\n"
         f"⚫ <b>Offline:</b> <code>{offline_devices}</code>\n"
-        f"❔ <b>Status Not Accounted:</b> <code>{status_gap}</code>\n\n"
+        f"❔ <b>Ping Inconclusive:</b> <code>{unknown_devices + status_gap}</code>\n"
+        f"📊 <b>Device status total (online + offline + inconclusive):</b> <code>{active_devices + offline_devices + unknown_devices + status_gap}</code>\n\n"
         f"🧮 <b>Number Reconciliation</b>\n"
         f"📦 <b>Currently Cached:</b> <code>{active_nodes}</code>\n"
         f"💎 <b>Available to Users:</b> <code>{available_pool}</code>\n"
@@ -9651,13 +9665,16 @@ async def fetch_json(session: aiohttp.ClientSession, url: str,
 
 
 async def inspect_firebase_for_node(
-    session: aiohttp.ClientSession, base_url: str, dev_id: str, dev_val: Any) -> Optional[Dict[str, Any]]:
+    session: aiohttp.ClientSession, base_url: str, dev_id: str, dev_val: Any,
+    *, ping_checked: bool = False,
+    ping_latency: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
     if not isinstance(dev_val, dict):
         return None
 
     clean_url = base_url.rstrip("/")
     ping_probe_unavailable = False
-    def scan_diagnostic(reason: str, online: bool) -> Dict[str, Any]:
+    def scan_diagnostic(reason: str, online: Optional[bool]) -> Dict[str, Any]:
         return {
             "url": clean_url, "key": dev_id.strip(),
             "_scan_online": online, "_scan_reason": reason,
@@ -9676,9 +9693,8 @@ async def inspect_firebase_for_node(
         else:
             is_online = True
 
-    if not is_online:
-        return scan_diagnostic("offline", False)
-    ping_latency = await check_device_ping(session, clean_url, dev_id)
+    if not ping_checked:
+        ping_latency = await check_device_ping(session, clean_url, dev_id)
     if ping_latency == float("inf"):
         return scan_diagnostic("offline", False)
     if ping_latency is None:
@@ -9686,6 +9702,12 @@ async def inspect_firebase_for_node(
         # missing optional ping fields on the second probe is inconclusive,
         # not proof that the device is offline; continue eligibility checks.
         ping_probe_unavailable = True
+        if not is_online:
+            return scan_diagnostic("ping_inconclusive", None)
+    else:
+        # The direct ping read is authoritative even when the root snapshot was
+        # stale or reported status=false.
+        is_online = True
     extracted_num = None
     matched_operator = "Unknown"
     source_sender = "Firebase device field"
@@ -9953,20 +9975,67 @@ async def _execute_full_cumulative_scan_unlocked(
     # Live OTP polling has its own bounded workers; keep the requested Firebase
     # discovery concurrency even when many OTP sessions are active.
     scan_telemetry_status["active_scan_workers"] = scan_worker_limit
-    existing_device_identities = {
-        (str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
-        for pool in cached_servers_pool.values()
-        if isinstance(pool, list)
-        for item in pool
-        if isinstance(item, dict)
-    } if skip_existing_devices else set()
+    existing_scan_nodes: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
+    for server, pool in cached_servers_pool.items():
+        for item in pool if isinstance(pool, list) else []:
+            if not isinstance(item, dict) or not item.get("url") or not item.get("key"):
+                continue
+            identity = (str(item["url"]).rstrip("/"), str(item["key"]))
+            existing_scan_nodes.setdefault(identity, (str(server), item))
+
+    active_poll_identities = set()
+    for user_id, active in user_active_number.items():
+        if isinstance(active, dict) and active.get("url") and active.get("key"):
+            identity = (str(active["url"]).rstrip("/"), str(active["key"]))
+            active_poll_identities.add(identity)
+            existing_scan_nodes.setdefault(
+                identity, (str(user_active_server_name.get(user_id, "Server 1")), active))
+    for user_id, active_items in user_multiple_numbers.items():
+        for active in active_items if isinstance(active_items, list) else []:
+            if not isinstance(active, dict) or not active.get("url") or not active.get("key"):
+                continue
+            identity = (str(active["url"]).rstrip("/"), str(active["key"]))
+            active_poll_identities.add(identity)
+            existing_scan_nodes.setdefault(
+                identity, (str(active.get("server") or
+                               user_active_server_name.get(user_id, "Server 1")), active))
+
+    # Share concurrent probes for duplicate URLs/nodes in a single scan while
+    # keeping the completed task cache bounded to requests currently in flight.
+    scan_ping_inflight: Dict[tuple, asyncio.Task] = {}
+    scan_ping_semaphores: Dict[str, asyncio.Semaphore] = {}
+    cached_ping_results: Dict[tuple, Optional[float]] = {}
+
+    async def scan_ping_device(url: str, key: str) -> Optional[float]:
+        identity = (str(url).rstrip("/"), str(key))
+        task = scan_ping_inflight.get(identity)
+        if task is None or task.done():
+            host_key = urlsplit(identity[0]).netloc.casefold()
+            host_semaphore = scan_ping_semaphores.get(host_key)
+            if host_semaphore is None:
+                host_semaphore = asyncio.Semaphore(
+                    FIREBASE_SCAN_HTTP_PER_HOST_LIMIT)
+                scan_ping_semaphores[host_key] = host_semaphore
+
+            async def bounded_ping() -> Optional[float]:
+                async with host_semaphore:
+                    return await check_device_ping(
+                        session, identity[0], identity[1])
+
+            task = asyncio.create_task(bounded_ping())
+            scan_ping_inflight[identity] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and scan_ping_inflight.get(identity) is task:
+                scan_ping_inflight.pop(identity, None)
     timeouts = FIREBASE_SCAN_TIMEOUTS
 
     scan_telemetry_status["is_scanning"] = True
     scan_telemetry_status["live_discovered_nodes"] = 0
     scan_scope = (
-        "new devices only; cached devices skipped"
-        if skip_existing_devices else "full device inspection"
+        "cached devices ping-checked; active poll numbers reused"
+        if skip_existing_devices else "full device ping and inspection"
     )
     scan_telemetry_status["current_pass"] = (
         f"Scanning {total_urls} Firebase databases in parallel "
@@ -9977,9 +10046,9 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["pass_found_counts"] = pass_counts.copy()
     scan_telemetry_status["pass_progress"] = f"0/{total_urls} databases scanned"
 
-    empty_firebases_global = set()
     scan_stats = {
         "total_devices": 0, "active_devices": 0, "offline_devices": 0,
+        "unknown_devices": 0,
         "under_30": 0, "eligible_30_plus": 0, "outside_24h": 0,
         "recent_24h": 0, "sim_replacement": 0, "no_number": 0,
         "admin_filtered": 0, "text_filter_otp_override": 0,
@@ -9988,7 +10057,7 @@ async def _execute_full_cumulative_scan_unlocked(
         "repeated_spam_no_otp": 0,
         "stale_at_inspection": 0, "stale_last_seen_48h": 0,
         "number_funnel": {
-            "discovered": 0, "online": 0, "offline": 0,
+            "discovered": 0, "online": 0, "offline": 0, "unknown": 0,
             "scope": "new_devices_only" if skip_existing_devices else "full_scan",
             "admin_text_filter_enabled": FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED,
             "ping_recheck_inconclusive": 0, "history_transient_failed": 0,
@@ -10015,7 +10084,6 @@ async def _execute_full_cumulative_scan_unlocked(
             await asyncio.sleep(0.05)
 
     async def scan_single_firebase_url(url_clean):
-        nonlocal empty_firebases_global
         # Discovery is paused completely during a broadcast. OTP polling uses
         # its separate live session and continues independently.
         if broadcast_active:
@@ -10145,13 +10213,51 @@ async def _execute_full_cumulative_scan_unlocked(
 
             if valid_clients:
                 async def inspect_one(d_id, d_val):
-                    if (skip_existing_devices and
-                            (url_clean, str(d_id)) in existing_device_identities):
-                        return None
                     async with device_inspect_limit:
                         await wait_for_otp_poll_idle()
+                        identity = (url_clean, str(d_id))
+                        ping_latency = await scan_ping_device(url_clean, str(d_id))
+                        if identity in existing_scan_nodes:
+                            cached_ping_results[identity] = ping_latency
+                        if (identity in active_poll_identities
+                                or (skip_existing_devices
+                                    and identity in existing_scan_nodes)):
+                            existing_entry = existing_scan_nodes.get(identity)
+                            if existing_entry:
+                                _server_name, cached_node = existing_entry
+                                refreshed_node = dict(cached_node)
+                            else:
+                                refreshed_node = {"url": url_clean, "key": str(d_id)}
+                            refreshed_node["url"] = url_clean
+                            refreshed_node["key"] = str(d_id)
+                            refreshed_node["_scan_online"] = (
+                                False if ping_latency == float("inf") else
+                                True if ping_latency is not None else None)
+                            refreshed_node["_scan_reason"] = (
+                                "offline" if ping_latency == float("inf") else
+                                "cached_ping_checked" if ping_latency is not None else
+                                "ping_inconclusive")
+                            refreshed_node["_scan_ping_probe_unavailable"] = (
+                                ping_latency is None)
+                            if ping_latency is not None and ping_latency != float("inf"):
+                                refreshed_node["ping"] = ping_latency
+                                refreshed_node["last_ping_ms"] = time.time() * 1000
+                            return refreshed_node
+                        if not isinstance(d_val, dict):
+                            return {
+                                "url": url_clean, "key": str(d_id),
+                                "_scan_online": (
+                                    False if ping_latency == float("inf") else
+                                    True if ping_latency is not None else None),
+                                "_scan_reason": (
+                                    "offline" if ping_latency == float("inf") else
+                                    "invalid_device_record" if ping_latency is not None else
+                                    "ping_inconclusive"),
+                                "_scan_ping_probe_unavailable": ping_latency is None,
+                            }
                         return await inspect_firebase_for_node(
-                            session, url_clean, d_id, d_val
+                            session, url_clean, d_id, d_val,
+                            ping_checked=True, ping_latency=ping_latency,
                         )
 
                 client_items = iter(valid_clients.items())
@@ -10185,9 +10291,6 @@ async def _execute_full_cumulative_scan_unlocked(
                     # inspected.  The next batch will resume automatically.
                     await wait_for_otp_poll_idle()
 
-            if is_empty:
-                empty_firebases_global.add(url_clean)
-
             if snapshot_ok:
                 outcome = "success" if valid_clients else "empty"
                 reason = "snapshot_ok" if valid_clients else "empty_snapshot"
@@ -10217,12 +10320,10 @@ async def _execute_full_cumulative_scan_unlocked(
 
     async def scan_named_firebase_url(srv_name: str, url_clean: str):
         try:
-            # This deadline was previously configured but never enforced. A
-            # single slow Firebase root must not hold a scan slot forever.
-            result = await asyncio.wait_for(
-                scan_single_firebase_url(url_clean),
-                timeout=FIREBASE_DATABASE_SCAN_TIMEOUT_SECONDS,
-            )
+            # Do not impose a wall-clock cutoff on a root's entire device list:
+            # a complete ping sweep may legitimately take longer than one
+            # request. Root and node HTTP calls each have bounded timeouts.
+            result = await scan_single_firebase_url(url_clean)
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
@@ -10333,12 +10434,15 @@ async def _execute_full_cumulative_scan_unlocked(
                     scan_stats["total_devices"] += 1
                     funnel = scan_stats["number_funnel"]
                     funnel["discovered"] += 1
-                    if node.get("_scan_online"):
+                    if node.get("_scan_online") is True:
                         scan_stats["active_devices"] += 1
                         funnel["online"] += 1
-                    else:
+                    elif node.get("_scan_online") is False:
                         scan_stats["offline_devices"] += 1
                         funnel["offline"] += 1
+                    else:
+                        scan_stats["unknown_devices"] += 1
+                        funnel["unknown"] += 1
                     reason = node.get("_scan_reason")
                     if node.get("_scan_ping_probe_unavailable"):
                         funnel["ping_recheck_inconclusive"] += 1
@@ -10366,7 +10470,7 @@ async def _execute_full_cumulative_scan_unlocked(
                             add_owner_scan_review_record(
                                 number_review_snapshot, "stale_at_inspection",
                                 str(srv_name), node)
-                    if not node.get("_scan_online"):
+                    if node.get("_scan_online") is not True:
                         continue
                     if reason == "admin_filtered":
                         funnel["admin_text_filtered"] += 1
@@ -10446,6 +10550,55 @@ async def _execute_full_cumulative_scan_unlocked(
         scan_telemetry_status["pass_progress"] = "Cancelled before cache commit"
         raise
 
+    # Cached and active-poll devices not present in a successful root snapshot
+    # still receive their own mandatory ping check before the scan is complete.
+    missing_existing_nodes = [
+        (identity, entry)
+        for identity, entry in existing_scan_nodes.items()
+        if identity not in scan_seen_devices
+    ]
+
+    async def ping_missing_existing_node(entry: tuple) -> None:
+        identity, (_server_name, _cached_node) = entry
+        async with device_inspect_limit:
+            await wait_for_otp_poll_idle()
+            latency = await scan_ping_device(identity[0], identity[1])
+        cached_ping_results[identity] = latency
+        scan_seen_devices.add(identity)
+        scan_stats["total_devices"] += 1
+        funnel = scan_stats["number_funnel"]
+        funnel["discovered"] += 1
+        if latency == float("inf"):
+            scan_stats["offline_devices"] += 1
+            funnel["offline"] += 1
+        elif latency is not None:
+            scan_stats["active_devices"] += 1
+            funnel["online"] += 1
+        else:
+            scan_stats["unknown_devices"] += 1
+            funnel["unknown"] += 1
+
+    if missing_existing_nodes:
+        scan_telemetry_status["current_pass"] = (
+            "Ping-checking cached and active-poll devices")
+        try:
+            for offset in range(0, len(missing_existing_nodes), scan_worker_limit):
+                batch = missing_existing_nodes[offset:offset + scan_worker_limit]
+                await asyncio.gather(*(
+                    ping_missing_existing_node(entry) for entry in batch
+                ))
+                scan_telemetry_status["pass_progress"] = (
+                    f"Ping-checked {min(offset + len(batch), len(missing_existing_nodes))}/"
+                    f"{len(missing_existing_nodes)} cached/polled devices")
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            scan_telemetry_status["is_scanning"] = False
+            scan_telemetry_status["current_pass"] = (
+                "Scan cancelled; cached devices retained")
+            scan_telemetry_status["pass_progress"] = (
+                "Cancelled during cached-device ping sweep; no cache commit")
+            raise
+
     any_snapshot_succeeded = any(successful_urls_by_server.values())
     # Scan outcomes are informational only: empty, failed, and deactivated
     # URLs remain configured, and their existing cached devices are retained.
@@ -10489,12 +10642,16 @@ async def _execute_full_cumulative_scan_unlocked(
                         if not isinstance(item, dict):
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
-                        normalized_item_url = normalize_firebase_database_url(item_url)
                         identity = (item_url, str(item.get("key", "")))
+                        cached_latency = cached_ping_results.get(identity)
+                        if cached_latency is not None and cached_latency != float("inf"):
+                            item = dict(item)
+                            item["ping"] = cached_latency
+                            item["last_ping_ms"] = time.time() * 1000
                         if skip_existing_devices:
                             # Automatic discovery is add-only. Existing
-                            # devices are maintained by the continuous ping
-                            # health checker, not rescanned or removed here.
+                            # devices are ping-refreshed above, but their
+                            # numbers are not re-extracted or removed here.
                             by_identity[identity] = item
                             continue
                         if identity in transient_history_refresh:
@@ -10578,8 +10735,10 @@ async def _execute_full_cumulative_scan_unlocked(
     total_found = sum(len(p) for p in cached_servers_pool.values())
     scan_stats["available_user_pool"] = sum(
         len(recent_otp_device_pool(server)) for server in cached_servers_pool)
-    if any_snapshot_succeeded:
-        scan_telemetry_status["deep_stats"] = scan_stats
+    scan_stats["root_snapshots_succeeded"] = sum(
+        len(urls) for urls in successful_urls_by_server.values())
+    scan_stats["root_snapshots_total"] = len(scan_targets)
+    scan_telemetry_status["deep_stats"] = scan_stats
     scan_telemetry_status["pass_found_counts"] = pass_counts
     scan_telemetry_status["total_cumulative_found"] = total_found
     scan_telemetry_status["is_scanning"] = False
@@ -11137,6 +11296,7 @@ async def run_manual_scan_and_report(
             skip_existing_devices=skip_existing_devices)
         scan_completed = True
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
+        scan_stats = scan_telemetry_status.get("deep_stats", {})
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
         cleanup_summary = (
             f"🛡 Empty/deactivated URLs detected: <code>{len(detected)}</code>; "
@@ -11144,7 +11304,11 @@ async def run_manual_scan_and_report(
         )
         report = (
             f"✅ <b>{html.escape(report_label)} Firebase scan complete</b>\n\n"
-            f"📱 Active devices now: <code>{after_count}</code>\n"
+            f"📦 Cached pool entries after scan: <code>{after_count}</code>\n"
+            f"📊 Ping results: 🟢 online <code>{int(scan_stats.get('active_devices', 0) or 0)}</code> / "
+            f"⚫ offline <code>{int(scan_stats.get('offline_devices', 0) or 0)}</code> / "
+            f"❔ inconclusive <code>{int(scan_stats.get('unknown_devices', 0) or 0)}</code> / "
+            f"total <code>{int(scan_stats.get('total_devices', 0) or 0)}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
             "The scan does not automatically remove URLs or cached devices based on empty, failed, "

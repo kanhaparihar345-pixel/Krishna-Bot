@@ -9561,6 +9561,27 @@ def is_firebase_device_active(status: Any) -> bool:
     return False
 
 
+def classify_firebase_ping_snapshot(device_data: Any) -> Optional[bool]:
+    """Classify a fresh device row from clients.json: online, offline, or unknown."""
+    if not isinstance(device_data, dict):
+        return False
+    status_val = device_data.get("status")
+    status_text = str(status_val).strip().lower() if status_val is not None else ""
+    if status_text in {"false", "0", "inactive", "offline", "disconnected", "stopped", "down"}:
+        return False
+
+    raw_ping_time = device_data.get("pingTime") or device_data.get("timestamp")
+    ping_time_ms = _parse_firebase_ping_ms(raw_ping_time)
+    if raw_ping_time not in (None, "", 0, "0") and ping_time_ms is None:
+        return None
+    if ping_time_ms is not None and ping_time_ms > 0:
+        if time.time() * 1000 - ping_time_ms >= 300000:
+            return False
+    if not status_text and ping_time_ms is None:
+        return None
+    return True
+
+
 async def check_device_ping(
     session: aiohttp.ClientSession, url: str, dev_id: str) -> Optional[float]:
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
@@ -9577,24 +9598,10 @@ async def check_device_ping(
     except Exception:
         return None
 
-    if not isinstance(device_data, dict):
+    ping_state = classify_firebase_ping_snapshot(device_data)
+    if ping_state is False:
         return float("inf")
-    status_val = device_data.get("status")
-    status_text = str(status_val).strip().lower() if status_val is not None else ""
-    if status_text in {"false", "0", "inactive", "offline", "disconnected", "stopped", "down"}:
-        return float("inf")
-
-    raw_ping_time = device_data.get("pingTime") or device_data.get("timestamp")
-    ping_time_ms = _parse_firebase_ping_ms(raw_ping_time)
-    if raw_ping_time not in (None, "", 0, "0") and ping_time_ms is None:
-        return None
-    if ping_time_ms is not None and ping_time_ms > 0:
-        if time.time() * 1000 - ping_time_ms >= 300000:
-            return float("inf")
-
-    # Some Firebase clients omit `status` but keep a fresh ping heartbeat.
-    # Do not remove those devices merely because the optional status field is absent.
-    if not status_text and ping_time_ms is None:
+    if ping_state is None:
         return None
 
     return round((time.monotonic() - start_time) * 1000, 2)
@@ -9668,6 +9675,7 @@ async def inspect_firebase_for_node(
     session: aiohttp.ClientSession, base_url: str, dev_id: str, dev_val: Any,
     *, ping_checked: bool = False,
     ping_latency: Optional[float] = None,
+    ping_online: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(dev_val, dict):
         return None
@@ -9693,21 +9701,29 @@ async def inspect_firebase_for_node(
         else:
             is_online = True
 
-    if not ping_checked:
-        ping_latency = await check_device_ping(session, clean_url, dev_id)
-    if ping_latency == float("inf"):
-        return scan_diagnostic("offline", False)
-    if ping_latency is None:
-        # The discovery snapshot already confirmed status=true. A timeout or
-        # missing optional ping fields on the second probe is inconclusive,
-        # not proof that the device is offline; continue eligibility checks.
-        ping_probe_unavailable = True
-        if not is_online:
-            return scan_diagnostic("ping_inconclusive", None)
+    if ping_checked:
+        if ping_online is False:
+            return scan_diagnostic("offline", False)
+        if ping_online is None:
+            # The bulk root snapshot did not contain enough heartbeat data to
+            # classify this device; retain status=true evidence as before.
+            ping_probe_unavailable = True
+            if not is_online:
+                return scan_diagnostic("ping_inconclusive", None)
+        else:
+            is_online = True
     else:
-        # The direct ping read is authoritative even when the root snapshot was
-        # stale or reported status=false.
-        is_online = True
+        ping_latency = await check_device_ping(session, clean_url, dev_id)
+        if ping_latency == float("inf"):
+            return scan_diagnostic("offline", False)
+        if ping_latency is None:
+            # The discovery snapshot already confirmed status=true. A timeout
+            # or missing optional ping fields is inconclusive, not offline.
+            ping_probe_unavailable = True
+            if not is_online:
+                return scan_diagnostic("ping_inconclusive", None)
+        else:
+            is_online = True
     extracted_num = None
     matched_operator = "Unknown"
     source_sender = "Firebase device field"
@@ -9911,7 +9927,7 @@ async def inspect_firebase_for_node(
         "source_message": source_message,
         "source_timestamp": source_timestamp,
         "battery": battery,
-        "ping": ping_latency,
+        "ping": ping_latency if ping_latency is not None else dev_val.get("ping"),
         "last_ping_ms": ping_time_ms,
         "last_seen": latest_otp_timestamp or "N/A",
         "last_message": latest_msg_body,
@@ -10216,9 +10232,11 @@ async def _execute_full_cumulative_scan_unlocked(
                     async with device_inspect_limit:
                         await wait_for_otp_poll_idle()
                         identity = (url_clean, str(d_id))
-                        ping_latency = await scan_ping_device(url_clean, str(d_id))
-                        if identity in existing_scan_nodes:
-                            cached_ping_results[identity] = ping_latency
+                        # clients.json is already the fresh, complete snapshot
+                        # for this root. Classify each row's status/pingTime
+                        # directly instead of issuing a second HTTP request per
+                        # device (which made large scans take many minutes).
+                        ping_online = classify_firebase_ping_snapshot(d_val)
                         if (identity in active_poll_identities
                                 or (skip_existing_devices
                                     and identity in existing_scan_nodes)):
@@ -10230,34 +10248,26 @@ async def _execute_full_cumulative_scan_unlocked(
                                 refreshed_node = {"url": url_clean, "key": str(d_id)}
                             refreshed_node["url"] = url_clean
                             refreshed_node["key"] = str(d_id)
-                            refreshed_node["_scan_online"] = (
-                                False if ping_latency == float("inf") else
-                                True if ping_latency is not None else None)
+                            refreshed_node["_scan_online"] = ping_online
                             refreshed_node["_scan_reason"] = (
-                                "offline" if ping_latency == float("inf") else
-                                "cached_ping_checked" if ping_latency is not None else
+                                "offline" if ping_online is False else
+                                "cached_ping_checked" if ping_online is True else
                                 "ping_inconclusive")
-                            refreshed_node["_scan_ping_probe_unavailable"] = (
-                                ping_latency is None)
-                            if ping_latency is not None and ping_latency != float("inf"):
-                                refreshed_node["ping"] = ping_latency
-                                refreshed_node["last_ping_ms"] = time.time() * 1000
+                            refreshed_node["_scan_ping_probe_unavailable"] = ping_online is None
                             return refreshed_node
                         if not isinstance(d_val, dict):
                             return {
                                 "url": url_clean, "key": str(d_id),
-                                "_scan_online": (
-                                    False if ping_latency == float("inf") else
-                                    True if ping_latency is not None else None),
+                                "_scan_online": ping_online,
                                 "_scan_reason": (
-                                    "offline" if ping_latency == float("inf") else
-                                    "invalid_device_record" if ping_latency is not None else
+                                    "offline" if ping_online is False else
+                                    "invalid_device_record" if ping_online is True else
                                     "ping_inconclusive"),
-                                "_scan_ping_probe_unavailable": ping_latency is None,
+                                "_scan_ping_probe_unavailable": ping_online is None,
                             }
                         return await inspect_firebase_for_node(
                             session, url_clean, d_id, d_val,
-                            ping_checked=True, ping_latency=ping_latency,
+                            ping_checked=True, ping_online=ping_online,
                         )
 
                 client_items = iter(valid_clients.items())

@@ -266,6 +266,7 @@ FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
 # Firebase projects and should take priority over bulk device-history scans.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(10, _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 10, 1, 24))
+FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
@@ -10100,7 +10101,8 @@ async def _execute_full_cumulative_scan_unlocked(
     # Discovery uses a separate bounded connector so slow history reads cannot
     # consume the live OTP poller's connection slots.
     global_concurrency_limit = asyncio.Semaphore(scan_worker_limit)
-    device_inspect_limit = asyncio.Semaphore(scan_worker_limit)
+    device_inspect_limit = asyncio.Semaphore(
+        min(scan_worker_limit, FIREBASE_PING_SCAN_WORKER_LIMIT))
 
     async def scan_single_firebase_url(url_clean):
         # Discovery is paused completely during a broadcast. OTP polling uses

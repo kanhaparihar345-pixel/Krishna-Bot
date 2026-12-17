@@ -11947,34 +11947,51 @@ async def handle_incoming_text_or_file(
     if (not current_input_state and is_admin(user_id) and update.message
             and update.message.text):
         direct_candidates = extract_firebase_url_candidates(update.message.text)
-        if len(direct_candidates) > 1:
-            await update.message.reply_text(
-                "⚠️ Ek baar mein ek Firebase URL bhejein.")
-            return
         if direct_candidates:
-            direct_url = normalize_firebase_database_url(direct_candidates[0])
-            if not direct_url:
-                await update.message.reply_text("⚠️ Valid Firebase root URL nahi mila.")
-                return
-            if is_firebase_url_blocked(direct_url):
-                await update.message.reply_text(
-                    f"🚫 Yeh Firebase blocked hai:\n<code>{html.escape(direct_url)}</code>",
-                    parse_mode="HTML")
-                return
-            duplicate_servers = configured_firebase_servers_for_url(direct_url)
-            if duplicate_servers:
-                server_text = ", ".join(html.escape(name) for name in duplicate_servers)
-                await update.message.reply_text(
-                    f"↪️ <b>Duplicate Firebase</b>\n\n"
-                    f"<code>{html.escape(direct_url)}</code>\n"
-                    f"Already added in: <b>{server_text}</b>",
-                    parse_mode="HTML")
+            new_urls = []
+            duplicate_rows = []
+            blocked_urls = []
+            invalid_count = 0
+            seen_urls = set()
+            for raw_url in direct_candidates:
+                direct_url = normalize_firebase_database_url(raw_url)
+                if not direct_url:
+                    invalid_count += 1
+                    continue
+                if direct_url in seen_urls:
+                    duplicate_rows.append((direct_url, ["same message"]))
+                    continue
+                seen_urls.add(direct_url)
+                if is_firebase_url_blocked(direct_url):
+                    blocked_urls.append(direct_url)
+                    continue
+                duplicate_servers = configured_firebase_servers_for_url(direct_url)
+                if duplicate_servers:
+                    duplicate_rows.append((direct_url, duplicate_servers))
+                else:
+                    new_urls.append(direct_url)
+            if not new_urls:
+                report_lines = ["↪️ <b>Koi new Firebase nahi mila</b>"]
+                if duplicate_rows:
+                    report_lines.append(f"Duplicate: <b>{len(duplicate_rows)}</b>")
+                if blocked_urls:
+                    report_lines.append(f"Blocked: <b>{len(blocked_urls)}</b>")
+                if invalid_count:
+                    report_lines.append(f"Invalid: <b>{invalid_count}</b>")
+                await update.message.reply_text("\n".join(report_lines), parse_mode="HTML")
                 return
             token = uuid.uuid4().hex[:12]
-            context.user_data[f"direct_firebase:{token}"] = direct_url
+            context.user_data[f"direct_firebase:{token}"] = new_urls
+            report_lines = [
+                f"✅ <b>New Firebase: {len(new_urls)}</b>",
+                f"↪️ Duplicate: <b>{len(duplicate_rows)}</b>",
+                f"🚫 Blocked: <b>{len(blocked_urls)}</b>",
+            ]
+            if invalid_count:
+                report_lines.append(f"⚠️ Invalid: <b>{invalid_count}</b>")
             await update.message.reply_text(
-                f"✅ <b>New Firebase</b>\n\n<code>{html.escape(direct_url)}</code>\n\n"
-                "Add karne ke liye button dabayein:",
+                "\n".join(report_lines) +
+                "\n\nAdd button dabakar ek server select karein; saare new URLs wahi add honge.",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("➕ Add Firebase", callback_data=f"direct_firebase_add:{token}")
@@ -19204,8 +19221,8 @@ async def button_handler(
         if not is_admin(user_id):
             return
         token = data.split(":", 1)[1]
-        direct_url = context.user_data.get(f"direct_firebase:{token}")
-        if not direct_url:
+        direct_urls = context.user_data.get(f"direct_firebase:{token}")
+        if not isinstance(direct_urls, list) or not direct_urls:
             await safe_query_answer(query, "Firebase request expire ho gayi; URL dobara bhejein.", show_alert=True)
             return
         if not servers_data:
@@ -19222,7 +19239,8 @@ async def button_handler(
             btn_fancy(title_case("Cancel")), callback_data="admin_panel")])
         await safe_edit_message_html(
             query,
-            f"➕ <b>Firebase Add</b>\n\n<code>{html.escape(direct_url)}</code>\n\n"
+            f"➕ <b>Firebase Add</b>\n\n"
+            f"New URLs: <b>{len(direct_urls)}</b>\n\n"
             "Kis server mein add karna hai?",
             InlineKeyboardMarkup(server_keyboard), parse_mode="HTML")
         return
@@ -19237,13 +19255,13 @@ async def button_handler(
             expected_token = hashlib.sha256(str(srv_name).encode()).hexdigest()[:8]
             if callback_token != expected_token:
                 raise ValueError("stale server menu")
-            direct_url = context.user_data.get(f"direct_firebase:{token}")
-            if not direct_url:
+            direct_urls = context.user_data.get(f"direct_firebase:{token}")
+            if not isinstance(direct_urls, list) or not direct_urls:
                 raise ValueError("expired URL")
         except (TypeError, ValueError, IndexError):
             await safe_query_answer(query, "Server ya Firebase request expire ho gayi; URL dobara bhejein.", show_alert=True)
             return
-        import_result = await import_firebase_urls(srv_name, [direct_url])
+        import_result = await import_firebase_urls(srv_name, direct_urls)
         context.user_data.pop(f"direct_firebase:{token}", None)
         if import_result["save_failed"]:
             await safe_edit_message_html(
@@ -19253,14 +19271,18 @@ async def button_handler(
             return
         if import_result["added"]:
             result_text = (
-                f"✅ <b>Firebase add ho gaya</b>\n\n"
+                f"✅ <b>Firebase batch add ho gaya</b>\n\n"
                 f"Server: <b>{html.escape(srv_name)}</b>\n"
-                f"<code>{html.escape(direct_url)}</code>\n\n"
+                f"✅ Added: <b>{import_result['added']}</b>\n"
+                f"↪️ Duplicate: <b>{import_result['duplicates']}</b>\n"
+                f"⚠️ Invalid/blocked: <b>{import_result['invalid']}</b>\n\n"
                 "Ab yeh database next scan mein check hoga.")
         else:
             result_text = (
-                f"↪️ <b>Duplicate Firebase</b>\n\n"
-                f"Yeh URL already configured hai; <b>{html.escape(srv_name)}</b> mein add nahi kiya gaya.")
+                f"↪️ <b>Sabhi Firebase duplicate/invalid hain</b>\n\n"
+                f"Server: <b>{html.escape(srv_name)}</b>\n"
+                f"Duplicate: <b>{import_result['duplicates']}</b> · "
+                f"Invalid/blocked: <b>{import_result['invalid']}</b>")
         await safe_edit_message_html(
             query, result_text,
             InlineKeyboardMarkup([

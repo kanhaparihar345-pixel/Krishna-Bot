@@ -122,7 +122,7 @@ from telegram.ext import (
     filters,
 )
 from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ReturnDocument
+from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import InvalidOperation
 
 try:
@@ -911,6 +911,7 @@ async def seed_legacy_otp_numbers(user_id: int) -> None:
             return
         history_doc = await col_user_number_history.find_one({"_id": str(user_id)})
         history = history_doc.get("data", []) if isinstance(history_doc, dict) else []
+        operations = []
         if isinstance(history, list):
             for entry in history:
                 if not isinstance(entry, dict):
@@ -918,7 +919,7 @@ async def seed_legacy_otp_numbers(user_id: int) -> None:
                 number = exact_source_clean_number(entry.get("number"))
                 if not number:
                     continue
-                await col_user_otp_number_usage.update_one(
+                operations.append(UpdateOne(
                     {"_id": f"{user_id}:{number}"},
                     {"$setOnInsert": {
                         "user_id": int(user_id), "number": number,
@@ -926,7 +927,9 @@ async def seed_legacy_otp_numbers(user_id: int) -> None:
                         "received_at": str(entry.get("received_at", "")),
                     }},
                     upsert=True,
-                )
+                ))
+        if operations:
+            await col_user_otp_number_usage.bulk_write(operations, ordered=False)
         legacy_otp_history_seeded_users.add(user_id)
 
 
@@ -15531,8 +15534,12 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
         return
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
-    await clear_user_previous_messages(
-        context=type("obj", (object,), {"bot": bot_inst})(), user_id=user_id)
+    cleanup_context = type("obj", (object,), {"bot": bot_inst})()
+    create_background_task(
+        cleanup_context,
+        clear_user_previous_messages(cleanup_context, user_id),
+        name=f"multi-number-cleanup-{user_id}",
+    )
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
     user_session_expiry[user_id] = time.time() + 600
@@ -15607,14 +15614,6 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                 "Multiple-number OTP baseline failed for user %s/device %s (%s)",
                 user_id, str(active.get("key", ""))[:32], type(exc).__name__)
 
-    # At most five independent reads run together, preserving the common
-    # session-start cutoff while avoiding five serial network timeouts.
-    await asyncio.gather(
-        *(initialize_multiple_number_baseline(active)
-          for active in list(multiple_numbers)),
-        return_exceptions=True,
-    )
-
     if multiple_numbers:
         user_active_number[user_id] = multiple_numbers[0]
         user_active_index[user_id] = (srv_name, server_pool.index(selected_items[0]))
@@ -15654,6 +15653,21 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     await safe_edit_message_html(query, text, keyboard, parse_mode="HTML")
     if getattr(query, "message", None) is not None:
         user_active_dashboard_msg[user_id] = query.message.message_id
+    # Render the selected numbers immediately. Baselines are ancillary history
+    # reads; the pending-baseline guard keeps old SMS from being delivered if
+    # the poller runs before these background reads finish.
+    async def initialize_multiple_baselines() -> None:
+        await asyncio.gather(
+            *(initialize_multiple_number_baseline(active)
+              for active in list(multiple_numbers)),
+            return_exceptions=True,
+        )
+
+    create_background_task(
+        type("obj", (), {"application": None})(),
+        initialize_multiple_baselines(),
+        name=f"multi-number-baseline-{user_id}",
+    )
 
 
 async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
@@ -15698,7 +15712,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
     if not preserve_current:
-        await clear_user_previous_messages(context=type('obj', (object,), {'bot': bot_inst})(), user_id=user_id)
+        cleanup_context = type("obj", (object,), {"bot": bot_inst})()
+        create_background_task(
+            cleanup_context,
+            clear_user_previous_messages(cleanup_context, user_id),
+            name=f"single-number-cleanup-{user_id}",
+        )
     user_active_server_name[user_id] = srv_name
     if not preserve_current:
         user_session_expiry[user_id] = time.time() + 300
@@ -15797,52 +15816,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # Snapshot earlier rows, while leaving post-session SMS eligible even
         # if it arrives during this history request.
         last_seen_msg_id[otp_cache_key] = ""
+    # Number eligibility and daily-limit state are already represented by the
+    # scanned pool snapshot. Load the session's OTP baseline after rendering so
+    # a slow Firebase history endpoint cannot hold the dashboard open.
     latest_history_loaded = False
-    try:
-        session = await get_http_session()
-        history_url = (
-            f"{str(item['url']).rstrip('/')}/messages/"
-            f"{quote(str(item['key']), safe='')}.json"
-        )
-        current_messages = await fetch_json_async(
-            session, history_url, timeout=4.0, retries=1,
-            source="otp.dashboard_baseline")
-        if history_has_sim_replacement_request(current_messages):
-            logger.info(
-                "Filtered cached dashboard node %s on %s: SIM/eSIM replacement request found",
-                str(item.get("key", ""))[:32], srv_name)
-            await remove_cached_device_from_pool(srv_name, item)
-            user_active_number.pop(user_id, None)
-            user_session_expiry.pop(user_id, None)
-            user_active_server_name.pop(user_id, None)
-            user_custom_app_session.pop(user_id, None)
-            try:
-                await safe_query_answer(query,
-                    "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
-                    show_alert=True)
-            except Exception:
-                pass
-            return
-        if isinstance(current_messages, (dict, list)) and len(current_messages) > 0:
-            latest_history_loaded = True
-            limit_message_ms = latest_verified_sms_limit_timestamp_ms(current_messages)
-            limit_exceeded_today = limit_message_ms is not None
-        if new_otp_baseline and isinstance(current_messages, (dict, list)):
-            record_otp_session_baseline(
-                current_messages, otp_cache_key, session_started_ms)
-            baseline_items = (
-                [(str(k), v) for k, v in current_messages.items() if isinstance(v, dict)]
-                if isinstance(current_messages, dict)
-                else [(str(i), v) for i, v in enumerate(current_messages) if isinstance(v, dict)]
-            )
-            if baseline_items:
-                last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
-                    current_messages, session_started_ms)
-        elif new_otp_baseline:
-            otp_session_baseline_pending.add(otp_cache_key)
-    except Exception:
-        if new_otp_baseline:
-            otp_session_baseline_pending.add(otp_cache_key)
     is_hidden_by_limit_warning = (
         limit_warning_is_suppressed(limit_message_ms)
         if latest_history_loaded else has_suppressed_verified_limit_message(item)
@@ -15926,6 +15903,49 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     # Do not make the first OTP wait for the next continuous scheduler tick.
     # The selected device is now fully initialized, so run one user-scoped
     # checkpoint immediately; the normal loop remains responsible afterward.
+    if new_otp_baseline:
+        async def initialize_dashboard_baseline() -> None:
+            try:
+                session = await get_http_session()
+                history_url = (
+                    f"{str(item['url']).rstrip('/')}/messages/"
+                    f"{quote(str(item['key']), safe='')}.json"
+                )
+                current_messages = await fetch_json_async(
+                    session, history_url, timeout=4.0, retries=1,
+                    source="otp.dashboard_baseline")
+                if history_has_sim_replacement_request(current_messages):
+                    logger.info(
+                        "Selected cached dashboard node %s on %s has a SIM replacement request",
+                        str(item.get("key", ""))[:32], srv_name)
+                    await remove_cached_device_from_pool(srv_name, item)
+                    current_active = user_active_number.get(user_id)
+                    if (isinstance(current_active, dict)
+                            and current_active.get("key") == item.get("key")):
+                        user_active_number.pop(user_id, None)
+                        user_active_index.pop(user_id, None)
+                        user_session_expiry.pop(user_id, None)
+                        user_active_server_name.pop(user_id, None)
+                        user_custom_app_session.pop(user_id, None)
+                        if bot_inst:
+                            await bot_inst.send_message(
+                                chat_id=user_id,
+                                text="Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
+                            )
+                elif isinstance(current_messages, (dict, list)):
+                    record_otp_session_baseline(
+                        current_messages, otp_cache_key, session_started_ms)
+                    if current_messages:
+                        last_seen_msg_id[otp_cache_key] = session_baseline_cursor(
+                            current_messages, session_started_ms)
+            except Exception as exc:
+                logger.debug("Deferred dashboard baseline failed (%s)", type(exc).__name__)
+
+        create_background_task(
+            context if context is not None else type("obj", (), {"application": None})(),
+            initialize_dashboard_baseline(),
+            name=f"single-number-baseline-{user_id}",
+        )
     if context is not None:
         create_background_task(
             context,
@@ -22957,22 +22977,10 @@ async def button_handler(
             return
 
         srv_name = data.replace("mode_single_", "")
-        try:
-            server_pool = await get_user_available_device_pool(user_id, srv_name)
-        except Exception as exc:
-            logger.warning("Could not verify used OTP numbers for user %s (%s)",
-                           user_id, type(exc).__name__)
-            await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
-            return
-        if not server_pool:
-            try:
-                await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
-            except Exception:
-                pass
-            return
-
+        # show_device_dashboard does the authoritative availability lookup;
+        # avoid performing the same database query twice on this click.
         await show_device_dashboard(
-            query, user_id, srv_name, random.randint(0, len(server_pool) - 1),
+            query, user_id, srv_name, 0,
             return_to_grid=False, context=context)
 
     elif data.startswith("grid_page_"):
@@ -23052,20 +23060,8 @@ async def button_handler(
         srv_name = parts[2]
         global_idx = int(parts[3])
         page_idx = int(parts[4]) if len(parts) > 4 else 0
-        try:
-            server_pool = await get_user_available_device_pool(user_id, srv_name)
-        except Exception as exc:
-            logger.warning("Could not verify used OTP numbers for user %s (%s)",
-                           user_id, type(exc).__name__)
-            await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
-            return
-        if not server_pool or global_idx >= len(server_pool):
-            try:
-                await safe_query_answer(query, "Yeh number abhi available nahi hai!", show_alert=True)
-            except Exception:
-                pass
-            return
-
+        # The dashboard resolves and validates the current available pool;
+        # skip this duplicate DB lookup before handing over the selected index.
         await show_device_dashboard(
             query, user_id, srv_name, global_idx,
             return_to_grid=True, page_idx=page_idx, selected_idx=global_idx,

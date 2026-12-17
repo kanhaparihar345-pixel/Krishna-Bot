@@ -11214,7 +11214,7 @@ async def run_manual_scan_and_report(
     bot: Any, chat_id: int, message_id: int,
     scan_concurrency: Optional[int] = None,
     report_label: str = "Manual",
-    skip_existing_devices: bool = True,
+    skip_existing_devices: bool = False,
 ) -> None:
     """Run one admin-requested discovery pass with a bounded worker count."""
     global manual_scan_pending

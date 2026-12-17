@@ -239,11 +239,12 @@ NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
-FIREBASE_SCAN_HTTP_LIMIT = _bounded_env_int(
-    "FIREBASE_SCAN_HTTP_LIMIT", 64, 1, 64)
+FIREBASE_SCAN_HTTP_LIMIT = min(16, _bounded_env_int(
+    "FIREBASE_SCAN_HTTP_LIMIT", 16, 1, 64))
 FIREBASE_SCAN_HTTP_PER_HOST_LIMIT = min(
+    3,
     FIREBASE_SCAN_HTTP_LIMIT,
-    _bounded_env_int("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT", 8, 1, 16),
+    _bounded_env_int("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT", 3, 1, 16),
 )
 FIREBASE_CHECKER_MAX_CONCURRENCY = 25
 BOT_MAX_CONCURRENT_UPDATES = _bounded_env_int(
@@ -260,21 +261,23 @@ FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_WORKER_LIMIT", 30, 1, 32)
-# Normal discovery and startup use thirty bounded workers. Live OTP polling
-# has its own worker pool and must not downgrade Firebase discovery.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24)
+    "FIREBASE_SCAN_WORKER_LIMIT", 6, 1, 32)
+# Keep background discovery deliberately small. Live OTP reads share the same
+# Firebase projects and should take priority over bulk device-history scans.
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(2, _bounded_env_int(
+    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 2, 1, 24))
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 30, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 6, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 30, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 6, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 30, 1, 50)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
     "ZERO_POOL_RESCAN_WORKERS", 50, 1, 50)
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
+FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS = _bounded_env_float(
+    "FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS", 120.0, 5.0, 3600.0)
 OWNER_SCAN_REVIEW_MAX_RECORDS = 1000
 OWNER_SCAN_REVIEW_PAGE_SIZE = 5
 # Live SMS feeds are latency-sensitive; offload even medium-sized JSON parses
@@ -9740,7 +9743,7 @@ async def inspect_firebase_for_node(
     )
     history_result = await fetch_json_async(
         session, history_url,
-        timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT, retries=1, return_details=True,
+        timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT, retries=0, return_details=True,
         source="scan.history")
     if not history_result.get("success"):
         reason = (
@@ -9991,8 +9994,10 @@ async def _execute_full_cumulative_scan_unlocked(
     live_otp_session_count = len(user_active_number) + sum(
         len(items) for items in user_multiple_numbers.values()
         if isinstance(items, list))
-    # Live OTP polling has its own bounded workers; keep the requested Firebase
-    # discovery concurrency even when many OTP sessions are active.
+    if live_otp_session_count:
+        scan_worker_limit = min(
+            scan_worker_limit, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
+    # Keep live OTP reads ahead of bulk scans when active sessions exist.
     scan_telemetry_status["active_scan_workers"] = scan_worker_limit
     existing_scan_nodes: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
     for server, pool in cached_servers_pool.items():
@@ -23317,10 +23322,9 @@ async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await execute_full_cumulative_scan(
             context.bot,
-            scan_concurrency=FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
-            # The first scan uses the same fifteen-worker normal-scan setting and
-            # health checks are paused by manual_scan_pending/rescan_lock.
-            # Do not let existing OTP sessions downgrade this startup pass.
+            scan_concurrency=min(6, FIREBASE_STARTUP_SCAN_WORKER_LIMIT),
+            # Keep startup discovery bounded; live OTP polling should take
+            # priority as soon as the bot begins serving users.
             cap_workers_during_otp=False)
     except (asyncio.CancelledError, GeneratorExit):
         return
@@ -23401,9 +23405,9 @@ def build_automatic_firebase_cycle_report(
 
 
 def adaptive_automatic_scan_workers() -> int:
-    """Return the configured normal concurrency for automatic scans."""
+    """Return a low-pressure automatic scan limit despite legacy env overrides."""
     configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
-    return configured
+    return min(6, configured)
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -23525,9 +23529,9 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
             logger.info(
                 "Continuous Firebase scan cycle %s completed in %.1fs with %s workers",
                 cycle_number, time.monotonic() - cycle_started, scan_workers)
-            # No fixed interval: yield once so Telegram/OTP tasks run before
-            # the next discovery pass begins.
-            await asyncio.sleep(0)
+            # Full discovery reads a large number of Firebase histories. A
+            # cooldown prevents one pass from immediately starting another.
+            await asyncio.sleep(FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS)
         except asyncio.CancelledError:
             # Fast Scan/Broadcast can intentionally cancel the current
             # continuous job. Arm a fresh JobQueue pass after this callback
@@ -23542,7 +23546,7 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
         except Exception as exc:
             logger.exception(
                 "Continuous Firebase scan cycle failed (%s)", type(exc).__name__)
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(min(30.0, FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS))
 
 
 async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:

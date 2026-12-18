@@ -267,7 +267,7 @@ FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
     # Keep live OTP reads ahead of discovery when sessions are active. The
     # operator can still raise this through the environment when needed.
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 8, 1, 24))
+    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24))
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 20, 1, 32)

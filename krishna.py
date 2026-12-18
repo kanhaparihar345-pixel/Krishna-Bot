@@ -8440,11 +8440,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not isinstance(users, dict):
         users = {}
         referral_data["users"] = users
-    # Payment credit is committed atomically in MongoDB, while this process
-    # keeps a lightweight in-memory user cache. Refresh the wallet before
-    # rendering /start so a successful payment is visible immediately even if
-    # another handler/process performed the credit.
-    await _refresh_one_user_balance_cache(user_id, refresh_access_state=True)
+    # Refresh the user's balance/access snapshot, but never let an unavailable
+    # or slow MongoDB hold the interactive /start response. The menu only needs
+    # fields from this user record; loading the full payment ledger here is not
+    # necessary. Paid operations still validate against their authoritative path.
+    try:
+        await asyncio.wait_for(
+            _refresh_one_user_balance_cache(user_id, refresh_access_state=False),
+            timeout=1.5,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("/start wallet refresh timed out for user %s; using cached state",
+                       user_id)
     users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:
@@ -10449,7 +10456,10 @@ async def _execute_full_cumulative_scan_unlocked(
                     # next batch is reduced without interrupting this one.
                     active_otp_now = bool(
                         user_active_number or any(user_multiple_numbers.values()))
-                    batch_limit = scan_worker_limit
+                    batch_limit = (
+                        min(scan_worker_limit, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
+                        if active_otp_now else scan_worker_limit
+                    )
                     batch = list(itertools.islice(
                         client_items, batch_limit))
                     if not batch:
@@ -11249,30 +11259,28 @@ async def cached_node_health_loop_job(
         return
 
     session = await get_firebase_scan_session()
-    semaphore = asyncio.Semaphore(NODE_HEALTH_CHECK_CONCURRENCY)
+    results = []
 
     async def check_one(entry):
         server, item, url, key = entry
-        async with semaphore:
-            try:
-                latency = await check_device_ping(session, url, key)
-                return server, item, latency
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                return server, item, None
+        try:
+            latency = await check_device_ping(session, url, key)
+            return server, item, latency
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return server, item, None
 
-    # Keep explicit task handles so cancellation during PTB/APScheduler shutdown
-    # cannot leave semaphore waiters alive until the event loop is already closed.
-    check_tasks = [asyncio.create_task(check_one(entry)) for entry in snapshot]
-    try:
-        results = await asyncio.gather(*check_tasks, return_exceptions=False)
-    finally:
-        pending_tasks = [task for task in check_tasks if not task.done()]
-        if pending_tasks:
-            for task in pending_tasks:
-                task.cancel()
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
+    async def collect_health_result(entry):
+        results.append(await check_one(entry))
+
+    # Fixed worker coroutines keep task count O(worker limit), rather than
+    # allocating one waiting task for every cached device on each 10s cycle.
+    await run_bounded_work(
+        snapshot, collect_health_result, NODE_HEALTH_CHECK_CONCURRENCY,
+        on_error=lambda entry, exc: results.append(
+            (entry[0], entry[1], None)),
+    )
     # A broadcast may start while the bounded ping batch is in flight. Do not
     # mutate the cached pool after the pause point; the next health cycle will
     # re-check it after the broadcast has drained.
@@ -23758,13 +23766,14 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await execute_full_cumulative_scan(
             context.bot,
             scan_concurrency=scan_workers,
-            # Re-read every device so number extraction and online state stay
-            # complete across every configured Firebase on every full cycle.
-            skip_existing_devices=False,
+            # Keep root discovery current while reusing cached metadata for
+            # known devices. The separate health loop verifies cached nodes;
+            # full history extraction remains available to manual/full scans.
+            skip_existing_devices=True,
         )
         after_devices = cached_device_identity_snapshot()
         scan_telemetry_status["current_pass"] = (
-            "Automatic full scan complete; existing numbers rechecked against filters")
+            "Automatic discovery complete; cached devices health-checked separately")
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
         added = after_devices - before_devices
         removed = before_devices - after_devices
@@ -23832,17 +23841,18 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
             await execute_full_cumulative_scan(
                 context.application.bot,
                 scan_concurrency=scan_workers,
+                skip_existing_devices=True,
             )
             scan_telemetry_status["current_pass"] = (
-                "Continuous Firebase scan active; next pass starting")
+                "Continuous discovery active; cached nodes use health checks")
             scan_telemetry_status["pass_progress"] = (
                 f"Completed {len(targets)}/{len(targets)} databases; "
                 f"cycle {cycle_number} continuing")
             logger.info(
                 "Continuous Firebase scan cycle %s completed in %.1fs with %s workers",
                 cycle_number, time.monotonic() - cycle_started, scan_workers)
-            # Full discovery reads a large number of Firebase histories. A
-            # cooldown prevents one pass from immediately starting another.
+            # Root snapshots still discover new devices; existing devices do
+            # not trigger another full history inspection every cycle.
             await asyncio.sleep(FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS)
         except asyncio.CancelledError:
             # Fast Scan/Broadcast can intentionally cancel the current

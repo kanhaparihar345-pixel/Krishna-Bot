@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import zipfile
 import resource
+import warnings
 import base64
 import uuid
 import html
@@ -554,6 +555,9 @@ def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
         or str(reason).startswith("custom_app_rule_no_match:")
         or str(reason).startswith("session_expired_before_poll")
         or str(reason).startswith("message_timestamp_predates_session_start")
+        or str(reason).startswith("firebase_source_removed_from_config")
+        or str(reason).startswith("firebase_message_body_empty_or_unsupported")
+        or str(reason).startswith("insufficient_balance_access_locked")
     )
     log_method = logger.info if quiet_reason else logger.warning
     log_method(
@@ -3694,7 +3698,10 @@ def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
         except (ValueError, OverflowError):
             continue
     try:
-        parsed_dt = date_parser.parse(raw, fuzzy=True, dayfirst=True)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r"tzname .* identified but not understood")
+            parsed_dt = date_parser.parse(raw, fuzzy=True, dayfirst=True)
         if parsed_dt.tzinfo is None:
             parsed_dt = parsed_dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
         if not re.search(r"\b(?:19|20)\d{2}\b", raw) and parsed_dt.timestamp() > time.time() + 86400:
@@ -15644,7 +15651,7 @@ async def background_sms_checker(
                                 return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.warning(
+                            logger.info(
                                 "OTP SMS delivered as generic SMS without duplicate charge: user=%s device=%s message=%s reason=number_claimed_in_prior_session",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
@@ -16737,7 +16744,10 @@ def _payment_datetime_ist(value: Any) -> Optional[datetime]:
     except (TypeError, ValueError, OverflowError, OSError):
         pass
     try:
-        parsed = date_parser.parse(str(value), dayfirst=True)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=r"tzname .* identified but not understood")
+            parsed = date_parser.parse(str(value), dayfirst=True)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=ist)
         return parsed.astimezone(ist)

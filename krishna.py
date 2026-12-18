@@ -157,13 +157,13 @@ def _bounded_env_float(name: str, default: float, minimum: float, maximum: float
     return min(maximum, max(minimum, value))
 
 
-MONGO_MAX_POOL_SIZE = _bounded_env_int("MONGO_MAX_POOL_SIZE", 96, 16, 192)
+MONGO_MAX_POOL_SIZE = _bounded_env_int("MONGO_MAX_POOL_SIZE", 48, 16, 192)
 MONGO_MIN_POOL_SIZE = _bounded_env_int(
-    "MONGO_MIN_POOL_SIZE", 0, 0, min(48, MONGO_MAX_POOL_SIZE))
+    "MONGO_MIN_POOL_SIZE", 4, 0, min(48, MONGO_MAX_POOL_SIZE))
 TELEGRAM_BOOTSTRAP_RETRIES = _bounded_env_int(
     "TELEGRAM_BOOTSTRAP_RETRIES", 3, 1, 10)
 TELEGRAM_HTTP_POOL_SIZE = _bounded_env_int(
-    "TELEGRAM_HTTP_POOL_SIZE", 128, 32, 256)
+    "TELEGRAM_HTTP_POOL_SIZE", 64, 32, 256)
 TELEGRAM_HTTP_CONNECT_TIMEOUT = _bounded_env_float(
     "TELEGRAM_HTTP_CONNECT_TIMEOUT", 10.0, 2.0, 30.0)
 TELEGRAM_HTTP_READ_TIMEOUT = _bounded_env_float(
@@ -248,7 +248,7 @@ FIREBASE_SCAN_HTTP_PER_HOST_LIMIT = min(
 )
 FIREBASE_CHECKER_MAX_CONCURRENCY = 25
 BOT_MAX_CONCURRENT_UPDATES = _bounded_env_int(
-    "BOT_MAX_CONCURRENT_UPDATES", 128, 32, 192)
+    "BOT_MAX_CONCURRENT_UPDATES", 64, 32, 192)
 
 FIREBASE_SCAN_TIMEOUTS = (
     0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 2.5,
@@ -668,7 +668,7 @@ async def wait_for_broadcast_send_slot(message_count: int = 1) -> None:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 64, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 32, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(

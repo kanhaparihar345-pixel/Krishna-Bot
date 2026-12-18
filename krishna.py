@@ -308,7 +308,7 @@ OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     # responsive for busy session pools.
     "OTP_POLL_CACHE_TTL_SECONDS", 0.50, 0.0, 60.0)
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = _bounded_env_float(
-    "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 4.0, 1.0, 10.0)
+    "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 6.0, 1.0, 10.0)
 OTP_POLL_MAX_DRAIN_PER_SESSION = 5
 # Poll the complete active-device feed. A fixed recent-window limit can silently
 # drop valid session messages if more SMS arrive than fit inside that window.
@@ -569,7 +569,7 @@ def log_firebase_feed_failure_once(session_key: str) -> None:
     if len(sms_poll_failure_log_last) >= 10_000:
         sms_poll_failure_log_last.clear()
     sms_poll_failure_log_last[session_key] = now
-    logger.error(
+    logger.warning(
         "SMS not notified: session=%s reason=firebase_feed_read_failed "
         "(check otp.poller HTTP error/timeout logs)",
         str(session_key)[:80])
@@ -9540,7 +9540,7 @@ async def fetch_json_async(
 
     def log_poll_failure(reason: str) -> None:
         if source == "otp.poller":
-            logger.error("Firebase SMS feed read failed: %s", reason)
+            logger.debug("Firebase SMS feed read failed: %s", reason)
 
     def record_request_latency() -> None:
         latency_by_source = metrics_telemetry.setdefault(
@@ -11980,6 +11980,13 @@ async def _live_ticker_background_job_impl(
                     except RetryAfter as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         defer_dashboard_edit_after_retry_after(user_id, exc)
+                    except BadRequest as exc:
+                        if "message is not modified" in str(exc).lower():
+                            return
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
+                        logger.warning(
+                            "Live timer dashboard edit failed for user %s (%s: %s)",
+                            user_id, type(exc).__name__, str(exc)[:300])
                     except Exception as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(
@@ -12085,6 +12092,13 @@ async def _live_ticker_background_job_impl(
                     except RetryAfter as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         defer_dashboard_edit_after_retry_after(user_id, exc)
+                    except BadRequest as exc:
+                        if "message is not modified" in str(exc).lower():
+                            return
+                        metrics_telemetry["dashboard_ticker_edit_failures"] += 1
+                        logger.warning(
+                            "Live timer dashboard edit failed for user %s (%s: %s)",
+                            user_id, type(exc).__name__, str(exc)[:300])
                     except Exception as exc:
                         metrics_telemetry["dashboard_ticker_edit_failures"] += 1
                         logger.warning(

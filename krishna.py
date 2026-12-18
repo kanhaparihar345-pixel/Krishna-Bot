@@ -261,20 +261,20 @@ FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
-# Keep background discovery deliberately small. Live OTP reads share the same
-# Firebase projects and should take priority over bulk device-history scans.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(10, _bounded_env_int(
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 10, 1, 24))
+    "FIREBASE_SCAN_WORKER_LIMIT", 20, 1, 32)
+# Bound discovery concurrency so live OTP reads retain headroom on shared
+# Firebase projects, while still allowing the configured scan worker count.
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
+    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 20, 1, 24))
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 20, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 10, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 20, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_FAST_SCAN_WORKER_LIMIT", 10, 1, 10)
+    "FIREBASE_FAST_SCAN_WORKER_LIMIT", 20, 1, 20)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
-    "ZERO_POOL_RESCAN_WORKERS", 10, 1, 10)
+    "ZERO_POOL_RESCAN_WORKERS", 20, 1, 20)
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS = _bounded_env_float(
@@ -9984,7 +9984,7 @@ async def _execute_full_cumulative_scan_unlocked(
 
     session = await get_firebase_scan_session()
     scan_worker_limit = max(
-        1, min(10, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
+        1, min(20, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
     if broadcast_active:
         scan_telemetry_status["is_scanning"] = False
         scan_telemetry_status["current_pass"] = (
@@ -19695,7 +19695,7 @@ async def button_handler(
         )
         await safe_edit_message_html(
             query,
-            "♻️ <b>Full Replacement Firebase scan starting (10 workers max).</b>\n\n"
+            "♻️ <b>Full Replacement Firebase scan starting (20 workers max).</b>\n\n"
             f"{restart_note}\n"
             "Pehle current device pool clear hoga. Uske baad sabhi configured Firebase devices ko fresh scan karke eligible devices dobara add kiye jayenge.",
             InlineKeyboardMarkup([[
@@ -19724,7 +19724,7 @@ async def button_handler(
         )
         await safe_edit_message_html(
             query,
-            "⚡ <b>Fast Firebase scan starting (10 workers max).</b>\n\n"
+            "⚡ <b>Fast Firebase scan starting (20 workers max).</b>\n\n"
             f"📱 Existing cached devices: <code>{active_count}</code>\n"
             f"{restart_note}\n"
             "Health checks are paused for this scan. Any active broadcast is stopped with its checkpoint preserved.",
@@ -23324,7 +23324,7 @@ async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         await execute_full_cumulative_scan(
             context.bot,
-            scan_concurrency=min(10, FIREBASE_STARTUP_SCAN_WORKER_LIMIT),
+            scan_concurrency=min(20, FIREBASE_STARTUP_SCAN_WORKER_LIMIT),
             # Keep startup discovery bounded; live OTP polling should take
             # priority as soon as the bot begins serving users.
             cap_workers_during_otp=False)
@@ -23407,9 +23407,9 @@ def build_automatic_firebase_cycle_report(
 
 
 def adaptive_automatic_scan_workers() -> int:
-    """Return a low-pressure automatic scan limit despite legacy env overrides."""
+    """Keep automatic scans within the configured hard maximum despite overrides."""
     configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
-    return min(10, configured)
+    return min(20, configured)
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -23492,9 +23492,8 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Continuously discover Firebase devices without a fixed scan interval.
 
-    Four workers are used when the host has headroom. Active OTP sessions
-    reduce discovery to one worker so the scan remains live without competing
-    with OTP polling.
+    Active OTP sessions apply the configured overlap cap so bulk scans share
+    Firebase capacity with the live OTP poller.
     """
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     automatic_scan_next_run_at = None
@@ -23569,7 +23568,7 @@ async def resume_interrupted_scan_job(context: ContextTypes.DEFAULT_TYPE) -> Non
         scan_started = True
         await execute_full_cumulative_scan(
             context.application.bot,
-            scan_concurrency=min(10, FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
+            scan_concurrency=min(20, FIREBASE_STARTUP_SCAN_WORKER_LIMIT,
                                  FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
     except (asyncio.CancelledError, GeneratorExit):
         return

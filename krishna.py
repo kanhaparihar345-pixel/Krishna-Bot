@@ -552,6 +552,8 @@ def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
         str(reason).startswith("pre_session_message_matches_existing_baseline")
         or str(reason).startswith("matched_admin_ignored_sms_keyword")
         or str(reason).startswith("custom_app_rule_no_match:")
+        or str(reason).startswith("session_expired_before_poll")
+        or str(reason).startswith("message_timestamp_predates_session_start")
     )
     log_method = logger.info if quiet_reason else logger.warning
     log_method(
@@ -569,7 +571,7 @@ def log_firebase_feed_failure_once(session_key: str) -> None:
     if len(sms_poll_failure_log_last) >= 10_000:
         sms_poll_failure_log_last.clear()
     sms_poll_failure_log_last[session_key] = now
-    logger.warning(
+    logger.debug(
         "SMS not notified: session=%s reason=firebase_feed_read_failed "
         "(check otp.poller HTTP error/timeout logs)",
         str(session_key)[:80])

@@ -301,7 +301,7 @@ FIREBASE_LAST_SEEN_MIN_AGE_MS = 48 * 60 * 60 * 1000
 # Poll only after the previous cycle completes. Keep a short gap between
 # completed cycles while the single-cycle lock prevents overlapping requests.
 OTP_POLL_INTERVAL_SECONDS = _bounded_env_float(
-    "OTP_POLL_INTERVAL_SECONDS", 0.20, 0.05, 60.0)
+    "OTP_POLL_INTERVAL_SECONDS", 0.50, 0.05, 60.0)
 OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
     # Reuse unchanged full Firebase feeds across adjacent poll cycles; half a
     # second cuts redundant history downloads/parsing while keeping OTP checks

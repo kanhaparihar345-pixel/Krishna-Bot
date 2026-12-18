@@ -1470,6 +1470,7 @@ referral_lock = asyncio.Lock()
 verification_lock = asyncio.Lock()
 VERIFICATION_DB_TIMEOUT = 8
 referral_completion_tasks: Dict[int, asyncio.Task] = {}
+wallet_refresh_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
 PAYMENT_SESSION_SECONDS = 300
@@ -6534,6 +6535,33 @@ async def _refresh_one_user_balance_cache(
         return None
 
 
+def schedule_background_wallet_refresh(user_id: int) -> None:
+    """Refresh one user's wallet without delaying an interactive command."""
+    existing = wallet_refresh_tasks.get(user_id)
+    if existing is not None and not existing.done():
+        return
+
+    async def refresh() -> None:
+        try:
+            await asyncio.wait_for(
+                _refresh_one_user_balance_cache(user_id, refresh_access_state=False),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            logger.debug("Background wallet refresh timed out for user %s", user_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background wallet refresh failed for user %s (%s)",
+                         user_id, type(exc).__name__)
+        finally:
+            current = wallet_refresh_tasks.get(user_id)
+            if current is asyncio.current_task():
+                wallet_refresh_tasks.pop(user_id, None)
+
+    wallet_refresh_tasks[user_id] = asyncio.create_task(refresh())
+
+
 async def deduct_user_balance_async(
     user_id: int, cost_override: Optional[int] = None,
     require_sufficient_balance: bool = False,
@@ -8451,18 +8479,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not isinstance(users, dict):
         users = {}
         referral_data["users"] = users
-    # Refresh the user's balance/access snapshot, but never let an unavailable
-    # or slow MongoDB hold the interactive /start response. The menu only needs
-    # fields from this user record; loading the full payment ledger here is not
-    # necessary. Paid operations still validate against their authoritative path.
-    try:
-        await asyncio.wait_for(
-            _refresh_one_user_balance_cache(user_id, refresh_access_state=False),
-            timeout=1.5,
-        )
-    except asyncio.TimeoutError:
-        logger.warning("/start wallet refresh timed out for user %s; using cached state",
-                       user_id)
+    # The menu only needs the cached user record. Refresh the authoritative
+    # wallet snapshot in the background so a slow MongoDB cannot hold /start
+    # or create a timeout-warning burst during a traffic spike. Paid operations
+    # still validate against their authoritative path.
+    schedule_background_wallet_refresh(user_id)
     users = referral_data.setdefault("users", {})
     is_new_user = user_str not in users
     if user_str not in users:

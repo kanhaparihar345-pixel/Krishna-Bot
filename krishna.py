@@ -265,7 +265,9 @@ FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
 # Bound discovery concurrency so live OTP reads retain headroom on shared
 # Firebase projects, while still allowing the configured scan worker count.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 20, 1, 24))
+    # Keep live OTP reads ahead of discovery when sessions are active. The
+    # operator can still raise this through the environment when needed.
+    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 8, 1, 24))
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 20, 1, 32)
@@ -2343,7 +2345,8 @@ RECENT_POOL_CACHE_SECONDS = 0.75
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 18, 2, 48)
+    # Health probes are best-effort and must not compete with live OTP reads.
+    "FIREBASE_HEALTH_CHECK_WORKER_LIMIT", 8, 2, 48)
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}

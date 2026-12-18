@@ -2591,6 +2591,115 @@ async def import_firebase_urls(server_name: str, candidates: List[str],
     return result
 
 
+async def replace_server_firebase_urls(
+    server_name: str, candidates: List[str],
+    invalid_entries: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Replace one server's entire URL list; preserve other servers and roll back failures."""
+    result = {
+        "added": 0, "duplicates": 0, "invalid": len(invalid_entries or []),
+        "invalid_items": list(invalid_entries or []), "removed_urls": 0,
+        "removed_devices": 0, "save_failed": 0, "empty_replacement": False,
+    }
+    async with rescan_lock:
+        async with json_lock:
+            try:
+                authoritative_servers = await db_load_authoritative_doc(
+                    col_servers, "servers_config")
+                authoritative_pool = await db_load_authoritative_doc(
+                    col_servers, "cached_device_pool", allow_missing=True)
+            except Exception as exc:
+                logger.error("Firebase replacement blocked; authoritative read failed (%s)",
+                             type(exc).__name__)
+                result["save_failed"] = 1
+                return result
+            if (not isinstance(authoritative_servers, dict)
+                    or server_name not in authoritative_servers):
+                result["invalid"] += len(candidates)
+                result["invalid_items"].extend(candidates)
+                return result
+
+            original_servers = copy.deepcopy(authoritative_servers)
+            original_pool = copy.deepcopy(
+                authoritative_pool if isinstance(authoritative_pool, dict) else {})
+            other_server_urls = {
+                normalized
+                for other_name, urls in authoritative_servers.items()
+                if str(other_name) != str(server_name)
+                for raw_url in (urls if isinstance(urls, (list, tuple)) else [])
+                if (normalized := normalize_firebase_database_url(raw_url))
+            }
+            replacement_urls = []
+            replacement_seen = set()
+            for raw_url in candidates:
+                normalized = normalize_firebase_database_url(raw_url)
+                if not normalized:
+                    result["invalid"] += 1
+                    result["invalid_items"].append(raw_url)
+                elif normalized in set(blocked_firebase_urls):
+                    result["invalid"] += 1
+                    result["invalid_items"].append(f"{raw_url} (blocked Firebase)")
+                elif normalized in other_server_urls:
+                    result["duplicates"] += 1
+                elif normalized in replacement_seen:
+                    result["duplicates"] += 1
+                else:
+                    replacement_seen.add(normalized)
+                    replacement_urls.append(normalized)
+
+            if not replacement_urls:
+                result["empty_replacement"] = True
+                return result
+
+            old_urls = {
+                normalized
+                for raw_url in authoritative_servers.get(server_name, [])
+                if (normalized := normalize_firebase_database_url(raw_url))
+            }
+            result["removed_urls"] = len(old_urls - replacement_seen)
+            result["added"] = len(replacement_urls)
+            replacement_set = set(replacement_urls)
+            updated_servers = copy.deepcopy(authoritative_servers)
+            updated_servers[server_name] = replacement_urls
+            updated_pool = copy.deepcopy(original_pool)
+            kept_nodes = []
+            server_cached_nodes = updated_pool.get(server_name, [])
+            for item in (server_cached_nodes
+                         if isinstance(server_cached_nodes, list) else []):
+                if (isinstance(item, dict)
+                        and normalize_firebase_database_url(item.get("url"))
+                        not in replacement_set):
+                    result["removed_devices"] += 1
+                else:
+                    kept_nodes.append(item)
+            updated_pool[server_name] = kept_nodes
+
+            servers_data.clear()
+            servers_data.update(updated_servers)
+            cached_servers_pool.clear()
+            cached_servers_pool.update(updated_pool)
+            config_saved = await db_save_doc(
+                col_servers, "servers_config", updated_servers)
+            cache_saved = config_saved and await db_save_doc(
+                col_servers, "cached_device_pool", updated_pool)
+            if not config_saved or not cache_saved:
+                servers_data.clear()
+                servers_data.update(original_servers)
+                cached_servers_pool.clear()
+                cached_servers_pool.update(original_pool)
+                await asyncio.gather(
+                    db_save_doc(col_servers, "servers_config", original_servers),
+                    db_save_doc(col_servers, "cached_device_pool", original_pool),
+                    return_exceptions=True,
+                )
+                result["save_failed"] = 1
+                result["added"] = 0
+                result["removed_urls"] = 0
+                result["removed_devices"] = 0
+                return result
+    return result
+
+
 def configured_firebase_servers_for_url(raw_url: Any) -> List[str]:
     """Return every configured server containing the same canonical Firebase URL."""
     normalized = normalize_firebase_database_url(raw_url)
@@ -2755,8 +2864,9 @@ def _firebase_device_status_value(dev_val: Any) -> Any:
     if not isinstance(dev_val, dict):
         return None
     for field in ("status", "online", "isOnline", "connected", "active", "state"):
-        if field in dev_val:
-            return dev_val.get(field)
+        value = dev_val.get(field)
+        if value not in (None, ""):
+            return value
     return None
 
 
@@ -2772,22 +2882,10 @@ def _firebase_device_ping_value(dev_val: Any) -> Any:
 
 def classify_firebase_device_for_cleanup(dev_val: Any, now_ms: Optional[float] = None) -> str:
     """Return online/offline/unknown; unknown devices prevent automatic removal."""
-    if not isinstance(dev_val, dict) or _firebase_device_status_value(dev_val) is None:
-        return "unknown"
-    status_val = _firebase_device_status_value(dev_val)
-    if is_firebase_device_active(status_val):
-        raw_ping = _firebase_device_ping_value(dev_val)
-        if raw_ping in (None, "", 0, "0"):
-            return "online"
-        ping_ms = _parse_firebase_ping_ms(raw_ping)
-        if ping_ms is None:
-            return "unknown"
-        current_ms = now_ms if now_ms is not None else time.time() * 1000
-        return "online" if current_ms - ping_ms < 300000 else "offline"
-    if status_val is False or (isinstance(status_val, (int, float)) and status_val == 0):
-        return "offline"
-    if isinstance(status_val, str) and status_val.strip().casefold() in {
-            "false", "0", "inactive", "offline", "disconnected", "stopped", "down"}:
+    ping_state = classify_firebase_ping_snapshot(dev_val, now_ms=now_ms)
+    if ping_state is True:
+        return "online"
+    if ping_state is False:
         return "offline"
     return "unknown"
 
@@ -8181,8 +8279,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Correct Manual Payment Date")), callback_data="admin_fix_leaderboard_date")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
@@ -8539,7 +8637,7 @@ async def firebasestatus_command(
         f"📦 <b>{fancy('Pool snapshot')}</b>\n"
         f"   Firebase DBs <code>{total_configured_dbs}</code>   │   Nodes <code>{total_pool_nodes}</code>   │   Numbers <code>{total_recent_numbers}</code>\n\n"
         f"🚀 <b>{fancy('Runtime controls')}</b>\n"
-        f"   Scan workers <code>{scan_telemetry_status.get('active_scan_workers', 0)}</code>   │   Auto <code>{FIREBASE_AUTO_SCAN_MAX_CONCURRENCY}</code>   │   HTTP protected\n"
+        f"   Scan workers active/configured <code>{scan_telemetry_status.get('active_scan_workers', 0)}/{FIREBASE_AUTO_SCAN_MAX_CONCURRENCY}</code>   │   Device inspection cap <code>{FIREBASE_PING_SCAN_WORKER_LIMIT}</code>   │   HTTP protected\n"
         f"   🩺 Health checks: {health_status}\n"
         f"   📲 Live OTP sessions: <code>{active_otp_sessions}</code>\n\n"
         f"🌐 <b>{fancy('Network telemetry')}</b>\n"
@@ -8554,8 +8652,8 @@ async def firebasestatus_command(
     try:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+            [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
         ])
@@ -9265,9 +9363,9 @@ async def perform_deep_firebase_scan() -> str:
         f"🌐 <b>Configured Firebase Databases:</b> <code>{total_dbs}</code>\n"
         f"⚠️ <b>Firebase database reads failed in latest scan:</b> <code>{failed_database_scans}</code>\n"
         f"📡 <b>Root snapshots succeeded:</b> <code>{root_snapshots_succeeded}/{root_snapshots_total}</code>\n"
-        f"❔ <b>Unknown-status devices in current Firebase snapshots:</b> <code>{unknown_snapshot_devices}</code>\n"
-        f"📱 <b>Known devices ping-checked in latest completed scan:</b> <code>{total_devices}</code>\n"
-        f"🟢 <b>Online:</b> <code>{active_devices}</code>\n"
+        f"❔ <b>Snapshot rows with unknown status/heartbeat (separate snapshot metric):</b> <code>{unknown_snapshot_devices}</code>\n"
+        f"📱 <b>Unique devices assessed in latest scan:</b> <code>{total_devices}</code>\n"
+        f"🟢 <b>Online (explicit active status or fresh heartbeat):</b> <code>{active_devices}</code>\n"
         f"⚫ <b>Offline:</b> <code>{offline_devices}</code>\n"
         f"❔ <b>Ping Inconclusive:</b> <code>{unknown_devices + status_gap}</code>\n"
         f"📊 <b>Device status total (online + offline + inconclusive):</b> <code>{active_devices + offline_devices + unknown_devices + status_gap}</code>\n\n"
@@ -9293,8 +9391,11 @@ async def perform_deep_firebase_scan() -> str:
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
         f"stale at inspection: <code>{int(stats.get('stale_at_inspection', 0) or 0)}</code>\n"
         f"📵 <b>Online but Number Not Extracted:</b> <code>{no_number}</code>\n\n"
-        f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle scan; "
-        f"{int(scan_telemetry_status.get('active_scan_workers', 0) or 0)} workers; one report per cycle</code>\n"
+        f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle; "
+        f"{int(scan_telemetry_status.get('active_scan_workers', 0) or 0)}/"
+        f"{FIREBASE_AUTO_SCAN_MAX_CONCURRENCY} scan workers active/configured; "
+        f"per-device inspection cap {FIREBASE_PING_SCAN_WORKER_LIMIT}; "
+        f"{FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS:g}s cycle cooldown</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -9564,29 +9665,41 @@ def is_firebase_device_active(status: Any) -> bool:
     if status is True or status == 1:
         return True
     if isinstance(status, str):
-        return status.strip().lower() in {"true", "1", "active", "online", "typing"}
+        return status.strip().lower() in {
+            "true", "1", "active", "online", "typing", "connected", "running", "up"
+        }
     return False
 
 
-def classify_firebase_ping_snapshot(device_data: Any) -> Optional[bool]:
+def classify_firebase_ping_snapshot(
+    device_data: Any, now_ms: Optional[float] = None,
+) -> Optional[bool]:
     """Classify a fresh device row from clients.json: online, offline, or unknown."""
     if not isinstance(device_data, dict):
-        return False
-    status_val = device_data.get("status")
+        return None
+    status_val = _firebase_device_status_value(device_data)
     status_text = str(status_val).strip().lower() if status_val is not None else ""
-    if status_text in {"false", "0", "inactive", "offline", "disconnected", "stopped", "down"}:
+    if (status_val is False
+            or (isinstance(status_val, (int, float)) and status_val == 0)
+            or status_text in {
+                "false", "0", "inactive", "offline", "disconnected", "stopped", "down"
+            }):
         return False
 
-    raw_ping_time = device_data.get("pingTime") or device_data.get("timestamp")
+    raw_ping_time = _firebase_device_ping_value(device_data)
     ping_time_ms = _parse_firebase_ping_ms(raw_ping_time)
     if raw_ping_time not in (None, "", 0, "0") and ping_time_ms is None:
         return None
     if ping_time_ms is not None and ping_time_ms > 0:
-        if time.time() * 1000 - ping_time_ms >= 300000:
+        current_ms = now_ms if now_ms is not None else time.time() * 1000
+        if current_ms - ping_time_ms >= 300000:
             return False
-    if not status_text and ping_time_ms is None:
+        return True
+    if is_firebase_device_active(status_val):
+        return True
+    if ping_time_ms is None:
         return None
-    return True
+    return None
 
 
 async def check_device_ping(
@@ -9695,9 +9808,9 @@ async def inspect_firebase_for_node(
             "_scan_online": online, "_scan_reason": reason,
             "_scan_ping_probe_unavailable": ping_probe_unavailable,
         }
-    status_val = dev_val.get("status")
+    status_val = _firebase_device_status_value(dev_val)
     is_status_true = is_firebase_device_active(status_val)
-    raw_ping_time = dev_val.get("pingTime") or dev_val.get("timestamp")
+    raw_ping_time = _firebase_device_ping_value(dev_val)
     ping_time_ms = _parse_firebase_ping_ms(raw_ping_time)
 
     is_online = False
@@ -11339,8 +11452,8 @@ async def run_manual_scan_and_report(
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (30 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (50 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
     try:
@@ -13977,6 +14090,45 @@ async def handle_incoming_text_or_file(
                 else:
                     await update.message.reply_text("Server save nahi hua; MongoDB connection dobara check karein.")
                 user_search_state[user_id] = None
+                return
+            elif state and state.startswith("waiting_db_replace_server_"):
+                if not is_admin(user_id):
+                    user_search_state[user_id] = None
+                    await update.message.reply_text("❌ Admin-only action.")
+                    return
+                srv_name = state.removeprefix("waiting_db_replace_server_")
+                raw_import_text = update.message.text or ""
+                candidates = extract_firebase_url_candidates(raw_import_text)
+                invalid_lines = [
+                    line.strip() for line in raw_import_text.splitlines()
+                    if line.strip() and not line.strip().startswith(("#", "//"))
+                    and not extract_firebase_url_candidates(line.strip())
+                ]
+                import_result = await replace_server_firebase_urls(
+                    srv_name, candidates, invalid_lines)
+                if import_result["save_failed"]:
+                    await update.message.reply_text(
+                        "❌ Replace save nahi hua; purani URL list restore rakhi hai. Baad mein retry karein.")
+                    return
+                if import_result["empty_replacement"]:
+                    await update.message.reply_text(
+                        "⚠️ Koi valid, unique Firebase URL nahi mila—purani list unchanged hai.\n"
+                        "Valid root URLs dobara bhejein ya Cancel dabayein.")
+                    return
+                user_search_state[user_id] = None
+                await update.message.reply_text(
+                    f"✅ <b>{html.escape(srv_name)} Firebase URLs replace ho gaye</b>\n"
+                    f"🆕 New URLs set: <b>{import_result['added']}</b>\n"
+                    f"🗑 Old URLs removed: <b>{import_result['removed_urls']}</b>\n"
+                    f"📱 Old cached devices cleared: <b>{import_result['removed_devices']}</b>\n"
+                    f"↪️ Duplicate ignored: <b>{import_result['duplicates']}</b>\n"
+                    f"⚠️ Invalid/blocked: <b>{import_result['invalid']}</b>\n\n"
+                    f"{format_invalid_import_entries(import_result['invalid_items'])}\n\n"
+                    "Doosre servers unchanged rahe. Naye URLs ko scan karne ke liye Scan Devices Now dabayein.",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")),
+                                             callback_data="admin_scan_devices")]]))
                 return
             elif state and state.startswith("waiting_db_for_server_"):
                 srv_name = state.replace("waiting_db_for_server_", "")
@@ -22418,6 +22570,7 @@ async def button_handler(
             srv_text += f"🔹 <b>{srv_name}</b> (<code>{len(urls)} URLs</code>)\n"
             keyboard.append([
                 InlineKeyboardButton(btn_fancy(f"➕ Add URL · {srv_name}"), callback_data=f"add_db_to_{srv_name}"),
+                InlineKeyboardButton(btn_fancy(f"🔁 Replace URLs · {srv_name}"), callback_data=f"replace_db_server_{srv_name}"),
                 InlineKeyboardButton(
                     btn_fancy("📄 Upload .txt"),
                     callback_data=f"upload_db_txt_{server_index}_{hashlib.sha256(srv_name.encode()).hexdigest()[:8]}",
@@ -22486,6 +22639,23 @@ async def button_handler(
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")]]
         await safe_edit_message_html(query, f"Kripya {srv_name} ke liye Firebase URL(s) bhejein:", InlineKeyboardMarkup(keyboard))
 
+    elif data.startswith("replace_db_server_"):
+        if not is_admin(user_id):
+            return
+        srv_name = data.removeprefix("replace_db_server_")
+        if srv_name not in servers_data:
+            await safe_query_answer(query, "Server nahi mila; Manage Servers refresh karein.", show_alert=True)
+            return
+        user_search_state[user_id] = f"waiting_db_replace_server_{srv_name}"
+        keyboard = [[InlineKeyboardButton(
+            btn_fancy(title_case("Cancel")), callback_data="admin_manage_servers")]]
+        await safe_edit_message_html(
+            query,
+            f"🔁 <b>{html.escape(srv_name)} Firebase list replace karein</b>\n\n"
+            "Naye Firebase root URLs bhejein—har line par ek. Submit ki gayi valid, unique URLs is server ki poori current list ki jagah le lengi.\n"
+            "⚠️ Dusre servers ki list nahi badlegi. Purane URLs ke cached devices hata jayenge. Agar koi valid URL nahi mila, purani list unchanged rahegi.",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+
     elif data.startswith("del_srv_"):
         if not is_admin(user_id):
             return
@@ -22546,6 +22716,7 @@ async def button_handler(
                 srv_text += f"🔹 <b>{s_name}</b> (<code>{len(urls)} URLs</code>)\n"
                 keyboard.append([
                     InlineKeyboardButton(btn_fancy(f"➕ Add URL · {s_name}"), callback_data=f"add_db_to_{s_name}"),
+                    InlineKeyboardButton(btn_fancy(f"🔁 Replace URLs · {s_name}"), callback_data=f"replace_db_server_{s_name}"),
                     InlineKeyboardButton(
                         btn_fancy("📄 Upload .txt"),
                         callback_data=f"upload_db_txt_{server_index}_{hashlib.sha256(s_name.encode()).hexdigest()[:8]}",

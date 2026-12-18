@@ -11121,6 +11121,11 @@ async def cached_node_health_loop_job(
     if (application_stopping or fast_scan_active or is_service_paused()
             or broadcast_active):
         return
+    configured_targets = set(configured_firebase_scan_targets())
+    if not configured_targets:
+        # The cached pool can outlive server configuration changes. Never let
+        # the periodic health job keep probing those removed Firebase URLs.
+        return
     await refresh_number_watch_requests(context.bot)
     # Keep health checks active during ordinary live discovery. The pool lock
     # below serializes cache mutations, so confirmed-down devices are removed
@@ -11131,8 +11136,11 @@ async def cached_node_health_loop_job(
             if not isinstance(pool, list):
                 continue
             for item in pool:
-                if isinstance(item, dict) and item.get("url") and item.get("key"):
-                    snapshot.append((str(server), item, str(item["url"]), str(item["key"])))
+                if not isinstance(item, dict) or not item.get("url") or not item.get("key"):
+                    continue
+                url = str(item["url"]).strip().rstrip("/")
+                if (str(server), url) in configured_targets:
+                    snapshot.append((str(server), item, url, str(item["key"])))
     if not snapshot:
         return
 
@@ -15136,6 +15144,9 @@ async def background_sms_checker(
         return
     async with sms_checker_lock:
         current_time = time.time()
+        configured_urls = {
+            url for _server, url in configured_firebase_scan_targets()
+        }
         metrics_telemetry["sms_poller_last_cycle_started_at"] = time.strftime(
             "%Y-%m-%d %H:%M:%S", time.localtime())
         session = await get_http_session()
@@ -15189,6 +15200,31 @@ async def background_sms_checker(
             if not url:
                 log_sms_skip_once(
                     session_log_key, "feed", "missing_firebase_database_url")
+                return
+            normalized_url = str(url).strip().rstrip("/")
+            if normalized_url not in configured_urls:
+                # Session objects retain a copy of their selected URL. Config
+                # removal must also stop polling that now-unconfigured source.
+                remaining = [
+                    item for item in user_multiple_numbers.get(user_id, [])
+                    if isinstance(item, dict)
+                    and str(item.get("url", "")).strip().rstrip("/") in configured_urls
+                ]
+                if remaining:
+                    user_multiple_numbers[user_id] = remaining
+                    user_active_number[user_id] = remaining[0]
+                    user_active_server_name[user_id] = str(
+                        remaining[0].get("server", user_active_server_name.get(
+                            user_id, "Server 1")))
+                else:
+                    user_active_number.pop(user_id, None)
+                    user_multiple_numbers.pop(user_id, None)
+                    user_active_index.pop(user_id, None)
+                    user_session_expiry.pop(user_id, None)
+                    user_active_server_name.pop(user_id, None)
+                    user_custom_app_session.pop(user_id, None)
+                log_sms_skip_once(
+                    session_log_key, "feed", "firebase_source_removed_from_config")
                 return
 
             feed_url = (

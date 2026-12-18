@@ -541,14 +541,20 @@ def log_error_metric(err_msg: str) -> None:
 
 
 def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
-    """Print one actionable reason for each session/message skip, not every poll."""
+    """Log one skip reason without treating expected filters as warnings."""
     log_key = (str(cache_key), str(message_key), str(reason))
     if log_key in sms_skip_log_seen:
         return
     if len(sms_skip_log_seen) >= 10_000:
         sms_skip_log_seen.clear()
     sms_skip_log_seen.add(log_key)
-    logger.warning(
+    quiet_reason = (
+        str(reason).startswith("pre_session_message_matches_existing_baseline")
+        or str(reason).startswith("matched_admin_ignored_sms_keyword")
+        or str(reason).startswith("custom_app_rule_no_match:")
+    )
+    log_method = logger.info if quiet_reason else logger.warning
+    log_method(
         "SMS not notified: session=%s message=%s reason=%s",
         str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
 
@@ -12101,6 +12107,23 @@ async def live_ticker_background_job(
         await _live_ticker_background_job_impl(context, only_user_id=only_user_id)
 
 
+async def scheduled_live_ticker_job(
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Run the global ticker and schedule its next tick after it completes."""
+    try:
+        await live_ticker_background_job(context)
+    finally:
+        if not application_stopping and context.job_queue:
+            context.job_queue.run_once(
+                scheduled_live_ticker_job,
+                when=DASHBOARD_TICKER_INTERVAL_SECONDS,
+                name="live_ticker_background_job",
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 60},
+            )
+
+
 def schedule_user_dashboard_refresh(
     context: ContextTypes.DEFAULT_TYPE, user_id: int,
 ) -> None:
@@ -18474,7 +18497,7 @@ async def _automatic_deposit_payment_poll_job(
         logger.debug("AutoPay status poll failed for %s (%s)", request_id, type(exc).__name__)
 
 
-async def deposit_countdown_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _deposit_countdown_job_impl(context: ContextTypes.DEFAULT_TYPE) -> None:
     request_id = context.job.data
     info = deposit_requests.get(request_id)
     if not info or info.get("status") != "pending":
@@ -18539,6 +18562,31 @@ async def deposit_countdown_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             logger.debug(f"Deposit countdown edit: {exc}")
     except Exception as exc:
         logger.debug(f"Deposit countdown update failed: {exc}")
+
+
+async def deposit_countdown_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Update one payment timer, then schedule the next tick after completion.
+
+    A repeating APScheduler job can overlap when Telegram edit latency exceeds
+    its interval. Self-rescheduling keeps one countdown serialized and avoids
+    max_instances warnings and duplicate edits.
+    """
+    request_id = str(context.job.data or "")
+    try:
+        await _deposit_countdown_job_impl(context)
+    finally:
+        info = deposit_requests.get(request_id)
+        if (not application_stopping and isinstance(info, dict)
+                and info.get("status") == "pending"
+                and context.job_queue):
+            context.job_queue.run_once(
+                deposit_countdown_job,
+                when=10.0,
+                data=request_id,
+                name=f"deposit_countdown_{request_id}",
+                job_kwargs={"max_instances": 1, "coalesce": True,
+                            "misfire_grace_time": 30},
+            )
 
 
 async def process_custom_deposit_amount(
@@ -18675,11 +18723,11 @@ async def send_manual_deposit_prompt(
             pass
         await update.effective_message.reply_text(fancy("❌ Manual payment request save nahi hua. Dobara try karein."))
         return False
-    context.job_queue.run_repeating(
-        deposit_countdown_job, interval=10.0, first=1.0,
+    context.job_queue.run_once(
+        deposit_countdown_job, when=1.0,
         data=request_id, name=f"deposit_countdown_{request_id}",
         job_kwargs={"max_instances": 1, "coalesce": True,
-                    "misfire_grace_time": 20},
+                    "misfire_grace_time": 30},
     )
     return True
 
@@ -18812,8 +18860,8 @@ async def send_deposit_qr_prompt(
             fancy("❌ Payment session database mein save nahi hua. Balance safe rakhne ke liye QR session rok diya gaya hai. Dobara try karein.")
         )
         return False
-    context.job_queue.run_repeating(
-        deposit_countdown_job, interval=10.0, first=1.0,
+    context.job_queue.run_once(
+        deposit_countdown_job, when=1.0,
         data=request_id, name=f"deposit_countdown_{request_id}",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
     )
@@ -24120,10 +24168,9 @@ async def post_init(application: ApplicationBuilder) -> None:
     # Arm the two session-critical loops independently of bootstrap scans and
     # maintenance jobs: active sessions continue to count down and poll their
     # own saved Firebase URL/key even while the device pool is being scanned.
-    job_queue.run_repeating(
-        live_ticker_background_job,
-        interval=DASHBOARD_TICKER_INTERVAL_SECONDS,
-        first=DASHBOARD_TICKER_INTERVAL_SECONDS,
+    job_queue.run_once(
+        scheduled_live_ticker_job,
+        when=DASHBOARD_TICKER_INTERVAL_SECONDS,
         name="live_ticker_background_job",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 60},

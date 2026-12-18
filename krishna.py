@@ -23953,6 +23953,7 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             BotCommand("exportfirebase", "Export Firebase URLs per server (Admin)"),
             BotCommand("bal", "Check your balance & refs"),
             BotCommand("ping", "Check bot latency and uptime"),
+            BotCommand("history", "View latest SMS history for a number (Owner)"),
             BotCommand("status", "View system diagnostics (Admin)"),
             BotCommand("check", "Explain number extraction reason (Admin)"),
             BotCommand("check_firebase", "Check Firebase database (Admin)"),

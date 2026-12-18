@@ -9452,6 +9452,16 @@ async def decode_firebase_json_response(
     return data
 
 
+def is_firebase_database_deactivated(payload: Any) -> bool:
+    """Match Firebase's explicit database-deactivated error, not generic errors."""
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return (isinstance(error, str)
+            and "firebase database" in error.casefold()
+            and "has been deactivated" in error.casefold())
+
+
 async def fetch_json_async(
     session: aiohttp.ClientSession, url: str, timeout: float = 1.5,
     retries: int = 0, return_details: bool = False, source: str = "other",
@@ -10232,6 +10242,7 @@ async def _execute_full_cumulative_scan_unlocked(
             devices_status = None
             failure_reason = None
             snapshot_source = "clients"
+            deactivated_status = None
 
             # One full clients.json response can be large. The former code
             # launched ten concurrent copies per URL and retained all ten
@@ -10249,23 +10260,30 @@ async def _execute_full_cumulative_scan_unlocked(
                     if resp.status == 200:
                         clients_data = await decode_firebase_json_response(
                             resp, "scan.clients")
-                        elapsed = time.monotonic() - scan_started
-                        fastest_p_idx = next(
-                            (idx for idx, threshold in enumerate(timeouts)
-                             if elapsed <= threshold),
-                            len(timeouts) - 1,
-                        )
-                        if isinstance(clients_data, dict):
-                            is_empty = False
-                            snapshot_ok = True
-                            if clients_data:
-                                valid_clients = clients_data
-                        elif clients_data is None:
-                            # Firebase RTDB returns JSON null for a valid but
-                            # empty/missing node; that is not an HTTP failure.
-                            snapshot_ok = True
+                        if is_firebase_database_deactivated(clients_data):
+                            deactivated_status = {
+                                "reason": "firebase_database_explicitly_deactivated",
+                                "root": "clients",
+                            }
+                            failure_reason = "database_deactivated"
                         else:
-                            failure_reason = "clients_json_not_object"
+                            elapsed = time.monotonic() - scan_started
+                            fastest_p_idx = next(
+                                (idx for idx, threshold in enumerate(timeouts)
+                                 if elapsed <= threshold),
+                                len(timeouts) - 1,
+                            )
+                            if isinstance(clients_data, dict):
+                                is_empty = False
+                                snapshot_ok = True
+                                if clients_data:
+                                    valid_clients = clients_data
+                            elif clients_data is None:
+                                # Firebase RTDB returns JSON null for a valid but
+                                # empty/missing node; that is not an HTTP failure.
+                                snapshot_ok = True
+                            else:
+                                failure_reason = "clients_json_not_object"
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
@@ -10287,7 +10305,7 @@ async def _execute_full_cumulative_scan_unlocked(
                 if len(latency_samples) > 200:
                     del latency_samples[:-200]
 
-            if not valid_clients:
+            if not deactivated_status and not valid_clients:
                 res_dev = await fetch_json(
                     session, f"{url_clean}/devices.json",
                     timeout_sec=int(FIREBASE_CLIENTS_REQUEST_TIMEOUT),
@@ -10295,7 +10313,13 @@ async def _execute_full_cumulative_scan_unlocked(
                 devices_status = res_dev.get("status")
                 if res_dev.get("success"):
                     d = res_dev.get("data")
-                    if isinstance(d, dict):
+                    if is_firebase_database_deactivated(d):
+                        deactivated_status = {
+                            "reason": "firebase_database_explicitly_deactivated",
+                            "root": "devices",
+                        }
+                        failure_reason = "database_deactivated"
+                    elif isinstance(d, dict):
                         snapshot_ok = True
                         if d:
                             is_empty = False
@@ -10309,6 +10333,14 @@ async def _execute_full_cumulative_scan_unlocked(
                     elif d is None:
                         # As with /clients.json, an empty RTDB node is valid.
                         snapshot_ok = True
+
+            if deactivated_status:
+                return (
+                    url_clean, found_nodes_with_phase, False,
+                    {"clients_status": clients_status,
+                     "devices_status": devices_status},
+                    {"outcome": "deactivated", **deactivated_status},
+                )
 
             if clients_status in (404, 410) and devices_status in (404, 410):
                 return (
@@ -10442,6 +10474,7 @@ async def _execute_full_cumulative_scan_unlocked(
     new_fresh_pool: Dict[str, List[Dict[str, Any]]] = {}
     successful_urls_by_server: Dict[str, set] = {}
     deactivated_firebase_report: List[Dict[str, Any]] = []
+    deactivated_urls_by_server: Dict[str, set[str]] = {}
     processed_urls = 0
     processed_scan_nodes = 0
 
@@ -10548,6 +10581,9 @@ async def _execute_full_cumulative_scan_unlocked(
                         "url": url_clean,
                         **deactivated_status,
                     })
+                    if deactivated_status.get("reason") == "firebase_database_explicitly_deactivated":
+                        deactivated_urls_by_server.setdefault(str(srv_name), set()).add(
+                            str(url_clean).rstrip("/"))
                 if snapshot_ok:
                     successful_urls.add(url_clean)
                 for p_idx, node in found_nodes:
@@ -10727,9 +10763,9 @@ async def _execute_full_cumulative_scan_unlocked(
             raise
 
     any_snapshot_succeeded = any(successful_urls_by_server.values())
-    # Scan outcomes are informational only: empty, failed, and deactivated
-    # URLs remain configured, and their existing cached devices are retained.
-    update_pool = any_snapshot_succeeded
+    # Empty/failed roots are retained; an explicit deactivation response is
+    # authoritative and removes only that root and its dependent devices.
+    update_pool = any_snapshot_succeeded or any(deactivated_urls_by_server.values())
     cleanup_failed = False
 
     # A cancelled scan never reaches this commit block. Successful discovery
@@ -10759,16 +10795,32 @@ async def _execute_full_cumulative_scan_unlocked(
                 for server, pool in authoritative_pool.items()
                 if str(server) in configured_server_names
             }
+            # Explicit Firebase deactivation is authoritative: remove those
+            # roots and every cached device from them even if other scans fail.
+            for server, urls in deactivated_urls_by_server.items():
+                if server in updated_servers:
+                    updated_servers[server] = [
+                        raw_url for raw_url in updated_servers[server]
+                        if str(raw_url).strip().rstrip("/") not in urls
+                    ]
+                updated_pool[server] = [
+                    item for item in updated_pool.get(server, [])
+                    if not isinstance(item, dict)
+                    or str(item.get("url", "")).strip().rstrip("/") not in urls
+                ]
             if update_pool:
                 for server in set(updated_pool) | set(new_fresh_pool):
                     if str(server) not in configured_server_names:
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
+                    deactivated_urls = deactivated_urls_by_server.get(str(server), set())
                     by_identity = {}
                     for item in updated_pool.get(server, []):
                         if not isinstance(item, dict):
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
+                        if item_url in deactivated_urls:
+                            continue
                         identity = (item_url, str(item.get("key", "")))
                         cached_latency = cached_ping_results.get(identity)
                         if cached_latency is not None and cached_latency != float("inf"):
@@ -10798,7 +10850,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         if is_blocked_phone_number(item.get("sim")):
                             continue
                         url = str(item.get("url", "")).rstrip("/")
-                        if url not in successful_urls:
+                        if url not in successful_urls or url in deactivated_urls:
                             continue
                         # Freshness was checked when the database's node result
                         # was processed. Do not re-check against the end of a
@@ -10825,10 +10877,42 @@ async def _execute_full_cumulative_scan_unlocked(
                 servers_data.update(updated_servers)
                 cached_servers_pool.clear()
                 cached_servers_pool.update(updated_pool)
+                removed_urls = {
+                    url for urls in deactivated_urls_by_server.values()
+                    for url in urls
+                }
+                if removed_urls:
+                    recent_pool_cache.clear()
+                    for user_id in set(user_active_number) | set(user_multiple_numbers):
+                        active = user_active_number.get(user_id)
+                        multiple = user_multiple_numbers.get(user_id, [])
+                        kept = [
+                            item for item in multiple
+                            if isinstance(item, dict)
+                            and str(item.get("url", "")).strip().rstrip("/") not in removed_urls
+                        ]
+                        if kept:
+                            user_multiple_numbers[user_id] = kept
+                        else:
+                            user_multiple_numbers.pop(user_id, None)
+                        if (isinstance(active, dict)
+                                and str(active.get("url", "")).strip().rstrip("/") in removed_urls):
+                            if kept:
+                                user_active_number[user_id] = kept[0]
+                                user_active_server_name[user_id] = str(kept[0].get(
+                                    "server", user_active_server_name.get(user_id, "Server 1")))
+                            else:
+                                user_active_number.pop(user_id, None)
+                                user_active_index.pop(user_id, None)
+                                user_session_expiry.pop(user_id, None)
+                                user_active_server_name.pop(user_id, None)
+                                user_custom_app_session.pop(user_id, None)
                 if update_pool:
                     cached_device_pool_initialized = True
                     node_failure_counts.clear()
             else:
+                if deactivated_urls_by_server:
+                    cleanup_failed = True
                 if not application_stopping:
                     rollback_results = await asyncio.gather(
                         db_save_doc(col_servers, "servers_config", original_servers),
@@ -10839,7 +10923,11 @@ async def _execute_full_cumulative_scan_unlocked(
                         logger.error("Firebase scan cleanup persistence rollback failed")
 
     scan_telemetry_status["deactivated_firebase_detected"] = deactivated_firebase_report
-    scan_telemetry_status["deactivated_firebase_urls"] = []
+    scan_telemetry_status["deactivated_firebase_urls"] = [
+        {"server": server, "url": url}
+        for server, urls in deactivated_urls_by_server.items()
+        for url in sorted(urls)
+    ]
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = cleanup_failed
 
     if any_snapshot_succeeded:

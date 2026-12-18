@@ -486,7 +486,9 @@ logging.getLogger("telegram.ext._jobqueue").setLevel(logging.CRITICAL)
 app_start_time = time.time()
 metrics_telemetry = {
     "total_callbacks_handled": 0,
+    # Count exhausted requests separately from intermediate retry attempts.
     "http_failures": 0,
+    "http_retry_attempts": 0,
     "http_failure_reasons": {},
     "http_failure_sources": {},
     "http_requests_by_source": {},
@@ -9091,12 +9093,15 @@ async def status_command(
         f"🔎 <b>Active OTP poll targets / dashboards:</b> <code>{active_poll_targets} / {len(user_active_dashboard_msg)}</code>\n"
         f"🧵 <b>Bounded workers:</b> <code>OTP {metrics_telemetry['sms_poller_active_workers']}/{SMS_POLL_MAX_CONCURRENCY}; "
         f"ticker {metrics_telemetry['dashboard_ticker_active_workers']}/{DASHBOARD_TICKER_MAX_CONCURRENCY}; "
-        f"updates {BOT_MAX_CONCURRENT_UPDATES}; scan HTTP protected per host</code>; "
+        f"scan {scan_telemetry_status.get('active_scan_workers', 0)}/{adaptive_automatic_scan_workers()}; "
+        f"health {NODE_HEALTH_CHECK_CONCURRENCY}; ping/device {FIREBASE_PING_SCAN_WORKER_LIMIT}; "
+        f"updates {BOT_MAX_CONCURRENT_UPDATES}; HTTP {FIREBASE_SCAN_HTTP_LIMIT}/{FIREBASE_SCAN_HTTP_PER_HOST_LIMIT} per-host</code>; "
         f"last poll sessions: <code>{metrics_telemetry['sms_poller_last_session_count']}</code>; "
         f"poll-cycle p95: <code>{recent_p95_text('sms_poller_cycle_ms')}</code>; "
         f"skipped cycles: <code>{metrics_telemetry['sms_poller_skipped_cycles']}</code>\n"
         f"🔄 <b>Callbacks Handled:</b> <code>{metrics_telemetry['total_callbacks_handled']}</code>\n"
-        f"⚠️ <b>Firebase failed attempts since start (retries included):</b> <code>{metrics_telemetry['http_failures']}</code>\n"
+        f"⚠️ <b>Firebase terminal failures since start:</b> <code>{metrics_telemetry['http_failures']}</code> "
+        f"(internal retries: <code>{metrics_telemetry.get('http_retry_attempts', 0)}</code>)\n"
         f"   <b>Reasons:</b> <code>{failure_summary}</code>\n"
         f"   <b>Sources:</b> <code>{http_source_summary}</code>\n"
         f"📦 <b>Message reads:</b> <code>{metrics_telemetry['cache_hits']} cache hits / {metrics_telemetry['cache_misses']} new fetches / {metrics_telemetry['cache_inflight_joins']} in-flight joins / {metrics_telemetry['sms_poller_snapshot_reuses']} same-cycle reuses</code>\n"
@@ -9416,14 +9421,21 @@ async def perform_deep_firebase_scan() -> str:
         f"📵 <b>Online but Number Not Extracted:</b> <code>{no_number}</code>\n\n"
         f"🟢 <b>Discovery Mode:</b> <code>continuous full-cycle; "
         f"{int(scan_telemetry_status.get('active_scan_workers', 0) or 0)}/"
-        f"{FIREBASE_AUTO_SCAN_MAX_CONCURRENCY} scan workers active/configured; "
+        f"{adaptive_automatic_scan_workers()} effective scan workers (configured max {FIREBASE_AUTO_SCAN_MAX_CONCURRENCY}); "
         f"per-device inspection cap {FIREBASE_PING_SCAN_WORKER_LIMIT}; "
         f"{FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS:g}s cycle cooldown</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
 
+def _record_http_retry(source: str = "other") -> None:
+    """Record an internal retry without presenting it as a new failure."""
+    metrics_telemetry["http_retry_attempts"] = (
+        metrics_telemetry.get("http_retry_attempts", 0) + 1)
+
+
 def _record_http_failure(reason: str, source: str = "other") -> None:
+    """Record one exhausted request, never an intermediate retry."""
     metrics_telemetry["http_failures"] += 1
     reasons = metrics_telemetry.setdefault("http_failure_reasons", {})
     reasons[reason] = reasons.get(reason, 0) + 1
@@ -9527,7 +9539,10 @@ async def fetch_json_async(
                 if retryable:
                     reason = ("HTTP 5xx" if resp.status >= 500 else
                               f"HTTP {resp.status}")
-                    _record_http_failure(reason, source)
+                    if attempt + 1 < attempts:
+                        _record_http_retry(source)
+                    else:
+                        _record_http_failure(reason, source)
                 elif return_details:
                     record_request_latency()
                     return {"success": False, "data": None, "status": resp.status,
@@ -9538,31 +9553,46 @@ async def fetch_json_async(
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError as exc:
-            _record_http_failure("timeout", source)
+            if attempt + 1 < attempts:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("timeout", source)
             log_poll_failure(f"request timed out after {timeout}s ({type(exc).__name__})")
             retryable = True
             last_status = None
             last_transient_failure = True
         except aiohttp.ContentTypeError as exc:
-            _record_http_failure("invalid JSON/content type", source)
+            if attempt + 1 < attempts:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("invalid JSON/content type", source)
             log_poll_failure(f"invalid response content type ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
         except aiohttp.ClientError as exc:
-            _record_http_failure("HTTP client/connection error", source)
+            if attempt + 1 < attempts:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("HTTP client/connection error", source)
             log_poll_failure(f"HTTP connection error ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            _record_http_failure("invalid JSON/content", source)
+            if attempt + 1 < attempts:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("invalid JSON/content", source)
             log_poll_failure(f"invalid JSON response ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
             last_transient_failure = True
         except Exception as exc:
-            _record_http_failure("other exception", source)
+            if attempt + 1 < attempts:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("other exception", source)
             log_poll_failure(f"unexpected exception ({type(exc).__name__}: {str(exc)[:180]})")
             retryable = True
             last_status = None
@@ -9790,8 +9820,12 @@ async def fetch_json(session: aiohttp.ClientSession, url: str,
                     return {"success": False, "data": None, "restricted": True,
                             "status": r.status}
                 elif r.status in (408, 425, 429) or r.status >= 500:
-                    _record_http_failure(
-                        "HTTP 5xx" if r.status >= 500 else f"HTTP {r.status}", source)
+                    reason = ("HTTP 5xx" if r.status >= 500
+                              else f"HTTP {r.status}")
+                    if attempt == 0:
+                        _record_http_retry(source)
+                    else:
+                        _record_http_failure(reason, source)
                     if attempt == 0:
                         await asyncio.sleep(0.2 if r.status == 429 else 0.1)
                         continue
@@ -9799,7 +9833,10 @@ async def fetch_json(session: aiohttp.ClientSession, url: str,
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
-            _record_http_failure("timeout", source)
+            if attempt == 0:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("timeout", source)
             last_status = None
             try:
                 await asyncio.sleep(0.1)
@@ -9807,7 +9844,10 @@ async def fetch_json(session: aiohttp.ClientSession, url: str,
                 raise
             continue
         except aiohttp.ClientError:
-            _record_http_failure("HTTP client/connection error", source)
+            if attempt == 0:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("HTTP client/connection error", source)
             last_status = None
             try:
                 await asyncio.sleep(0.1)
@@ -9815,7 +9855,10 @@ async def fetch_json(session: aiohttp.ClientSession, url: str,
                 raise
             continue
         except Exception:
-            _record_http_failure("other exception", source)
+            if attempt == 0:
+                _record_http_retry(source)
+            else:
+                _record_http_failure("other exception", source)
             last_status = None
             await asyncio.sleep(0.1)
             continue

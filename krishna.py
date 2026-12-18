@@ -23728,7 +23728,7 @@ def build_automatic_firebase_cycle_report(
 def adaptive_automatic_scan_workers() -> int:
     """Keep automatic scans within the configured hard maximum despite overrides."""
     configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
-    return min(20, configured)
+    return min(15, configured)
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:

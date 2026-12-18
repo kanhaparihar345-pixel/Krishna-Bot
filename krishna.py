@@ -5607,6 +5607,20 @@ async def schedule_referral_after_verification(
             await asyncio.sleep(0.25 * (attempt + 1))
 
 
+async def complete_verification_referral_background(
+    user_id: int, user: Dict[str, Any],
+) -> None:
+    """Complete referral work without holding the Mini App HTTP response."""
+    try:
+        await schedule_referral_after_verification(user_id, user)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "Background referral completion failed after verification for user %s",
+            user_id)
+
+
 def enqueue_referral_completion(
     bot: Any, user_id: int, user_first_name: str,
     user_username: Optional[str] = None,
@@ -5688,10 +5702,12 @@ async def verification_api(request):
                 users[str(uid)] = current
                 asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
 
-        # Reward completion is deliberately outside verification_lock: MongoDB
-        # can be slow, and one user's referral must not serialize other users'
-        # verification requests. It is idempotent and awaited before success.
-        await schedule_referral_after_verification(uid, user)
+        # Referral lookup/grant can involve several MongoDB operations and
+        # retries. Return verification immediately; the idempotent completion
+        # continues in the background so slow MongoDB cannot hit the web timeout.
+        create_background_task(
+            request.app, complete_verification_referral_background(
+                uid, user), name=f"verified-referral-{uid}")
         asyncio.create_task(send_verification_result_message(uid, True))
         if already_verified:
             return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})

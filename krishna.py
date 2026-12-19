@@ -277,7 +277,7 @@ FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 20, 1, 20)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
-    "ZERO_POOL_RESCAN_WORKERS", 20, 1, 20)
+    "ZERO_POOL_RESCAN_WORKERS", 25, 1, 25)
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS = _bounded_env_float(
@@ -8344,7 +8344,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
         [InlineKeyboardButton(btn_fancy(title_case("Remove Firebase URL")), callback_data="admin_remove_firebase")],
@@ -8717,7 +8717,7 @@ async def firebasestatus_command(
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
+            [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
         ])
@@ -10212,7 +10212,7 @@ async def _execute_full_cumulative_scan_unlocked(
 
     session = await get_firebase_scan_session()
     scan_worker_limit = max(
-        1, min(20, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
+        1, min(25, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
     if broadcast_active:
         scan_telemetry_status["is_scanning"] = False
         scan_telemetry_status["current_pass"] = (
@@ -11655,7 +11655,7 @@ async def run_manual_scan_and_report(
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (20 Workers)")), callback_data="admin_zero_pool_rescan")],
+        [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
     try:
@@ -11801,18 +11801,21 @@ async def run_zero_pool_rescan_and_report(
     bot: Any, chat_id: int, message_id: int,
     skip_existing_devices: bool = False,
 ) -> None:
-    """Run a complete bounded scan with the same safe merge behavior as auto scan.
+    """Clear the current pool, then rebuild it through the normal full scan path.
 
-    Keep the current pool during discovery so a transient Firebase timeout or
-    partial scan cannot turn a healthy existing pool into a much smaller one.
-    Successful databases are fully re-inspected and the health checker removes
-    confirmed-down devices independently.
+    This is intentionally different from a regular safe-merge scan: the
+    persisted and in-memory device pools are emptied first, then every
+    configured Firebase root is re-inspected with the bounded 20-worker scan.
+    Active OTP identities are still carried through the scan so live sessions
+    are not interrupted while the replacement pool is rebuilt.
     """
     global manual_scan_pending, zero_pool_rescan_active
     zero_pool_rescan_active = True
     begin_access_time_pause("zero_scan")
     try:
         await stop_active_broadcast_for_fast_scan()
+        if not await clear_cached_device_pool_for_rescan():
+            raise RuntimeError("Could not clear the existing device pool before replacement scan")
         await run_manual_scan_and_report(
             bot, chat_id, message_id,
             report_label="Full replacement",
@@ -20136,7 +20139,7 @@ async def button_handler(
         )
         await safe_edit_message_html(
             query,
-            "♻️ <b>Full Replacement Firebase scan starting (20 workers max).</b>\n\n"
+            "♻️ <b>Full Replacement Firebase scan starting (25 workers max).</b>\n\n"
             f"{restart_note}\n"
             "Pehle current device pool clear hoga. Uske baad sabhi configured Firebase devices ko fresh scan karke eligible devices dobara add kiye jayenge.",
             InlineKeyboardMarkup([[

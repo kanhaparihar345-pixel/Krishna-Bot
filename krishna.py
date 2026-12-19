@@ -20473,7 +20473,7 @@ async def button_handler(
 
         if not server_pool:
             try:
-                await safe_query_answer(query, "No active devices cached. Admin can start a scan from Admin Panel.", show_alert=True)
+                await safe_query_answer(query, "Thoda wait karein, devices add ho rahe hain. Agar aapne access time liya hai, to scan ke dauran aapka time freeze rahega—tension na lein.", show_alert=True)
             except Exception:
                 pass
             return
@@ -23410,7 +23410,7 @@ async def button_handler(
         server_pool = recent_otp_device_pool(srv_name)
         if not server_pool:
             try:
-                await safe_query_answer(query, "No active devices cached. Admin can start a scan from Admin Panel.", show_alert=True)
+                await safe_query_answer(query, "Thoda wait karein, devices add ho rahe hain. Agar aapne access time liya hai, to scan ke dauran aapka time freeze rahega—tension na lein.", show_alert=True)
             except Exception:
                 pass
             return

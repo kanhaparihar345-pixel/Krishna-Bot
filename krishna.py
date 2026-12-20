@@ -551,18 +551,9 @@ def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
     if len(sms_skip_log_seen) >= 10_000:
         sms_skip_log_seen.clear()
     sms_skip_log_seen.add(log_key)
-    quiet_reason = (
-        str(reason).startswith("pre_session_message_matches_existing_baseline")
-        or str(reason).startswith("matched_admin_ignored_sms_keyword")
-        or str(reason).startswith("custom_app_rule_no_match:")
-        or str(reason).startswith("session_expired_before_poll")
-        or str(reason).startswith("message_timestamp_predates_session_start")
-        or str(reason).startswith("firebase_source_removed_from_config")
-        or str(reason).startswith("firebase_message_body_empty_or_unsupported")
-        or str(reason).startswith("insufficient_balance_access_locked")
-    )
-    log_method = logger.info if quiet_reason else logger.warning
-    log_method(
+    # Skips are operationally important when a message is visible in Firebase
+    # but no OTP DM arrives; log a concise reason without recording its body/code.
+    logger.warning(
         "SMS not notified: session=%s message=%s reason=%s",
         str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
 
@@ -577,7 +568,7 @@ def log_firebase_feed_failure_once(session_key: str) -> None:
     if len(sms_poll_failure_log_last) >= 10_000:
         sms_poll_failure_log_last.clear()
     sms_poll_failure_log_last[session_key] = now
-    logger.debug(
+    logger.warning(
         "SMS not notified: session=%s reason=firebase_feed_read_failed "
         "(check otp.poller HTTP error/timeout logs)",
         str(session_key)[:80])
@@ -9602,10 +9593,12 @@ async def fetch_json_async(
                     else:
                         _record_http_failure(reason, source)
                 elif return_details:
+                    _record_http_failure(f"HTTP {resp.status}", source)
                     record_request_latency()
                     return {"success": False, "data": None, "status": resp.status,
                             "transient_failure": False}
                 else:
+                    _record_http_failure(f"HTTP {resp.status}", source)
                     record_request_latency()
                     return None
         except asyncio.CancelledError:
@@ -9757,7 +9750,9 @@ def build_otp_poll_feed_url(base_url: str, device_key: str, cache_key: str) -> s
     if cursor_key:
         # startAt is inclusive: the current cursor row is needed to preserve the
         # existing dedupe/fingerprint logic; only subsequent keys are unprocessed.
-        query["startAt"] = cursor_key
+        # Firebase REST expects string bounds as JSON-quoted values. Without
+        # quotes it rejects the query (HTTP 400) and the feed looks empty.
+        query["startAt"] = json.dumps(cursor_key, ensure_ascii=False)
     else:
         # Initial/baseline-recovery read only. After the cursor is seeded, each
         # live poll remains incremental and cannot grow with the full SMS history.
@@ -15633,9 +15628,8 @@ async def background_sms_checker(
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
                             last_seen_msg_id[cache_key] = latest_token
-                            logger.info(
-                                "Non-OTP SMS skipped for user %s/device %s/message %s",
-                                user_id, str(num_key)[:32], str(latest_key)[:32])
+                            log_sms_skip_once(
+                                cache_key, latest_key, "message_has_no_recognized_otp")
                             return
 
                         # First OTP delivery is allowed only when the session has
@@ -15808,7 +15802,13 @@ async def background_sms_checker(
                             "OTP detected; starting DM/alert delivery for user %s/device %s/message %s",
                             user_id, str(num_key)[:32], str(latest_key)[:32])
                         if is_blocked_phone_number(active_obj.get("sim")):
+                            log_sms_skip_once(
+                                cache_key, latest_key,
+                                "phone_number_blocked_by_admin_before_delivery")
                             return
+                        logger.warning(
+                            "OTP detected; attempting user DM for session=%s message=%s",
+                            str(cache_key)[:80], str(latest_key)[:80])
                         delivered = await deliver_otp_notifications(
                             context, context.bot, user_id, ALERT_GROUP_USERNAME,
                             alert_text_priv, alert_text_group, btn_markup,

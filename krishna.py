@@ -262,7 +262,7 @@ FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
+    "FIREBASE_SCAN_WORKER_LIMIT", 2, 1, 32)
 # Bound discovery concurrency so live OTP reads retain headroom on shared
 # Firebase projects, while still allowing the configured scan worker count.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
@@ -271,11 +271,11 @@ FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
     "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24))
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
+    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 2, 1, 32)
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 10, 1, 32)
+    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 2, 1, 32)
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_FAST_SCAN_WORKER_LIMIT", 10, 1, 20)
+    "FIREBASE_FAST_SCAN_WORKER_LIMIT", 2, 1, 20)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
     "ZERO_POOL_RESCAN_WORKERS", 25, 1, 25)
 # Kept for compatibility; continuous discovery does not wait on this timer.

@@ -311,8 +311,10 @@ OTP_POLL_CACHE_TTL_SECONDS = _bounded_env_float(
 OTP_POLL_REQUEST_TIMEOUT_SECONDS = _bounded_env_float(
     "OTP_POLL_REQUEST_TIMEOUT_SECONDS", 6.0, 1.0, 10.0)
 OTP_POLL_MAX_DRAIN_PER_SESSION = 5
-# Poll the complete active-device feed. A fixed recent-window limit can silently
-# drop valid session messages if more SMS arrive than fit inside that window.
+# Used only when a session has no cursor yet; established sessions request from
+# their last-seen Firebase key so old history is not downloaded each poll.
+OTP_POLL_INITIAL_MESSAGE_LIMIT = _bounded_env_int(
+    "OTP_POLL_INITIAL_MESSAGE_LIMIT", 200, 50, 1000)
 
 scan_telemetry_status = {
     "deep_stats": {
@@ -9747,8 +9749,26 @@ async def fetch_firebase_messages(
             firebase_message_inflight.pop(url, None)
 
 
+def build_otp_poll_feed_url(base_url: str, device_key: str, cache_key: str) -> str:
+    """Fetch only rows at/after this session cursor, not the device's full history."""
+    cursor_token = str(last_seen_msg_id.get(cache_key, "") or "")
+    cursor_key = cursor_token.partition(":")[0] if cursor_token else ""
+    query = {"orderBy": '"$key"'}
+    if cursor_key:
+        # startAt is inclusive: the current cursor row is needed to preserve the
+        # existing dedupe/fingerprint logic; only subsequent keys are unprocessed.
+        query["startAt"] = cursor_key
+    else:
+        # Initial/baseline-recovery read only. After the cursor is seeded, each
+        # live poll remains incremental and cannot grow with the full SMS history.
+        query["limitToLast"] = OTP_POLL_INITIAL_MESSAGE_LIMIT
+    return (
+        f"{str(base_url).rstrip('/')}/messages/"
+        f"{quote(str(device_key), safe='')}.json?{urlencode(query)}")
+
+
 async def fetch_poll_cycle_message_snapshot(session, target_url, cycle_tasks):
-    """Fetch the full active-device feed once per poll cycle to avoid missed SMS."""
+    """Share one incremental Firebase message snapshot per feed/cursor per cycle."""
     poll_url = target_url
     task = cycle_tasks.get(poll_url)
     if task is None:
@@ -15472,10 +15492,8 @@ async def background_sms_checker(
                     session_log_key, "feed", "firebase_source_removed_from_config")
                 return
 
-            feed_url = (
-                f"{str(url).rstrip('/')}/messages/"
-                f"{quote(str(num_key), safe='')}.json"
-            )
+            cache_key = f"{user_id}_{num_key}"
+            feed_url = build_otp_poll_feed_url(url, str(num_key), cache_key)
             msgs = await fetch_poll_cycle_message_snapshot(
                 session, feed_url, poll_cycle_feed_tasks)
             if msgs is None:
@@ -15497,7 +15515,6 @@ async def background_sms_checker(
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")
                 return
-            cache_key = f"{user_id}_{num_key}"
             pending_sms = next_pending_session_message(
                 msgs, cache_key, prepared_cache=poll_cycle_candidate_cache)
             if pending_sms:

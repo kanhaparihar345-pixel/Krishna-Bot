@@ -3728,6 +3728,8 @@ def firebase_push_key_timestamp_ms(key: Any) -> Optional[float]:
     if len(text) != 20 or not text.startswith("-"):
         return None
     push_chars = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+    if any(char not in push_chars for char in text):
+        return None
     timestamp = 0
     try:
         for char in text[:8]:
@@ -3735,6 +3737,21 @@ def firebase_push_key_timestamp_ms(key: Any) -> Optional[float]:
         return float(timestamp)
     except ValueError:
         return None
+
+
+def advance_otp_poll_cursor(cache_key: str, message_key: Any,
+                            message_token: str) -> bool:
+    """Advance only across chronological Firebase push IDs, never synthetic keys."""
+    key = str(message_key or "")
+    if firebase_push_key_timestamp_ms(key) is None:
+        return False
+    current_token = str(last_seen_msg_id.get(cache_key, "") or "")
+    current_key = current_token.partition(":")[0]
+    if (firebase_push_key_timestamp_ms(current_key) is not None
+            and key <= current_key):
+        return False
+    last_seen_msg_id[cache_key] = message_token
+    return True
 
 
 def order_firebase_messages_latest_first(messages: Any) -> List[Dict[str, Any]]:
@@ -3879,10 +3896,12 @@ def session_baseline_cursor(messages: Any, session_started_ms: Optional[float]) 
     """Seed before the latest SMS that arrived during session setup."""
     if isinstance(messages, dict):
         entries = [(str(key), value) for key, value in messages.items()
-                   if isinstance(value, dict)]
+                   if isinstance(value, dict)
+                   and firebase_push_key_timestamp_ms(key) is not None]
     elif isinstance(messages, list):
         entries = [(str(index), value) for index, value in enumerate(messages)
-                   if isinstance(value, dict)]
+                   if isinstance(value, dict)
+                   and firebase_push_key_timestamp_ms(index) is not None]
     else:
         entries = []
     if not entries:
@@ -9759,13 +9778,20 @@ def build_otp_poll_feed_url(base_url: str, device_key: str, cache_key: str) -> s
     cursor_token = str(last_seen_msg_id.get(cache_key, "") or "")
     cursor_key = cursor_token.partition(":")[0] if cursor_token else ""
     query = {"orderBy": '"$key"'}
-    if cursor_key:
+    if cursor_key and firebase_push_key_timestamp_ms(cursor_key) is not None:
         # startAt is inclusive: the current cursor row is needed to preserve the
         # existing dedupe/fingerprint logic; only subsequent keys are unprocessed.
         # Firebase REST expects string bounds as JSON-quoted values. Without
         # quotes it rejects the query (HTTP 400) and the feed looks empty.
         query["startAt"] = json.dumps(cursor_key, ensure_ascii=False)
     else:
+        # A legacy/synthetic cursor (for example a fixed `zzzz_*` system row)
+        # sorts after future Firebase push IDs and would silently hide new SMS.
+        if cursor_key:
+            logger.warning(
+                "OTP poll cursor reset: session=%s reason=non_firebase_push_key cursor=%s",
+                str(cache_key)[:80], str(cursor_key)[:80])
+            last_seen_msg_id[cache_key] = ""
         # Initial/baseline-recovery read only. After the cursor is seeded, each
         # live poll remains incremental and cannot grow with the full SMS history.
         query["limitToLast"] = OTP_POLL_INITIAL_MESSAGE_LIMIT
@@ -15576,7 +15602,7 @@ async def background_sms_checker(
                                 # the generic OTP parser.
                                 otp_processed_message_keys.setdefault(cache_key, set()).add(
                                     latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
+                                advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                                 log_sms_skip_once(
                                     cache_key, latest_key,
                                     f"custom_app_rule_no_match:{custom_app_name}")
@@ -15590,7 +15616,7 @@ async def background_sms_checker(
                         if is_sms_keyword_ignored(text_body):
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
+                            advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                             log_sms_skip_once(
                                 cache_key, latest_key,
                                 "matched_admin_ignored_sms_keyword")
@@ -15628,7 +15654,7 @@ async def background_sms_checker(
                                     return
                                 otp_processed_message_keys.setdefault(cache_key, set()).add(
                                     latest_token)
-                                last_seen_msg_id[cache_key] = latest_token
+                                advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                                 logger.info(
                                     "Custom App keyword SMS notified without OTP/claim for user %s/device %s/message %s",
                                     user_id, str(num_key)[:32], str(latest_key)[:32])
@@ -15639,7 +15665,7 @@ async def background_sms_checker(
                             # exception above. Advance the cursor for ordinary SMS.
                             otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
+                            advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                             log_sms_skip_once(
                                 cache_key, latest_key, "message_has_no_recognized_otp")
                             return
@@ -15664,7 +15690,7 @@ async def background_sms_checker(
                                         "Could not send access lock for user %s (%s)",
                                         user_id, type(lock_exc).__name__)
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
+                            advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                             log_sms_skip_once(
                                 cache_key, latest_key, "insufficient_balance_access_locked")
                             return
@@ -15693,7 +15719,7 @@ async def background_sms_checker(
                                     user_id, str(num_key)[:32], str(latest_key)[:32])
                                 return
                             otp_processed_message_keys.setdefault(cache_key, set()).add(latest_token)
-                            last_seen_msg_id[cache_key] = latest_token
+                            advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                             logger.info(
                                 "OTP SMS delivered as generic SMS without duplicate charge: user=%s device=%s message=%s reason=number_claimed_in_prior_session",
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
@@ -15894,7 +15920,7 @@ async def background_sms_checker(
                         )
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
-                        last_seen_msg_id[cache_key] = latest_token
+                        advance_otp_poll_cursor(cache_key, latest_key, latest_token)
                         user_otps_count[user_id] = user_otps_count.get(user_id, 0) + 1
                         create_background_task(
                             context,

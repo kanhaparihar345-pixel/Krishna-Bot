@@ -544,7 +544,7 @@ def log_error_metric(err_msg: str) -> None:
 
 
 def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
-    """Log one skip reason without treating expected filters as warnings."""
+    """Log one warning per skipped message/reason without exposing SMS content."""
     log_key = (str(cache_key), str(message_key), str(reason))
     if log_key in sms_skip_log_seen:
         return
@@ -558,8 +558,10 @@ def log_sms_skip_once(cache_key: str, message_key: str, reason: str) -> None:
         str(cache_key)[:80], str(message_key)[:80], str(reason)[:240])
 
 
-def log_firebase_feed_failure_once(session_key: str) -> None:
-    """Log a transient feed failure at most once per session cooldown."""
+def log_firebase_feed_failure_once(
+    session_key: str, reason: str = "firebase_feed_read_failed"
+) -> None:
+    """Log a feed failure at most once per session/source cooldown."""
     now = time.monotonic()
     previous = sms_poll_failure_log_last.get(session_key)
     if (previous is not None
@@ -568,10 +570,8 @@ def log_firebase_feed_failure_once(session_key: str) -> None:
     if len(sms_poll_failure_log_last) >= 10_000:
         sms_poll_failure_log_last.clear()
     sms_poll_failure_log_last[session_key] = now
-    logger.warning(
-        "SMS not notified: session=%s reason=firebase_feed_read_failed "
-        "(check otp.poller HTTP error/timeout logs)",
-        str(session_key)[:80])
+    logger.warning("SMS not notified: session=%s reason=%s",
+                   str(session_key)[:80], str(reason)[:120])
 
 
 async def event_loop_lag_probe_job(context: Any) -> None:
@@ -9592,13 +9592,25 @@ async def fetch_json_async(
                         _record_http_retry(source)
                     else:
                         _record_http_failure(reason, source)
+                        if source == "otp.poller":
+                            log_firebase_feed_failure_once(
+                                f"{source}:http:{resp.status}",
+                                f"firebase_http_status_{resp.status}")
                 elif return_details:
                     _record_http_failure(f"HTTP {resp.status}", source)
+                    if source == "otp.poller":
+                        log_firebase_feed_failure_once(
+                            f"{source}:http:{resp.status}",
+                            f"firebase_http_status_{resp.status}")
                     record_request_latency()
                     return {"success": False, "data": None, "status": resp.status,
                             "transient_failure": False}
                 else:
                     _record_http_failure(f"HTTP {resp.status}", source)
+                    if source == "otp.poller":
+                        log_firebase_feed_failure_once(
+                            f"{source}:http:{resp.status}",
+                            f"firebase_http_status_{resp.status}")
                     record_request_latency()
                     return None
         except asyncio.CancelledError:

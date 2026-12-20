@@ -4148,45 +4148,62 @@ async def _send_otp_destination(
 
 
 async def deliver_otp_notifications(
-    bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
+    context: Any, bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
     group_text: str, reply_markup: Any, delivery_key: str,
 ) -> bool:
+    """Confirm the user DM on the poll path; send the slower alert independently."""
     state = otp_notification_delivery_state.setdefault(
         delivery_key, {"dm": False, "alert": False})
-    pending = []
     if not state.get("dm", False):
-        pending.append(("user DM", "dm", _send_otp_destination(
-            bot, user_id, private_text)))
+        result = await _send_otp_destination(bot, user_id, private_text)
+        if isinstance(result, BaseException):
+            log_error_metric(
+                f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
+            logger.warning(
+                "OTP user DM delivery failed for user %s/message %s (%s)",
+                user_id, delivery_key.rsplit(":", 1)[-1][:32],
+                type(result).__name__)
+            return False
+        state["dm"] = True
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
+
     if not state.get("alert", False):
-        pending.append(("alert channel", "alert", _send_otp_destination(
-            bot, alert_chat_id, group_text, reply_markup,
-            semaphore=otp_alert_send_semaphore)))
+        async def send_alert_in_background() -> None:
+            try:
+                # A channel hiccup must never block the user's OTP or poll cycle.
+                for attempt in range(3):
+                    try:
+                        alert_result = await _send_otp_destination(
+                            bot, alert_chat_id, group_text, reply_markup,
+                            semaphore=otp_alert_send_semaphore)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        alert_result = exc
+                    if not isinstance(alert_result, BaseException):
+                        state["alert"] = True
+                        logger.info(
+                            "OTP alert delivered for user %s/message %s",
+                            user_id, delivery_key.rsplit(":", 1)[-1][:32])
+                        return
+                    log_error_metric(
+                        f"OTP alert delivery failed ({type(alert_result).__name__}: {str(alert_result)[:240]})")
+                    logger.warning(
+                        "OTP alert delivery attempt %s/3 failed for user %s/message %s (%s)",
+                        attempt + 1, user_id,
+                        delivery_key.rsplit(":", 1)[-1][:32],
+                        type(alert_result).__name__)
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (attempt + 1))
+            finally:
+                otp_notification_delivery_state.pop(delivery_key, None)
 
-    # Send both destinations concurrently. Each destination remains awaited and
-    # idempotently tracked, but a slow alert request no longer delays the DM.
-    if pending:
-        results = await asyncio.gather(
-            *(entry[2] for entry in pending), return_exceptions=True)
-        for (label, destination, _), result in zip(pending, results):
-            if isinstance(result, BaseException):
-                log_error_metric(
-                    f"OTP {label} delivery failed ({type(result).__name__}: {str(result)[:240]})")
-                logger.warning(
-                    "OTP %s delivery failed for user %s/message %s (%s)",
-                    label, user_id, delivery_key.rsplit(":", 1)[-1][:32],
-                    type(result).__name__)
-                continue
-            state[destination] = True
-            if destination == "dm" and isinstance(result, int):
-                user_sent_msg_ids.setdefault(user_id, []).append(result)
+        create_background_task(
+            context, send_alert_in_background(), name="otp-alert-delivery")
 
-    # Advance the Firebase cursor only after both the user's DM and the alert
-    # channel have been confirmed. A failed channel is retried without sending
-    # the already-confirmed destination again.
-    complete = bool(state.get("dm") and state.get("alert"))
-    if complete:
-        otp_notification_delivery_state.pop(delivery_key, None)
-    return complete
+    # User DM is the critical delivery commitment; alert retries run separately.
+    return True
 
 
 async def deliver_session_sms_notification(
@@ -4273,7 +4290,7 @@ async def deliver_session_sms_notification(
             return True
         return False
     return await deliver_otp_notifications(
-        context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
+        context, context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
         keyboard, delivery_key)
 
 
@@ -15776,7 +15793,7 @@ async def background_sms_checker(
                         if is_blocked_phone_number(active_obj.get("sim")):
                             return
                         delivered = await deliver_otp_notifications(
-                            context.bot, user_id, ALERT_GROUP_USERNAME,
+                            context, context.bot, user_id, ALERT_GROUP_USERNAME,
                             alert_text_priv, alert_text_group, btn_markup,
                             delivery_key)
                         if not delivered:

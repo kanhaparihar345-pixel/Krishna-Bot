@@ -23651,23 +23651,41 @@ async def button_handler(
         # poll, while the same per-number fingerprint state prevents duplicates.
         await background_sms_checker(context, only_user_id=user_id)
         session = await get_http_session()
+        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 100})
         history_feed_url = (
             f"{str(url).rstrip('/')}/messages/"
-            f"{quote(str(num_key), safe='')}.json"
+            f"{quote(str(num_key), safe='')}.json?{history_query}"
         )
-        msgs = await fetch_json_async(
-            session, history_feed_url, timeout=0.8,
-            source="user.sms_history")
+        history_result = await fetch_json_async(
+            session, history_feed_url, timeout=4.0, retries=1,
+            return_details=True, source="user.sms_history")
+        if not history_result.get("success"):
+            log_error_metric(
+                "User SMS history feed read failed "
+                f"(HTTP {history_result.get('status') or 'timeout/connection error'})")
+            await safe_query_answer(
+                query, fancy(title_case(
+                    "history temporarily unavailable; please retry in a few seconds")),
+                show_alert=True)
+            return
+        msgs = history_result.get("data")
+        all_msgs = ([m for m in msgs.values() if isinstance(m, dict)]
+                    if isinstance(msgs, dict)
+                    else [m for m in msgs if isinstance(m, dict)]
+                    if isinstance(msgs, list) else [])
+        # This is an SMS history view, so show the latest messages even when a
+        # provider uses an OTP format the generic OTP parser does not recognize.
+        if any(_parse_sms_timestamp_ms(
+                m.get("dateTime") or m.get("date") or m.get("timestamp")) is not None
+               for m in all_msgs):
+            all_msgs.sort(
+                key=lambda m: _parse_sms_timestamp_ms(
+                    m.get("dateTime") or m.get("date") or m.get("timestamp")) or -1,
+                reverse=True)
+        else:
+            all_msgs.reverse()
+        msgs_list = all_msgs[:6]
         if isinstance(msgs, (dict, list)) or active_obj:
-            all_msgs = ([m for m in msgs.values() if isinstance(m, dict)]
-                        if isinstance(msgs, dict)
-                        else [m for m in msgs if isinstance(m, dict)]
-                        if isinstance(msgs, list) else [])
-            valid_msgs = [
-                m for m in all_msgs
-                if message_has_otp_code(m.get("message", m.get("text", "")))
-            ]
-            msgs_list = valid_msgs[-6:]
             sim_clean = exact_source_clean_number(active_obj.get('sim', 'N/A')) or active_obj.get('sim', 'N/A')
             history = (
                 f"┌──────────────────────┐\n"
@@ -23677,8 +23695,9 @@ async def button_handler(
                 f"📊 <code>{len(msgs_list)}</code> messages\n\n"
             )
             for idx_m, m in enumerate(msgs_list, 1):
-                dt_str = m.get('dateTime', m.get('date', 'N/A'))
-                msg_body = m.get('message', m.get('text', 'N/A'))
+                dt_str = (m.get('dateTime') or m.get('date')
+                          or m.get('timestamp') or 'N/A')
+                msg_body = firebase_message_text(m) or 'N/A'
                 history += (f"🟢 Msg #{idx_m} — ⏰ <code>{html.escape(str(dt_str))}</code>\n"
                             f"💬 <code>{html.escape(str(msg_body))}</code>\n\n")
 
@@ -24676,8 +24695,18 @@ async def owner_number_history_command(
             f"{str(matching_node['url']).rstrip('/')}/messages/"
             f"{quote(str(matching_node['key']), safe='')}.json?{history_query}"
         )
-        messages = await fetch_json_async(
-            session, feed_url, timeout=4.0, source="owner.number_history")
+        history_result = await fetch_json_async(
+            session, feed_url, timeout=4.0, retries=1, return_details=True,
+            source="owner.number_history")
+        if not history_result.get("success"):
+            log_error_metric(
+                "Owner SMS history feed read failed "
+                f"(HTTP {history_result.get('status') or 'timeout/connection error'})")
+            await status_message.edit_text(
+                "Firebase message history is temporarily unavailable; "
+                "this is a read failure, not an empty history. Please retry shortly.")
+            return
+        messages = history_result.get("data")
     except Exception as exc:
         logger.warning("Owner /history feed read failed (%s)", type(exc).__name__)
         await status_message.edit_text("Could not read this number's Firebase message feed.")

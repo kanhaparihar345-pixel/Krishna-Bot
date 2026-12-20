@@ -16067,12 +16067,26 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     async def initialize_multiple_number_baseline(active: Dict[str, Any]) -> None:
         cache_key = f"{user_id}_{active['key']}"
         try:
+            baseline_query = urlencode({
+                "orderBy": '"$key"',
+                "limitToLast": OTP_POLL_INITIAL_MESSAGE_LIMIT,
+            })
             messages_url = (
                 f"{str(active['url']).rstrip('/')}/messages/"
-                f"{quote(str(active['key']), safe='')}.json"
+                f"{quote(str(active['key']), safe='')}.json?{baseline_query}"
             )
-            current_messages = await fetch_json_async(
-                session, messages_url, timeout=2.5, source="otp.multi_baseline")
+            baseline_result = await fetch_json_async(
+                session, messages_url, timeout=2.5, retries=0,
+                return_details=True, source="otp.multi_baseline")
+            if not baseline_result.get("success"):
+                status = baseline_result.get("status")
+                reason = (f"firebase_http_status_{status}" if status else
+                          "firebase_baseline_timeout_or_read_failure")
+                logger.warning(
+                    "Multiple-number OTP baseline unavailable: user=%s device=%s reason=%s; live poll fallback remains active",
+                    user_id, str(active.get("key", ""))[:32], reason)
+                return
+            current_messages = baseline_result.get("data")
             if isinstance(current_messages, (dict, list)):
                 record_otp_session_baseline(
                     current_messages, cache_key, session_started_ms)

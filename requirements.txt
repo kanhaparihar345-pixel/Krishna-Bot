@@ -1,3 +1,17 @@
-python-telegram-bot>=20,<23
-motor>=3.0
-python-dotenv>=1.0
+# Telegram bot runtime, including APScheduler-backed JobQueue support.
+# 22.7+ is required for InlineKeyboardButton style/icon_custom_emoji_id.
+python-telegram-bot[job-queue]>=22.7,<23.0
+
+# Async Firebase HTTP calls and aiohttp.web endpoints.
+aiohttp>=3.9,<4.0
+
+# Async MongoDB driver plus direct PyMongo imports and mongodb+srv DNS support.
+motor>=3.7,<4.0
+pymongo[srv]>=4.9,<5.0
+
+# Direct imports used for date parsing and QR generation (Pillow image backend).
+python-dateutil>=2.8,<3.0
+qrcode[pil]>=7.4,<9.0
+
+# Optional in the source, but required to load environment variables from .env.
+python-dotenv>=1.0,<2.0

@@ -9716,7 +9716,8 @@ async def fetch_firebase_messages(
     if (failure_stamp is not None
             and now - failure_stamp < FIREBASE_MESSAGE_FAILURE_COOLDOWN_SECONDS):
         metrics_telemetry["cache_hits"] += 1
-        return None
+        return {"success": False, "data": None, "status": None,
+                "transient_failure": True}
     cached = firebase_message_cache.get(url)
     if cached is not None and now - cached[0] < effective_cache_ttl:
         metrics_telemetry["cache_hits"] += 1
@@ -9726,7 +9727,7 @@ async def fetch_firebase_messages(
     if task is None or task.done():
         metrics_telemetry["cache_misses"] += 1
 
-        async def fetch_snapshot() -> tuple[bool, Any]:
+        async def fetch_snapshot() -> tuple[bool, Any, bool]:
             response = await fetch_json_async(
                 session, url, timeout=timeout, retries=retries,
                 return_details=True, source=source)
@@ -9740,7 +9741,7 @@ async def fetch_firebase_messages(
                 response.get("status") is not None
                 and not response.get("transient_failure", False)
             )
-            return (cacheable, response.get("data"),
+            return (cacheable, response,
                     bool(response.get("transient_failure")))
 
         task = asyncio.create_task(fetch_snapshot())
@@ -15451,6 +15452,82 @@ async def background_sms_checker(
         poll_cycle_candidate_cache: Dict[str, Any] = {}
         poll_cycle_feed_tasks: Dict[str, asyncio.Task] = {}
 
+        async def remove_null_poll_target(user_id: int, active_obj: Dict[str, Any]) -> bool:
+            device_key = str(active_obj.get("key", ""))
+            device_url = str(active_obj.get("url", "")).strip().rstrip("/")
+            cache_key = f"{user_id}_{device_key}"
+
+            def is_target(candidate: Any) -> bool:
+                return (
+                    isinstance(candidate, dict)
+                    and str(candidate.get("key", "")) == device_key
+                    and str(candidate.get("url", "")).strip().rstrip("/")
+                    == device_url
+                )
+
+            removed = False
+            async with session_allocation_lock:
+                active = user_active_number.get(user_id)
+                multiple = user_multiple_numbers.get(user_id)
+                kept_multiple = (
+                    [item for item in multiple if not is_target(item)]
+                    if isinstance(multiple, list) else None
+                )
+                if (isinstance(multiple, list)
+                        and len(kept_multiple) != len(multiple)):
+                    removed = True
+                    if kept_multiple:
+                        user_multiple_numbers[user_id] = kept_multiple
+                    else:
+                        user_multiple_numbers.pop(user_id, None)
+
+                if is_target(active):
+                    removed = True
+                    if kept_multiple:
+                        user_active_number[user_id] = kept_multiple[0]
+                        user_active_server_name[user_id] = str(
+                            kept_multiple[0].get(
+                                "server", user_active_server_name.get(
+                                    user_id, "Server 1")))
+                    else:
+                        user_active_number.pop(user_id, None)
+
+                if removed and not user_active_number.get(user_id) \
+                        and not user_multiple_numbers.get(user_id):
+                    user_session_expiry.pop(user_id, None)
+                    user_active_index.pop(user_id, None)
+                    user_active_server_name.pop(user_id, None)
+                    user_selection_mode.pop(user_id, None)
+                    user_custom_app_session.pop(user_id, None)
+
+            if not removed:
+                return False
+
+            last_seen_msg_id.pop(cache_key, None)
+            otp_session_started_ms.pop(cache_key, None)
+            otp_session_initial_keys.pop(cache_key, None)
+            otp_session_initial_fingerprints.pop(cache_key, None)
+            otp_session_baseline_pending.discard(cache_key)
+            otp_processed_message_keys.pop(cache_key, None)
+            session_otp_deducted_keys.discard(cache_key)
+            logger.warning(
+                "Active OTP poll target removed: user=%s device=%s reason=firebase_messages_node_returned_null",
+                user_id, device_key[:32])
+            try:
+                notice = (
+                    "Ek number ka Firebase `/messages` node null mila, "
+                    "isliye use active polling session se hata diya gaya. "
+                    "Kripya available numbers refresh karein."
+                )
+                create_background_task(
+                    context,
+                    context.bot.send_message(chat_id=user_id, text=notice),
+                    name=f"null-poll-node-notice-{user_id}")
+            except Exception as exc:
+                logger.debug("Could not queue null-node notice for user %s (%s)",
+                             user_id, type(exc).__name__)
+            return True
+
         async def check_user_sms(user_id, active_obj):
             session_log_key = f"{user_id}_{active_obj.get('key', '')}"
             if user_id in blocked_user_ids:
@@ -15527,13 +15604,21 @@ async def background_sms_checker(
 
             cache_key = f"{user_id}_{num_key}"
             feed_url = build_otp_poll_feed_url(url, str(num_key), cache_key)
-            msgs = await fetch_poll_cycle_message_snapshot(
+            feed_result = await fetch_poll_cycle_message_snapshot(
                 session, feed_url, poll_cycle_feed_tasks)
+            if (not isinstance(feed_result, dict)
+                    or not feed_result.get("success")):
+                # A request failure (401, timeout, etc.) is not evidence that
+                # the device node is absent; leave it active and retry later.
+                status = (feed_result.get("status")
+                          if isinstance(feed_result, dict) else None)
+                reason = (f"firebase_http_status_{status}" if status else
+                          "firebase_feed_read_indeterminate")
+                log_firebase_feed_failure_once(session_log_key, reason)
+                return
+            msgs = feed_result.get("data")
             if msgs is None:
-                # None means the read was indeterminate (timeout/HTTP failure),
-                # not that the feed is empty. Keep the session alive and retry
-                # on the next 10-second cycle without tight logging.
-                log_firebase_feed_failure_once(session_log_key)
+                await remove_null_poll_target(user_id, active_obj)
                 return
             if not isinstance(msgs, (dict, list)):
                 log_sms_skip_once(

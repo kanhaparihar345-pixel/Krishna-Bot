@@ -24872,6 +24872,77 @@ async def admin_lookup_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await status_msg.edit_text(report, parse_mode="HTML")
 
 
+async def krishna_links_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    """Return Firebase client and message links for an exact mobile number."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message or not is_admin(user.id):
+        return
+    if getattr(update.effective_chat, "type", None) != "private":
+        await message.reply_text(
+            "Security ke liye /krishna ko bot ke private chat mein use karein.")
+        return
+    if len(context.args or []) != 1:
+        await message.reply_text("Usage: /krishna 9876543210")
+        return
+
+    target_number = exact_source_clean_number(context.args[0])
+    if not target_number:
+        await message.reply_text(
+            "Please provide a valid 10-digit Indian mobile number (or +91 number).")
+        return
+
+    matches = []
+    seen = set()
+    for server_name in cached_servers_pool:
+        for node in searchable_device_pool(server_name):
+            if exact_source_clean_number(node.get("sim")) != target_number:
+                continue
+            base_url = str(node.get("url", "") or "").strip().rstrip("/")
+            device_key = str(node.get("key", "") or "").strip()
+            identity = (base_url, device_key)
+            if base_url and device_key and identity not in seen:
+                seen.add(identity)
+                matches.append((str(server_name), base_url, device_key))
+
+    if not matches:
+        try:
+            await load_number_watch_requests()
+            for watch in number_watch_requests.values():
+                if (not isinstance(watch, dict)
+                        or watch.get("status") != "online"
+                        or exact_source_clean_number(watch.get("number")) != target_number):
+                    continue
+                base_url = str(watch.get("url", "") or "").strip().rstrip("/")
+                device_key = str(watch.get("key", "") or "").strip()
+                identity = (base_url, device_key)
+                if base_url and device_key and identity not in seen:
+                    seen.add(identity)
+                    matches.append((str(watch.get("server") or "Server"), base_url, device_key))
+        except Exception as exc:
+            logger.warning("/krishna watch-number lookup failed (%s)", type(exc).__name__)
+
+    if not matches:
+        await message.reply_text(
+            f"No active Firebase device found for {target_number}.")
+        return
+
+    output = [f"<b>Firebase links for <code>{html.escape(target_number)}</code></b>"]
+    for index, (server_name, base_url, device_key) in enumerate(matches[:5], 1):
+        quoted_key = quote(device_key, safe="")
+        output.extend([
+            "",
+            f"<b>Match {index} · {html.escape(server_name)}</b>",
+            f"1. Client: <code>{html.escape(base_url + '/client/' + quoted_key + '.json')}</code>",
+            f"2. Message box: <code>{html.escape(base_url + '/messages/' + quoted_key + '.json')}</code>",
+        ])
+    if len(matches) > 5:
+        output.append(f"\nShowing 5 of {len(matches)} matches.")
+    await message.reply_text("\n".join(output), parse_mode="HTML", disable_web_page_preview=True)
+
+
 async def owner_number_history_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
@@ -25075,6 +25146,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("ping", ping_command))
     app.add_handler(CommandHandler("check", check_number_command))
     app.add_handler(CommandHandler("history", owner_number_history_command))
+    app.add_handler(CommandHandler("krishna", krishna_links_command))
     app.add_handler(CommandHandler("check_firebase", check_firebase_command))
     app.add_handler(CommandHandler("recoverdeposit", recover_deposit_command))
     app.add_handler(CommandHandler("lookup", admin_lookup_command))

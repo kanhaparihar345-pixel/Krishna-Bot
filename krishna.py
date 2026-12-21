@@ -9884,10 +9884,17 @@ async def validate_device_for_number_selection(
     if not url or not dev_id:
         return False, "invalid_device"
     latency = await check_device_ping(session, url, dev_id)
-    if latency is None:
-        return False, "ping_unverified"
     if latency == float("inf"):
         return False, "device_offline"
+    if latency is None:
+        # The live probe still ran, but Firebase may omit optional heartbeat
+        # metadata or return a transient/inconclusive response. Do not treat
+        # that as proof the number is offline; the live messages-node read
+        # below is the final availability gate.
+        logger.debug(
+            "Selection ping inconclusive; checking live messages node: device=%s",
+            dev_id[:32],
+        )
     messages_url = f"{url}/messages/{quote(dev_id, safe='')}.json"
     try:
         result = await fetch_json_async(

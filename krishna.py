@@ -2356,6 +2356,7 @@ NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
 user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
+number_search_animation_tasks: Dict[int, asyncio.Task] = {}
 # Session allocation is process-local and deliberately checked before any
 # baseline/network await. The caller installs the selected rows immediately
 # after this lock returns, so concurrent callback handlers cannot get the same
@@ -16099,8 +16100,52 @@ async def background_sms_checker(
                 "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
+def number_search_status_text(dots: str) -> str:
+    return (
+        f"<b><i>Searching Number{dots}</i></b> "
+        '<tg-emoji emoji-id="6278500381475477191">✅</tg-emoji>'
+    )
+
+
+async def stop_number_search_animation(user_id: int) -> None:
+    task = number_search_animation_tasks.pop(user_id, None)
+    if task and task is not asyncio.current_task() and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def start_number_search_animation(query: Any, user_id: int) -> None:
+    await stop_number_search_animation(user_id)
+    dots_cycle = ("..", "...", ".....", "........", "....", ".....", ".......", "........")
+    await safe_edit_message_html(
+        query, number_search_status_text(dots_cycle[0]), None)
+
+    async def animate() -> None:
+        task = asyncio.current_task()
+        index = 1
+        try:
+            while number_search_animation_tasks.get(user_id) is task:
+                await asyncio.sleep(1.1)
+                if number_search_animation_tasks.get(user_id) is not task:
+                    return
+                await safe_edit_message_html(
+                    query, number_search_status_text(dots_cycle[index]), None)
+                index = (index + 1) % len(dots_cycle)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if number_search_animation_tasks.get(user_id) is task:
+                number_search_animation_tasks.pop(user_id, None)
+
+    number_search_animation_tasks[user_id] = asyncio.create_task(
+        animate(), name=f"number-search-animation-{user_id}")
+
+
 async def show_number_search_failure(query: Any, message: str,
                                     srv_name: str) -> None:
+    user_id = getattr(getattr(query, "from_user", None), "id", None)
+    if isinstance(user_id, int):
+        await stop_number_search_animation(user_id)
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
             btn_fancy(title_case("Back")),
@@ -16129,11 +16174,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         return
     zero_balance_notified_users.discard(user_id)
 
-    await safe_edit_message_html(
-        query,
-        "🔎 <b>Searching Number...</b>\n\nPing aur Firebase messages node ka live check ho raha hai.",
-        None,
-    )
+    await start_number_search_animation(query, user_id)
 
     try:
         server_pool = await get_user_available_device_pool(user_id, srv_name)
@@ -16287,6 +16328,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
     ])
+    await stop_number_search_animation(user_id)
     await safe_edit_message_html(query, text, keyboard, parse_mode="HTML")
     if getattr(query, "message", None) is not None:
         user_active_dashboard_msg[user_id] = query.message.message_id
@@ -16328,11 +16370,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         return
 
     if not preserve_current:
-        await safe_edit_message_html(
-            query,
-            "🔎 <b>Searching Number...</b>\n\nPing aur Firebase messages node ka live check ho raha hai.",
-            None,
-        )
+        await start_number_search_animation(query, user_id)
 
     if not preserve_current and not allow_existing_session:
         user_active_number.pop(user_id, None)
@@ -16381,10 +16419,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         if 0 <= selected_idx < len(server_pool):
             item = server_pool[selected_idx]
         else:
-            try:
-                await safe_query_answer(query, fancy("That number is no longer available."), show_alert=True)
-            except Exception:
-                pass
+            await show_number_search_failure(
+                query, "Selected number ab available nahi hai.", srv_name)
             return
     elif preserve_current:
         current_key = user_active_number.get(user_id, {}).get("key")
@@ -16483,6 +16519,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         if latest_history_loaded else has_suppressed_verified_limit_message(item)
     )
     if is_hidden_by_limit_warning:
+        if not preserve_current:
+            await stop_number_search_animation(user_id)
         if query.message:
             await query.message.reply_text(
                 "Yeh number temporarily hidden hai; IST ka agla din shuru hone ya warning ko 24 ghante hone ke baad dikhega."
@@ -16555,6 +16593,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
+    if not preserve_current:
+        await stop_number_search_animation(user_id)
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
     if hasattr(query, "message") and query.message:
         user_active_dashboard_msg[user_id] = query.message.message_id

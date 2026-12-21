@@ -9875,6 +9875,32 @@ def classify_firebase_ping_snapshot(
     return None
 
 
+async def validate_device_for_number_selection(
+    session: aiohttp.ClientSession, item: Dict[str, Any]) -> tuple[bool, str]:
+    """Check ping and the messages node live before assigning a number."""
+    url = str(item.get("url", "")).rstrip("/")
+    dev_id = str(item.get("key", ""))
+    if not url or not dev_id:
+        return False, "invalid_device"
+    latency = await check_device_ping(session, url, dev_id)
+    if latency is None:
+        return False, "ping_unverified"
+    if latency == float("inf"):
+        return False, "device_offline"
+    messages_url = f"{url}/messages/{quote(dev_id, safe='')}.json"
+    try:
+        result = await fetch_json_async(
+            session, messages_url, timeout=2.5, retries=0,
+            return_details=True, source="number.selection_validate")
+    except Exception:
+        return False, "messages_unverified"
+    if not result.get("success"):
+        return False, "messages_unverified"
+    if not isinstance(result.get("data"), (dict, list)):
+        return False, "messages_node_missing"
+    return True, "ok"
+
+
 async def check_device_ping(
     session: aiohttp.ClientSession, url: str, dev_id: str) -> Optional[float]:
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
@@ -10892,54 +10918,9 @@ async def _execute_full_cumulative_scan_unlocked(
         scan_telemetry_status["pass_progress"] = "Cancelled before cache commit"
         raise
 
-    # Cached and active-poll devices not present in a successful root snapshot
-    # still receive their own mandatory ping check before the scan is complete.
-    missing_existing_nodes = [
-        (identity, entry)
-        for identity, entry in existing_scan_nodes.items()
-        if identity not in scan_seen_devices
-    ]
-
-    async def ping_missing_existing_node(entry: tuple) -> None:
-        identity, (_server_name, _cached_node) = entry
-        async with device_inspect_limit:
-            await asyncio.sleep(0)
-            latency = await scan_ping_device(identity[0], identity[1])
-        cached_ping_results[identity] = latency
-        scan_seen_devices.add(identity)
-        scan_stats["total_devices"] += 1
-        funnel = scan_stats["number_funnel"]
-        funnel["discovered"] += 1
-        if latency == float("inf"):
-            scan_stats["offline_devices"] += 1
-            funnel["offline"] += 1
-        elif latency is not None:
-            scan_stats["active_devices"] += 1
-            funnel["online"] += 1
-        else:
-            scan_stats["unknown_devices"] += 1
-            funnel["unknown"] += 1
-
-    if missing_existing_nodes:
-        scan_telemetry_status["current_pass"] = (
-            "Ping-checking cached and active-poll devices")
-        try:
-            for offset in range(0, len(missing_existing_nodes), scan_worker_limit):
-                batch = missing_existing_nodes[offset:offset + scan_worker_limit]
-                await asyncio.gather(*(
-                    ping_missing_existing_node(entry) for entry in batch
-                ))
-                scan_telemetry_status["pass_progress"] = (
-                    f"Ping-checked {min(offset + len(batch), len(missing_existing_nodes))}/"
-                    f"{len(missing_existing_nodes)} cached/polled devices")
-                await asyncio.sleep(0)
-        except asyncio.CancelledError:
-            scan_telemetry_status["is_scanning"] = False
-            scan_telemetry_status["current_pass"] = (
-                "Scan cancelled; cached devices retained")
-            scan_telemetry_status["pass_progress"] = (
-                "Cancelled during cached-device ping sweep; no cache commit")
-            raise
+    # Cached/active nodes absent from a successful root snapshot are retained
+    # without a separate background ping sweep. Availability is checked live
+    # when a user requests a number.
 
     any_snapshot_succeeded = any(successful_urls_by_server.values())
     # Empty/failed roots are retained; an explicit deactivation response is
@@ -15260,14 +15241,15 @@ async def search_and_connect_device(
 
     if found_item:
         try:
-            live_latency = await check_device_ping(
-                await get_firebase_scan_session(),
-                str(found_item.get("url", "")), str(found_item.get("key", "")))
+            eligible, validation_reason = await validate_device_for_number_selection(
+                await get_http_session(), found_item)
         except Exception:
-            live_latency = None
-        if live_latency == float("inf"):
+            eligible, validation_reason = False, "live_validation_failed"
+        if not eligible:
+            logger.info("Number-search selection rejected before assignment: user=%s device=%s reason=%s",
+                        user_id, str(found_item.get("key", ""))[:32], validation_reason)
             await reply_target.reply_text(
-                "Yeh number abhi offline hai. Online number ke liye dobara try karein.")
+                "Is number ka live check pass nahi hua (offline ya Firebase node unavailable). Dobara try karein.")
             return
         user_seen_devices.setdefault(user_id, set()).add(found_item["key"])
         session_started_ms = time.time() * 1000
@@ -15618,7 +15600,9 @@ async def background_sms_checker(
                 return
             msgs = feed_result.get("data")
             if msgs is None:
-                await remove_null_poll_target(user_id, active_obj)
+                # Availability is validated before assignment; a later empty
+                # snapshot is not a background eligibility check. Keep the
+                # assigned session active and retry on the next OTP poll.
                 return
             if not isinstance(msgs, (dict, list)):
                 log_sms_skip_once(
@@ -16143,6 +16127,20 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             query, session_allocation_message("number_in_use"), show_alert=True)
         return
     selected_items = random.sample(unseen_items, multiple_number_limit)
+    validation_session = await get_http_session()
+    validation_results = await asyncio.gather(
+        *(validate_device_for_number_selection(validation_session, item)
+          for item in selected_items), return_exceptions=True)
+    if any(result is not True and
+           (isinstance(result, BaseException) or not result[0])
+           for result in validation_results):
+        logger.info("Multi-number selection rejected before assignment: user=%s failed=%s",
+                    user_id, sum(1 for result in validation_results
+                                 if isinstance(result, BaseException)
+                                 or (isinstance(result, tuple) and not result[0])))
+        await safe_query_answer(
+            query, "Kuch numbers live check pass nahi hue. Dobara try karein.", show_alert=True)
+        return
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
     if not allocation_ok:
@@ -16358,6 +16356,18 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # randomized cycle.
         item = random.choice(unseen_items)
     if not preserve_current:
+        validation_session = await get_http_session()
+        try:
+            eligible, validation_reason = await validate_device_for_number_selection(
+                validation_session, item)
+        except Exception as exc:
+            eligible, validation_reason = False, type(exc).__name__
+        if not eligible:
+            logger.info("Single-number selection rejected before assignment: user=%s device=%s reason=%s",
+                        user_id, str(item.get("key", ""))[:32], validation_reason)
+            await safe_query_answer(
+                query, "Is number ka live check pass nahi hua. Dobara try karein.", show_alert=True)
+            return
         allocation_ok, allocation_reason = await reserve_session_devices(
             user_id, [item], allow_existing_session=allow_existing_session)
         if not allocation_ok:
@@ -24324,11 +24334,7 @@ async def startup_bootstrap_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         when=0.5,
         name="event_loop_lag_probe",
         job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 5})
-    job_queue.run_once(
-        cached_node_health_scheduler_job,
-        when=10.0,
-        name="cached_node_health_loop",
-        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 30})
+    # Cached-node ping checks are performed live during number selection only.
 async def post_init(application: ApplicationBuilder) -> None:
     global automatic_scan_job_queue, application_stopping, verification_application
     job_queue = application.job_queue

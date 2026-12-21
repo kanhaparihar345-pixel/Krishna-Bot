@@ -16149,19 +16149,25 @@ async def start_number_search_animation(query: Any, user_id: int) -> None:
 
 
 async def show_number_search_failure(query: Any, message: str,
-                                    srv_name: str) -> None:
+                                    srv_name: str,
+                                    retry_callback: Optional[str] = None) -> None:
     user_id = getattr(getattr(query, "from_user", None), "id", None)
     if isinstance(user_id, int):
         await stop_number_search_animation(user_id)
+    action_label = "Next Number" if retry_callback == "next_dev" else (
+        "Next 10 Numbers" if retry_callback == "multiple_next" else "Back")
+    action_callback = retry_callback or f"select_srv_{srv_name}"
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
-            btn_fancy(title_case("Back")),
-            callback_data=f"select_srv_{srv_name}",
+            btn_fancy(title_case(action_label)),
+            callback_data=action_callback,
         )
     ]])
+    footer = ("Next dabakar agla number try karein." if retry_callback
+              else "Back karke dobara try karein.")
     await safe_edit_message_html(
         query,
-        f"⚠️ <b>Number nahi mil saka</b>\n\n{html.escape(message)}\n\nBack karke dobara try karein.",
+        f"⚠️ <b>Number nahi mil saka</b>\n\n{html.escape(message)}\n\n{footer}",
         keyboard,
     )
 
@@ -16232,7 +16238,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         logger.info("Multi-number selection exhausted candidates before assignment: user=%s selected=%s required=%s failed=%s",
                     user_id, len(selected_items), multiple_number_limit, failed_checks)
         await show_number_search_failure(
-            query, "Available candidates ka live ping/messages check pass nahi hua.", srv_name)
+            query, "Current candidates ka live check pass nahi hua.", srv_name,
+            retry_callback="multiple_next")
         return
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
@@ -16410,6 +16417,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             name=f"single-number-cleanup-{user_id}",
         )
     user_active_server_name[user_id] = srv_name
+    user_active_index.setdefault(user_id, (srv_name, 0))
     if not preserve_current:
         user_session_expiry[user_id] = time.time() + 300
         user_initial_msg_count.pop(user_id, None)
@@ -16462,7 +16470,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             logger.info("Single-number selection exhausted candidates before assignment: user=%s failed=%s",
                         user_id, failed_checks)
             await show_number_search_failure(
-                query, "Available numbers ka live ping/messages check pass nahi hua.", srv_name)
+                query, "Current candidates ka live check pass nahi hua.", srv_name,
+                retry_callback="next_dev")
             return
         item = selected_candidates[0]
         allocation_ok, allocation_reason = await reserve_session_devices(

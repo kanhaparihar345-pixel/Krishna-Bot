@@ -9887,14 +9887,26 @@ async def validate_device_for_number_selection(
     if latency == float("inf"):
         return False, "device_offline"
     if latency is None:
-        # The live probe still ran, but Firebase may omit optional heartbeat
-        # metadata or return a transient/inconclusive response. Do not treat
-        # that as proof the number is offline; the live messages-node read
-        # below is the final availability gate.
+        # The heartbeat may be inconclusive, but the live client JSON must
+        # exist and contain data before this device can be connected.
         logger.debug(
-            "Selection ping inconclusive; checking live messages node: device=%s",
+            "Selection ping inconclusive; checking live client/messages nodes: device=%s",
             dev_id[:32],
         )
+
+    client_url = f"{url}/clients/{quote(dev_id, safe='')}.json"
+    try:
+        client_result = await fetch_json_async(
+            session, client_url, timeout=2.0, retries=0,
+            return_details=True, source="number.selection_client_validate")
+    except Exception:
+        return False, "client_unverified"
+    if not client_result.get("success"):
+        return False, "client_unverified"
+    client_data = client_result.get("data")
+    if (not isinstance(client_data, (dict, list)) or not client_data):
+        return False, "client_node_missing"
+
     messages_url = f"{url}/messages/{quote(dev_id, safe='')}.json"
     try:
         result = await fetch_json_async(
@@ -24929,17 +24941,52 @@ async def krishna_links_command(
             f"No active Firebase device found for {target_number}.")
         return
 
+    # The Firebase schema used by this bot is /clients/{key}.json (plural).
+    # Verify the live node so an out-of-date cached device cannot produce links
+    # for a client record that has already been deleted and now returns null.
+    session = await get_http_session()
+    verified_matches = []
+    indeterminate_matches = 0
+    for server_name, base_url, device_key in matches:
+        quoted_key = quote(device_key, safe="")
+        client_url = f"{base_url}/clients/{quoted_key}.json"
+        try:
+            result = await fetch_json_async(
+                session, client_url, timeout=2.0, retries=0,
+                return_details=True, source="admin.krishna.client_verify")
+        except Exception as exc:
+            logger.warning("/krishna client verification failed (%s)", type(exc).__name__)
+            indeterminate_matches += 1
+            continue
+        if not result.get("success"):
+            indeterminate_matches += 1
+            continue
+        if result.get("data") is None:
+            continue
+        verified_matches.append((server_name, base_url, device_key))
+
+    if not verified_matches:
+        if indeterminate_matches:
+            await message.reply_text(
+                "Firebase client node verify nahi ho saka; stale link dene se bachne ke liye "
+                "koi link nahi bheja. Thodi der baad dobara try karein.")
+        else:
+            await message.reply_text(
+                f"{target_number} ka cached match purana hai: live Firebase client node null hai. "
+                "Koi link nahi bheja.")
+        return
+
     output = [f"<b>Firebase links for <code>{html.escape(target_number)}</code></b>"]
-    for index, (server_name, base_url, device_key) in enumerate(matches[:5], 1):
+    for index, (server_name, base_url, device_key) in enumerate(verified_matches[:5], 1):
         quoted_key = quote(device_key, safe="")
         output.extend([
             "",
             f"<b>Match {index} · {html.escape(server_name)}</b>",
-            f"1. Client: <code>{html.escape(base_url + '/client/' + quoted_key + '.json')}</code>",
+            f"1. Client: <code>{html.escape(base_url + '/clients/' + quoted_key + '.json')}</code>",
             f"2. Message box: <code>{html.escape(base_url + '/messages/' + quoted_key + '.json')}</code>",
         ])
-    if len(matches) > 5:
-        output.append(f"\nShowing 5 of {len(matches)} matches.")
+    if len(verified_matches) > 5:
+        output.append(f"\nShowing 5 of {len(verified_matches)} verified matches.")
     await message.reply_text("\n".join(output), parse_mode="HTML", disable_web_page_preview=True)
 
 

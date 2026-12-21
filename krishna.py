@@ -16087,6 +16087,12 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         return
     zero_balance_notified_users.discard(user_id)
 
+    await safe_edit_message_html(
+        query,
+        "🔎 <b>Searching Number...</b>\n\nPing aur Firebase messages node ka live check ho raha hai.",
+        None,
+    )
+
     try:
         server_pool = await get_user_available_device_pool(user_id, srv_name)
     except Exception as exc:
@@ -16281,6 +16287,13 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         await safe_query_answer(
             query, session_allocation_message("user_session_active"), show_alert=True)
         return
+
+    if not preserve_current:
+        await safe_edit_message_html(
+            query,
+            "🔎 <b>Searching Number...</b>\n\nPing aur Firebase messages node ka live check ho raha hai.",
+            None,
+        )
 
     if not preserve_current and not allow_existing_session:
         user_active_number.pop(user_id, None)

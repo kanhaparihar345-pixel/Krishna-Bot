@@ -16428,11 +16428,19 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     if user_id not in user_seen_devices:
         user_seen_devices[user_id] = set()
 
+    candidate_items: Optional[List[Dict[str, Any]]] = None
     if selected_idx is not None and not preserve_current:
         # Grid buttons carry the pool index for the exact number shown to the
-        # user. Never replace an explicit grid selection with a random item.
+        # user. Try it first, then automatically continue through alternatives
+        # if its live ping/messages checks fail.
         if 0 <= selected_idx < len(server_pool):
             item = server_pool[selected_idx]
+            fallback_pool = await get_unreserved_session_devices(
+                user_id, server_pool)
+            alternatives = [candidate for candidate in fallback_pool
+                            if candidate.get("key") != item.get("key")]
+            random.shuffle(alternatives)
+            candidate_items = [item, *alternatives]
         else:
             await show_number_search_failure(
                 query, "Selected number ab available nahi hai.", srv_name)
@@ -16460,12 +16468,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # user until the complete unseen pool is exhausted, then start a new
         # randomized cycle.
         random.shuffle(unseen_items)
+        candidate_items = unseen_items
         item = None
     if not preserve_current:
         validation_session = await get_http_session()
-        candidates = [item] if item is not None else unseen_items
+        candidates = candidate_items or ([item] if item is not None else [])
         selected_candidates, failed_checks = await validate_number_candidates(
-            validation_session, candidates, 1)
+            validation_session, candidates, 1,
+            batch_size=1 if selected_idx is not None else 5)
         if not selected_candidates:
             logger.info("Single-number selection exhausted candidates before assignment: user=%s failed=%s",
                         user_id, failed_checks)

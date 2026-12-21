@@ -12065,7 +12065,6 @@ async def _live_ticker_background_job_impl(
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
                         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
                         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=("apps_otp_menu" if user_custom_app_session.get(user_id) else f"select_srv_{user_active_server_name.get(user_id, 'Server 1')}"))],
                         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
@@ -16309,7 +16308,6 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     )
     back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
@@ -23867,55 +23865,8 @@ async def button_handler(
             preserve_current=True, context=context,
         )
 
-    elif data == "multiple_dashboard":
-        numbers = user_multiple_numbers.get(user_id, [])
-        if not numbers:
-            await safe_query_answer(query, fancy(title_case("Multiple-number session is no longer active.")), show_alert=True)
-            return
-        rows = []
-        for index, item in enumerate(numbers, 1):
-            number = exact_source_clean_number(item.get("sim")) or str(item.get("sim", "N/A"))
-            ordinal = "st" if index == 1 else "nd" if index == 2 else "rd" if index == 3 else "th"
-            rows.append(f"<b>{index}{ordinal}:</b> <code>{html.escape(str(number))}</code>")
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
-            [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
-            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-        ])
-        await safe_edit_message_html(
-            query, "<b>Your Multiple Numbers</b>\n\n" + "\n".join(rows),
-            reply_markup=keyboard, parse_mode="HTML")
-        return
-
     elif data == "sms_history":
         user_current_screen[user_id] = "other"
-        session_numbers = user_multiple_numbers.get(user_id, [])
-        if session_numbers:
-            if sms_checker_lock.locked():
-                await safe_query_answer(
-                    query, fancy(title_case("OTP check is already running; please wait")),
-                    show_alert=True)
-            else:
-                create_background_task(
-                    context,
-                    background_sms_checker(context, only_user_id=user_id),
-                    name=f"manual-multi-otp-check-{user_id}",
-                )
-            number_buttons = []
-            for index, item in enumerate(session_numbers):
-                number = (exact_source_clean_number(item.get("sim"))
-                          or str(item.get("sim", "N/A")))
-                number_buttons.append([InlineKeyboardButton(
-                    btn_fancy(f"{index + 1}. {number}"),
-                    callback_data=f"multi_otp_{index}")])
-            number_buttons.append([InlineKeyboardButton(
-                btn_fancy(title_case("Back")), callback_data="multiple_dashboard")])
-            await safe_edit_message_html(
-                query,
-                "<b>Check OTP</b>\n\nApne current session ka number select karein:",
-                InlineKeyboardMarkup(number_buttons), parse_mode="HTML")
-            return
-
         active_obj = user_active_number.get(user_id)
         if not active_obj:
             await safe_query_answer(
@@ -24012,86 +23963,6 @@ async def button_handler(
                 await safe_query_answer(query, fancy(title_case("koi messages nahi mile!")), show_alert=True)
             except Exception:
                 pass
-
-    elif data.startswith("multi_otp_"):
-        session_numbers = user_multiple_numbers.get(user_id, [])
-        try:
-            selected_index = int(data.removeprefix("multi_otp_"))
-        except (TypeError, ValueError):
-            selected_index = -1
-        if not isinstance(session_numbers, list) or not 0 <= selected_index < len(session_numbers):
-            await safe_query_answer(
-                query, fancy(title_case("Ye number ab current session mein nahi hai.")),
-                show_alert=True)
-            return
-
-        active_obj = session_numbers[selected_index]
-        if not isinstance(active_obj, dict) or not active_obj.get("url") or not active_obj.get("key"):
-            await safe_query_answer(query, fancy(title_case("Number details unavailable.")), show_alert=True)
-            return
-        if not sms_checker_lock.locked():
-            create_background_task(
-                context,
-                background_sms_checker(context, only_user_id=user_id),
-                name=f"manual-multi-otp-number-check-{user_id}",
-            )
-
-        num_key = str(active_obj["key"])
-        session = await get_http_session()
-        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 100})
-        history_feed_url = (
-            f"{str(active_obj['url']).rstrip('/')}/messages/"
-            f"{quote(num_key, safe='')}.json?{history_query}"
-        )
-        history_result = await fetch_json_async(
-            session, history_feed_url, timeout=4.0, retries=1,
-            return_details=True, source="user.multi_sms_history")
-        if not history_result.get("success"):
-            await safe_query_answer(
-                query, fancy(title_case("Message box temporarily unavailable; please retry.")),
-                show_alert=True)
-            return
-
-        messages = history_result.get("data")
-        entries = ([(str(key), value) for key, value in messages.items()
-                    if isinstance(value, dict)]
-                   if isinstance(messages, dict)
-                   else [(str(index), value) for index, value in enumerate(messages)
-                         if isinstance(value, dict)]
-                   if isinstance(messages, list) else [])
-        cache_key = f"{user_id}_{num_key}"
-        session_started_ms = otp_session_started_ms.get(cache_key)
-        session_messages = [
-            value for key, value in entries
-            if session_started_ms is None or sms_message_is_since_session(
-                value, key, session_started_ms)
-        ]
-        if any(_parse_sms_timestamp_ms(
-                item.get("dateTime") or item.get("date") or item.get("timestamp"))
-               is not None for item in session_messages):
-            session_messages.sort(
-                key=lambda item: _parse_sms_timestamp_ms(
-                    item.get("dateTime") or item.get("date") or item.get("timestamp")) or -1,
-                reverse=True)
-        else:
-            session_messages.reverse()
-
-        sim = exact_source_clean_number(active_obj.get("sim")) or active_obj.get("sim", "N/A")
-        history = (
-            f"<b>Check OTP · {html.escape(str(sim))}</b>\n"
-            f"<b>{len(session_messages)} session messages</b>\n\n")
-        for index, item in enumerate(session_messages, 1):
-            dt = item.get("dateTime") or item.get("date") or item.get("timestamp") or "N/A"
-            body = firebase_message_text(item) or "N/A"
-            history += (
-                f"<b>Msg #{index}</b> · <code>{html.escape(str(dt))}</code>\n"
-                f"<code>{html.escape(str(body))}</code>\n\n")
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton(btn_fancy(title_case("Back To Numbers")), callback_data="sms_history")],
-            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
-        ])
-        await safe_edit_message_html(
-            query, history, reply_markup=keyboard, parse_mode="HTML")
 
     elif data == "report_number":
         active_obj = user_active_number.get(user_id)

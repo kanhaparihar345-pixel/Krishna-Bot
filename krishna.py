@@ -12277,28 +12277,6 @@ def schedule_user_dashboard_refresh(
         context, refresh_once(), name=f"otp-dashboard-refresh-{user_id}")
 
 
-async def continuous_sms_loop_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    should_schedule_next = True
-    try:
-        await background_sms_checker(context)
-    except asyncio.CancelledError:
-        # APScheduler cancels this one-shot job during application shutdown.
-        # Treat that lifecycle event as normal; re-raising makes APScheduler
-        # print a misleading ERROR traceback even though no poll failed.
-        should_schedule_next = False
-        return
-    except Exception as exc:
-        log_error_metric(
-            f"Continuous SMS poll cycle failed ({type(exc).__name__})")
-    finally:
-        # Schedule the next cycle only after this one has finished.  A fixed
-        # run_repeating interval can start while a slow Firebase cycle is
-        # still running, which produces max_instances warnings and wasted
-        # scheduler work even though sms_checker_lock drops the overlap.
-        # Automatic OTP polling is intentionally disabled. Users check manually.
-        pass
-
-
 async def finalize_broadcast_media_group(
     context: ContextTypes.DEFAULT_TYPE, user_id: int, group_state: Dict[str, Any],
 ) -> None:
@@ -16057,7 +16035,10 @@ async def background_sms_checker(
             # Drain only a small fair slice. A large per-device drain makes a
             # burst on one feed hold the global poll lock for seconds and
             # delays every other user's first OTP.
-            for _ in range(OTP_POLL_MAX_DRAIN_PER_SESSION):
+            # Manual Check OTP drains the whole pending feed; scheduled cycles,
+            # if reintroduced later, retain the short fairness slice.
+            drain_limit = 100 if only_user_id is not None else OTP_POLL_MAX_DRAIN_PER_SESSION
+            for _ in range(drain_limit):
                 if u_id not in user_active_number:
                     return
                 previous_cursor = last_seen_msg_id.get(cache_key)
@@ -23888,16 +23869,29 @@ async def button_handler(
     elif data == "sms_history":
         user_current_screen[user_id] = "other"
         active_obj = user_active_number.get(user_id)
-        if not active_obj or not has_recent_otp_or_limit_activity(active_obj):
-            try:
-                await safe_query_answer(query, fancy(title_case("number par pichhle 24 ghante mein SMS/OTP activity nahi hai; naya number lein!")), show_alert=True)
-            except Exception:
-                pass
+        if not active_obj:
+            await safe_query_answer(
+                query, fancy(title_case("Pehle ek active number select karein.")),
+                show_alert=True)
             return
         num_key = active_obj["key"]
         url = active_obj["url"]
 
-        # Manual-only check: fetch the active number's SMS feed once and show
+        # A button click is the only OTP scan trigger: process every pending
+        # post-session SMS through the established OTP delivery/charge path.
+        if sms_checker_lock.locked():
+            await safe_query_answer(
+                query, fancy(title_case("OTP check is already running; please wait")),
+                show_alert=True)
+        else:
+            create_background_task(
+                context,
+                background_sms_checker(context, only_user_id=user_id),
+                name=f"manual-otp-check-{user_id}",
+            )
+
+        # Also show the full post-session message batch together in this view.
+        # This feed view includes SMS formats the OTP parser may not recognize.
         # messages received since this session began in one Telegram message.
         session = await get_http_session()
         history_query = urlencode({"orderBy": '"$key"', "limitToLast": 100})

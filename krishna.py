@@ -12140,6 +12140,7 @@ async def _live_ticker_background_job_impl(
 
                     if custom_app_name:
                         keyboard = [
+                            [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
                             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
                             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
@@ -12148,7 +12149,7 @@ async def _live_ticker_background_job_impl(
                     else:
                         keyboard = [
                             [
-                                InlineKeyboardButton(btn_fancy(title_case("Sms History")), callback_data="sms_history"),
+                                InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history"),
                                 InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")
                             ],
                             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
@@ -12294,20 +12295,8 @@ async def continuous_sms_loop_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         # run_repeating interval can start while a slow Firebase cycle is
         # still running, which produces max_instances warnings and wasted
         # scheduler work even though sms_checker_lock drops the overlap.
-        if should_schedule_next and not application_stopping:
-            # Always wait for the configured interval after a completed cycle.
-            # A failed Firebase read must never become a tight retry loop.
-            next_delay = OTP_POLL_INTERVAL_SECONDS
-            context.job_queue.run_once(
-                continuous_sms_loop_job,
-                when=next_delay,
-                name="continuous_sms_loop",
-                job_kwargs={
-                    "max_instances": 1,
-                    "coalesce": True,
-                    "misfire_grace_time": 60,
-                },
-            )
+        # Automatic OTP polling is intentionally disabled. Users check manually.
+        pass
 
 
 async def finalize_broadcast_media_group(
@@ -15385,6 +15374,7 @@ async def search_and_connect_device(
 
         if custom_app_name:
             keyboard = [
+                [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
                 [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
                 [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
                 [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
@@ -15393,7 +15383,7 @@ async def search_and_connect_device(
         else:
             keyboard = [
                 [
-                    InlineKeyboardButton(btn_fancy(title_case("Sms History")), callback_data="sms_history"),
+                    InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history"),
                     InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")
                 ],
                 [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
@@ -16574,6 +16564,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     if custom_app_name:
         keyboard = [
+            [InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history")],
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
             [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
             [InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")],
@@ -16582,7 +16573,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     else:
         keyboard = [
             [
-                InlineKeyboardButton(btn_fancy(title_case("Sms History")), callback_data="sms_history"),
+                InlineKeyboardButton(btn_fancy(title_case("Check OTP")), callback_data="sms_history"),
                 InlineKeyboardButton(btn_fancy(title_case("Next Number")), callback_data="next_dev")
             ],
             [InlineKeyboardButton(btn_fancy(title_case("Report Number — OTP Not Working")), callback_data="report_number")],
@@ -16670,13 +16661,6 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             initialize_dashboard_baseline(),
             name=f"single-number-baseline-{user_id}",
         )
-    if context is not None:
-        create_background_task(
-            context,
-            background_sms_checker(context, only_user_id=user_id),
-            name=f"priority-first-otp-poll-{user_id}",
-        )
-
 
 def _decode_gmail_payload(payload: Dict[str, Any]) -> str:
     parts_out = []
@@ -23913,10 +23897,8 @@ async def button_handler(
         num_key = active_obj["key"]
         url = active_obj["url"]
 
-        # Opening SMS History is also an immediate notification checkpoint.
-        # This catches providers that update Firebase just before the periodic
-        # poll, while the same per-number fingerprint state prevents duplicates.
-        await background_sms_checker(context, only_user_id=user_id)
+        # Manual-only check: fetch the active number's SMS feed once and show
+        # messages received since this session began in one Telegram message.
         session = await get_http_session()
         history_query = urlencode({"orderBy": '"$key"', "limitToLast": 100})
         history_feed_url = (
@@ -23936,10 +23918,17 @@ async def button_handler(
                 show_alert=True)
             return
         msgs = history_result.get("data")
-        all_msgs = ([m for m in msgs.values() if isinstance(m, dict)]
-                    if isinstance(msgs, dict)
-                    else [m for m in msgs if isinstance(m, dict)]
-                    if isinstance(msgs, list) else [])
+        entries = ([(str(k), m) for k, m in msgs.items() if isinstance(m, dict)]
+                   if isinstance(msgs, dict)
+                   else [(str(i), m) for i, m in enumerate(msgs) if isinstance(m, dict)]
+                   if isinstance(msgs, list) else [])
+        cache_key = f"{user_id}_{num_key}"
+        session_started_ms = otp_session_started_ms.get(cache_key)
+        all_msgs = [
+            m for key, m in entries
+            if session_started_ms is None or sms_message_is_since_session(
+                m, key, session_started_ms)
+        ]
         # This is an SMS history view, so show the latest messages even when a
         # provider uses an OTP format the generic OTP parser does not recognize.
         if any(_parse_sms_timestamp_ms(
@@ -23951,15 +23940,15 @@ async def button_handler(
                 reverse=True)
         else:
             all_msgs.reverse()
-        msgs_list = all_msgs[:6]
+        msgs_list = all_msgs
         if isinstance(msgs, (dict, list)) or active_obj:
             sim_clean = exact_source_clean_number(active_obj.get('sim', 'N/A')) or active_obj.get('sim', 'N/A')
             history = (
                 f"┌──────────────────────┐\n"
-                f"│     <b>{fancy('Sms History')}</b>     │\n"
+                f"│     <b>{fancy('Check OTP')}</b>     │\n"
                 f"└──────────────────────┘\n\n"
                 f"☎️ <code>{html.escape(str(sim_clean))}</code>\n"
-                f"📊 <code>{len(msgs_list)}</code> messages\n\n"
+                f"📊 <code>{len(msgs_list)}</code> session messages\n\n"
             )
             for idx_m, m in enumerate(msgs_list, 1):
                 dt_str = (m.get('dateTime') or m.get('date')
@@ -24538,13 +24527,6 @@ async def post_init(application: ApplicationBuilder) -> None:
         scheduled_live_ticker_job,
         when=DASHBOARD_TICKER_INTERVAL_SECONDS,
         name="live_ticker_background_job",
-        job_kwargs={"max_instances": 1, "coalesce": True,
-                    "misfire_grace_time": 60},
-    )
-    job_queue.run_once(
-        continuous_sms_loop_job,
-        when=0.25,
-        name="continuous_sms_loop",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 60},
     )

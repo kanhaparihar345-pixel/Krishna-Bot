@@ -16072,6 +16072,21 @@ async def background_sms_checker(
                 "%Y-%m-%d %H:%M:%S", time.localtime())
 
 
+async def show_number_search_failure(query: Any, message: str,
+                                    srv_name: str) -> None:
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            btn_fancy(title_case("Back")),
+            callback_data=f"select_srv_{srv_name}",
+        )
+    ]])
+    await safe_edit_message_html(
+        query,
+        f"⚠️ <b>Number nahi mil saka</b>\n\n{html.escape(message)}\n\nBack karke dobara try karein.",
+        keyboard,
+    )
+
+
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                                           srv_name: str,
                                           allow_existing_session: bool = False) -> None:
@@ -16098,10 +16113,12 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     except Exception as exc:
         logger.warning("Could not verify used OTP numbers for user %s (%s)",
                        user_id, type(exc).__name__)
-        await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
+        await show_number_search_failure(
+            query, "Number availability verify nahi ho saki.", srv_name)
         return
     if not server_pool:
-        await safe_query_answer(query, "Aapko OTP mil chuke numbers repeat nahi honge; is server par ab koi unused number nahi hai.", show_alert=True)
+        await show_number_search_failure(
+            query, "Is server par abhi koi unused number available nahi hai.", srv_name)
         return
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
     cleanup_context = type("obj", (object,), {"bot": bot_inst})()
@@ -16129,8 +16146,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         user_seen_devices[user_id].clear()
         unseen_items = list(unreserved_pool)
     if len(unseen_items) < multiple_number_limit:
-        await safe_query_answer(
-            query, session_allocation_message("number_in_use"), show_alert=True)
+        await show_number_search_failure(
+            query, "Required numbers abhi available nahi hain.", srv_name)
         return
     selected_items = random.sample(unseen_items, multiple_number_limit)
     validation_session = await get_http_session()
@@ -16144,14 +16161,14 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
                     user_id, sum(1 for result in validation_results
                                  if isinstance(result, BaseException)
                                  or (isinstance(result, tuple) and not result[0])))
-        await safe_query_answer(
-            query, "Kuch numbers live check pass nahi hue. Dobara try karein.", show_alert=True)
+        await show_number_search_failure(
+            query, "Kuch numbers ka live ping/messages check pass nahi hua.", srv_name)
         return
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
     if not allocation_ok:
-        await safe_query_answer(
-            query, session_allocation_message(allocation_reason), show_alert=True)
+        await show_number_search_failure(
+            query, session_allocation_message(allocation_reason), srv_name)
         return
     user_seen_devices[user_id].update(item.get("key") for item in selected_items)
     user_multiple_numbers[user_id] = []
@@ -16309,10 +16326,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         except Exception as exc:
             logger.warning("Could not verify used OTP numbers for user %s (%s)",
                            user_id, type(exc).__name__)
-            await safe_query_answer(query, "Number use verify nahi ho saka. Dobara try karein.", show_alert=True)
+            await show_number_search_failure(
+                query, "Number availability verify nahi ho saki.", srv_name)
             return
     if not server_pool:
-        await safe_query_answer(query, "No number found this time.", show_alert=True)
+        await show_number_search_failure(
+            query, "Is server par abhi koi number available nahi hai.", srv_name)
         return
 
     bot_inst = getattr(query, "_bot", None) or getattr(query, "bot", None)
@@ -16357,8 +16376,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     else:
         unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
         if not unreserved_pool:
-            await safe_query_answer(
-                query, session_allocation_message("number_in_use"), show_alert=True)
+            await show_number_search_failure(
+                query, "Abhi koi unreserved number available nahi hai.", srv_name)
             return
         unseen_items = [it for it in unreserved_pool if it["key"] not in user_seen_devices[user_id]]
         if not unseen_items:
@@ -16378,14 +16397,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         if not eligible:
             logger.info("Single-number selection rejected before assignment: user=%s device=%s reason=%s",
                         user_id, str(item.get("key", ""))[:32], validation_reason)
-            await safe_query_answer(
-                query, "Is number ka live check pass nahi hua. Dobara try karein.", show_alert=True)
+            await show_number_search_failure(
+                query, "Number ka live ping/messages check pass nahi hua.", srv_name)
             return
         allocation_ok, allocation_reason = await reserve_session_devices(
             user_id, [item], allow_existing_session=allow_existing_session)
         if not allocation_ok:
-            await safe_query_answer(
-                query, session_allocation_message(allocation_reason), show_alert=True)
+            await show_number_search_failure(
+                query, session_allocation_message(allocation_reason), srv_name)
             return
     user_seen_devices[user_id].add(item["key"])
     idx = server_pool.index(item)

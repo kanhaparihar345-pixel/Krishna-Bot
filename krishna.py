@@ -9901,6 +9901,33 @@ async def validate_device_for_number_selection(
     return True, "ok"
 
 
+async def validate_number_candidates(
+    session: aiohttp.ClientSession, candidates: List[Dict[str, Any]],
+    required: int, batch_size: int = 5,
+) -> tuple[List[Dict[str, Any]], int]:
+    """Keep checking randomized candidates until enough pass or pool ends."""
+    selected: List[Dict[str, Any]] = []
+    failed = 0
+    for offset in range(0, len(candidates), max(1, batch_size)):
+        batch = candidates[offset:offset + max(1, batch_size)]
+        results = await asyncio.gather(
+            *(validate_device_for_number_selection(session, item)
+              for item in batch),
+            return_exceptions=True,
+        )
+        for item, result in zip(batch, results):
+            if (isinstance(result, tuple) and len(result) == 2
+                    and result[0] is True):
+                selected.append(item)
+                if len(selected) >= required:
+                    return selected, failed
+            else:
+                failed += 1
+        if len(selected) >= required:
+            break
+    return selected, failed
+
+
 async def check_device_ping(
     session: aiohttp.ClientSession, url: str, dev_id: str) -> Optional[float]:
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
@@ -16149,20 +16176,15 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         await show_number_search_failure(
             query, "Required numbers abhi available nahi hain.", srv_name)
         return
-    selected_items = random.sample(unseen_items, multiple_number_limit)
+    random.shuffle(unseen_items)
     validation_session = await get_http_session()
-    validation_results = await asyncio.gather(
-        *(validate_device_for_number_selection(validation_session, item)
-          for item in selected_items), return_exceptions=True)
-    if any(result is not True and
-           (isinstance(result, BaseException) or not result[0])
-           for result in validation_results):
-        logger.info("Multi-number selection rejected before assignment: user=%s failed=%s",
-                    user_id, sum(1 for result in validation_results
-                                 if isinstance(result, BaseException)
-                                 or (isinstance(result, tuple) and not result[0])))
+    selected_items, failed_checks = await validate_number_candidates(
+        validation_session, unseen_items, multiple_number_limit)
+    if len(selected_items) < multiple_number_limit:
+        logger.info("Multi-number selection exhausted candidates before assignment: user=%s selected=%s required=%s failed=%s",
+                    user_id, len(selected_items), multiple_number_limit, failed_checks)
         await show_number_search_failure(
-            query, "Kuch numbers ka live ping/messages check pass nahi hua.", srv_name)
+            query, "Available candidates ka live ping/messages check pass nahi hua.", srv_name)
         return
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
@@ -16386,20 +16408,20 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         # Do not serve numbers in pool order. Keep each number seen once per
         # user until the complete unseen pool is exhausted, then start a new
         # randomized cycle.
-        item = random.choice(unseen_items)
+        random.shuffle(unseen_items)
+        item = None
     if not preserve_current:
         validation_session = await get_http_session()
-        try:
-            eligible, validation_reason = await validate_device_for_number_selection(
-                validation_session, item)
-        except Exception as exc:
-            eligible, validation_reason = False, type(exc).__name__
-        if not eligible:
-            logger.info("Single-number selection rejected before assignment: user=%s device=%s reason=%s",
-                        user_id, str(item.get("key", ""))[:32], validation_reason)
+        candidates = [item] if item is not None else unseen_items
+        selected_candidates, failed_checks = await validate_number_candidates(
+            validation_session, candidates, 1)
+        if not selected_candidates:
+            logger.info("Single-number selection exhausted candidates before assignment: user=%s failed=%s",
+                        user_id, failed_checks)
             await show_number_search_failure(
-                query, "Number ka live ping/messages check pass nahi hua.", srv_name)
+                query, "Available numbers ka live ping/messages check pass nahi hua.", srv_name)
             return
+        item = selected_candidates[0]
         allocation_ok, allocation_reason = await reserve_session_devices(
             user_id, [item], allow_existing_session=allow_existing_session)
         if not allocation_ok:

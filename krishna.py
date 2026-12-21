@@ -4164,13 +4164,22 @@ async def deliver_otp_notifications(
     context: Any, bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
     group_text: str, reply_markup: Any, delivery_key: str,
 ) -> bool:
-    """Suppress OTP DMs; keep group alerts and Check OTP processing active."""
+    """Confirm the user DM on the poll path; send the slower alert independently."""
     state = otp_notification_delivery_state.setdefault(
         delivery_key, {"dm": False, "alert": False})
     if not state.get("dm", False):
-        # The user now receives session SMS/OTPs through the Check OTP screen,
-        # not as one private Telegram DM per incoming message.
+        result = await _send_otp_destination(bot, user_id, private_text)
+        if isinstance(result, BaseException):
+            log_error_metric(
+                f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
+            logger.warning(
+                "OTP user DM delivery failed for user %s/message %s (%s)",
+                user_id, delivery_key.rsplit(":", 1)[-1][:32],
+                type(result).__name__)
+            return False
         state["dm"] = True
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
 
     if not state.get("alert", False):
         async def send_alert_in_background() -> None:
@@ -4206,7 +4215,7 @@ async def deliver_otp_notifications(
         create_background_task(
             context, send_alert_in_background(), name="otp-alert-delivery")
 
-    # The Check OTP screen is the user-facing destination; alert retries remain separate.
+    # User DM is the critical delivery commitment; alert retries run separately.
     return True
 
 
@@ -4286,9 +4295,13 @@ async def deliver_session_sms_notification(
         "New session SMS notification queued for user %s/device %s/message %s",
         user_id, str(active_obj.get("key", ""))[:32], str(message_key)[:32])
     if dm_only:
-        # Private-only SMS alerts are suppressed too; the raw message remains
-        # available in the user's Check OTP session view.
-        return True
+        # Keyword-only App notifications are private-only; never send them to
+        # the alert group/channel. Track the DM message for normal cleanup.
+        result = await _send_otp_destination(context.bot, user_id, private_text)
+        if isinstance(result, int):
+            user_sent_msg_ids.setdefault(user_id, []).append(result)
+            return True
+        return False
     return await deliver_otp_notifications(
         context, context.bot, user_id, ALERT_GROUP_USERNAME, private_text, group_text,
         keyboard, delivery_key)

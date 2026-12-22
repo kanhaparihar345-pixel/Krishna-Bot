@@ -4211,7 +4211,8 @@ async def deliver_otp_notifications(
     state = otp_notification_delivery_state.setdefault(
         delivery_key, {"dm": False, "alert": False})
     if not state.get("dm", False):
-        result = await _send_otp_destination(bot, user_id, private_text)
+        result = await _send_otp_destination(
+            bot, user_id, private_text, reply_markup=reply_markup)
         if isinstance(result, BaseException):
             log_error_metric(
                 f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
@@ -16042,7 +16043,12 @@ async def background_sms_checker(
                         session_charge_event_key = f"otp-unmask:{reveal_token}"
                         full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
                         btn_markup = InlineKeyboardMarkup([[
-                            InlineKeyboardButton(btn_fancy("Unmask OTP"), callback_data=f"unmask_otp:{reveal_token}")
+                            InlineKeyboardButton(
+                                btn_fancy("Unmask OTP"),
+                                callback_data=f"unmask_otp:{reveal_token}"),
+                            InlineKeyboardButton(
+                                btn_fancy("Online"),
+                                url=f"https://t.me/{BOT_USERNAME}?start=getotp"),
                         ]])
                         if not await create_pending_otp_reveal(
                                 reveal_token, user_id, full_alert_text_priv, alert_text_priv,

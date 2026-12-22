@@ -3,12 +3,13 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createHttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createServer as createViteServer } from 'vite';
+import { listApps, readAppRecord, rulesFromApp } from './apps.js';
 import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
 import { getBotDatabase } from './db.js';
 import { appendOtpHistory, buildOtpHistoryEntries, normalizeOtpHistory } from './history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims } from './live-check.js';
-import { fetchFirebaseMessages, fingerprintMessageId, messagesSinceCheckStart } from './messages.js';
+import { fetchFirebaseMessages, fingerprintMessageId, messagesForCustomApp, messagesSinceCheckStart } from './messages.js';
 import { validateDeviceForSelection } from './validation.js';
 import {
   clearSessionCookie,
@@ -190,6 +191,16 @@ app.get('/api/otp-history', requireLogin, async (_req, res) => {
   }
 });
 
+app.get('/api/apps', requireLogin, async (_req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  try {
+    const db = await getBotDatabase();
+    return res.json({ apps: await listApps(db, principal.id) });
+  } catch {
+    return apiError(res, 503, 'app_catalog_unavailable');
+  }
+});
+
 app.get('/api/servers', requireLogin, async (_req, res) => {
   const principal = res.locals.principal as PanelSession;
   try {
@@ -220,12 +231,19 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
   const principal = res.locals.principal as PanelSession;
   const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
   const actionId = typeof req.body?.actionId === 'string' ? req.body.actionId : '';
+  const appKey = typeof req.body?.appKey === 'string' ? req.body.appKey : undefined;
   if (!deviceId || deviceId.length > 64 || !/^[0-9a-f-]{36}$/i.test(actionId)) {
     return apiError(res, 400, 'invalid_check_request');
+  }
+  if (req.body?.appKey !== undefined && (typeof req.body.appKey !== 'string'
+    || !req.body.appKey.trim() || req.body.appKey.length > 100)) {
+    return apiError(res, 400, 'invalid_app_selection');
   }
 
   try {
     const db = await getBotDatabase();
+    const appRecord = appKey ? await readAppRecord(db, appKey) : null;
+    if (appKey && appRecord === null) return apiError(res, 404, 'app_unavailable');
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return apiError(res, 404, 'number_unavailable');
 
@@ -248,6 +266,7 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
       actionId,
       startedAtMs,
       baselineHashes: baselineMessages.map((message) => fingerprintMessageId(message.id)),
+      ...(appKey ? { appKey } : {}),
     };
     return res.json({
       number: device.number,
@@ -277,11 +296,17 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return apiError(res, 404, 'number_unavailable');
     const feed = await fetchFirebaseMessages(device.url, device.key);
-    const messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs);
+    let messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs, !claims.appKey);
+    if (claims.appKey) {
+      const appRecord = await readAppRecord(db, claims.appKey);
+      if (appRecord === null) return apiError(res, 410, 'selected_app_unavailable');
+      messages = messagesForCustomApp(messages, rulesFromApp(appRecord));
+    }
+    const otpMessages = messages.filter((message) => Boolean(message.otp));
 
     let balance: number | undefined;
     let charged: boolean | undefined;
-    if (messages.length) {
+    if (otpMessages.length) {
       const charge = await chargeCheckOtp(db.collection<{ _id: string } & Record<string, unknown>>('users'), {
         userId: principal.id,
         actionId: claims.actionId,
@@ -295,7 +320,7 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
       balance = charge.balance;
       charged = charge.status === 'charged' || charge.status === 'duplicate';
       try {
-        const entries = buildOtpHistoryEntries(device.number, device.server, claims.actionId, messages);
+        const entries = buildOtpHistoryEntries(device.number, claims.appKey ?? device.server, claims.actionId, otpMessages);
         await appendOtpHistory(db, principal.id, entries);
       } catch (error) {
         const name = error instanceof Error ? error.name : 'UnknownError';
@@ -307,6 +332,7 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
       actionId: claims.actionId,
       startedAtMs: claims.startedAtMs,
       baselineHashes: claims.baselineHashes,
+      ...(claims.appKey ? { appKey: claims.appKey } : {}),
     };
     return res.json({
       messages,

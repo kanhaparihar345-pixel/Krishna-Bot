@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
 import { buildOtpHistoryEntries, normalizeOtpHistory, OTP_HISTORY_LIMIT } from '../server/history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims, verifyLiveCheckToken } from '../server/live-check.js';
-import { extractOtpCode, fingerprintMessageId, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
+import { extractOtpCode, fingerprintMessageId, matchCustomAppOtp, messagesForCustomApp, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
 import { validateDeviceForSelection } from '../server/validation.js';
 
@@ -80,6 +80,12 @@ describe('Live inbox authorization', () => {
     expect(readLiveCheckClaims(refreshed, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBeNull();
     expect(() => createLiveCheckToken(secret, userId, deviceId, session, now + LIVE_CHECK_TTL_SECONDS)).toThrow('expired');
   });
+
+  it('keeps a selected app bound to the signed live inbox token', () => {
+    const token = createLiveCheckToken(secret, userId, deviceId, { ...session, appKey: 'WhatsApp' }, now);
+    expect(readLiveCheckClaims(token, secret, userId, deviceId, now)?.appKey).toBe('WhatsApp');
+    expect(() => createLiveCheckToken(secret, userId, deviceId, { ...session, appKey: '   ' }, now)).toThrow();
+  });
 });
 
 describe('SMS normalization', () => {
@@ -116,6 +122,23 @@ describe('SMS normalization', () => {
     expect(fresh.map((message) => message.id)).not.toContain('old');
     expect(fresh.map((message) => message.id)).not.toContain('phone');
     expect(fresh.every((message) => Boolean(message.otp))).toBe(true);
+  });
+
+  it('applies selected-app format, sender and keyword filters without leaking unmatched messages', () => {
+    const formatRule = { type: 'format', value: 'Your WhatsApp code is {{OTP}}.' };
+    expect(matchCustomAppOtp(formatRule, 'WhatsApp', 'Your WhatsApp code is 482691.')).toBe('482691');
+    expect(matchCustomAppOtp(formatRule, 'WhatsApp', 'Your WhatsApp code is 482691!')).toBeUndefined();
+    expect(matchCustomAppOtp({ type: 'sender', value: 'SecureBank' }, 'Secure-Bank', 'Code: 654321')).toBeUndefined();
+    expect(matchCustomAppOtp({ type: 'keyword', value: 'SecureBank' }, 'Bank', 'SecureBank OTP is 654321')).toBe('654321');
+    const messages = normalizeSmsFeed({
+      app: { sender: 'WhatsApp', body: 'Your WhatsApp code is 482691.', timestamp: 1_700_000_010_000 },
+      other: { sender: 'Other', body: 'Your verification code is 123456.', timestamp: 1_700_000_020_000 },
+      keywordOnly: { sender: 'Notice', body: 'This app is currently unavailable', timestamp: 1_700_000_030_000 },
+    });
+    const selected = messagesForCustomApp(messages, [formatRule, { type: 'keyword', value: 'currently unavailable' }]);
+    expect(selected.map((message) => message.id)).toEqual(['keywordOnly', 'app']);
+    expect(selected.find((message) => message.id === 'app')?.otp).toBe('482691');
+    expect(selected.find((message) => message.id === 'keywordOnly')?.otp).toBeUndefined();
   });
 });
 

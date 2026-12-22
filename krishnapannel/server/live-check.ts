@@ -8,6 +8,7 @@ export interface LiveCheckSession {
   actionId: string;
   startedAtMs: number;
   baselineHashes: string[];
+  appKey?: string;
 }
 
 export interface LiveCheckClaims extends LiveCheckSession {
@@ -31,7 +32,9 @@ export function createLiveCheckToken(
     || session.startedAtMs > nowSeconds * 1000 + 30_000
     || !Array.isArray(session.baselineHashes)
     || session.baselineHashes.length > MAX_BASELINE_HASHES
-    || session.baselineHashes.some((hash) => !/^[A-Za-z0-9_-]{43}$/.test(hash))) {
+    || session.baselineHashes.some((hash) => !/^[A-Za-z0-9_-]{43}$/.test(hash))
+    || (session.appKey !== undefined && (!session.appKey.trim() || session.appKey.length > 100
+      || /[\u0000-\u001f\u007f]/.test(session.appKey)))) {
     throw new Error('Invalid live-check token parameters');
   }
   const sessionExpiresAt = Math.floor(session.startedAtMs / 1000) + LIVE_CHECK_TTL_SECONDS;
@@ -42,6 +45,7 @@ export function createLiveCheckToken(
     actionId: session.actionId,
     startedAtMs: session.startedAtMs,
     baselineHashes: [...new Set(session.baselineHashes)],
+    ...(session.appKey ? { appKey: session.appKey } : {}),
     expiresAt: sessionExpiresAt,
     nonce: randomBytes(16).toString('base64url'),
   };
@@ -88,7 +92,10 @@ export function readLiveCheckClaims(
       || payload.startedAtMs > nowSeconds * 1000 + 30_000
       || !Array.isArray(payload.baselineHashes)
       || payload.baselineHashes.length > MAX_BASELINE_HASHES
-      || payload.baselineHashes.some((hash) => typeof hash !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(hash))) {
+      || payload.baselineHashes.some((hash) => typeof hash !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(hash))
+      || (payload.appKey !== undefined && (typeof payload.appKey !== 'string'
+        || !payload.appKey.trim() || payload.appKey.length > 100
+        || /[\u0000-\u001f\u007f]/.test(payload.appKey)))) {
       return null;
     }
     return payload as LiveCheckClaims;

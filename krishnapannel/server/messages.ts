@@ -9,6 +9,52 @@ export interface SmsMessage {
   timestamp: number;
 }
 
+export interface AppRule {
+  type?: string;
+  value?: string;
+}
+
+export function matchCustomAppOtp(rule: AppRule, sender: string, text: string): string | undefined {
+  const type = String(rule.type || 'format').trim().toLowerCase();
+  const value = String(rule.value || '').trim();
+  if (!value || value.length > 500) return undefined;
+  if (type === 'format') {
+    if (!/\{\{OTP\}\}|\[OTP\]/i.test(value)) return undefined;
+    const pattern = value.split(/(\{\{OTP\}\}|\[OTP\])/gi)
+      .map((part) => /^(?:\{\{OTP\}\}|\[OTP\])$/i.test(part)
+        ? '(\\d{4,8})(?!\\d)' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('');
+    try {
+      const match = new RegExp(pattern, 'i').exec(text);
+      if (match?.[1]) return match[1];
+    } catch { return undefined; }
+    return undefined;
+  }
+  if (type === 'sender') {
+    const expected = value.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const actual = sender.toLowerCase().replace(/[^a-z0-9]/g, '');
+    return expected && actual.includes(expected) ? extractOtpCode(text) : undefined;
+  }
+  if (type === 'keyword' || type === 'match') {
+    return text.toLowerCase().includes(value.toLowerCase()) ? extractOtpCode(text) : undefined;
+  }
+  return undefined;
+}
+
+export function messagesForCustomApp(messages: SmsMessage[], rules: AppRule[]): SmsMessage[] {
+  return messages.flatMap((message) => {
+    for (const rule of rules) {
+      const otp = matchCustomAppOtp(rule, message.sender, message.text);
+      if (otp) return [{ ...message, otp }];
+      const type = String(rule.type || 'format').trim().toLowerCase();
+      const keyword = String(rule.value || '').trim();
+      if ((type === 'keyword' || type === 'match') && keyword
+        && message.text.toLowerCase().includes(keyword.toLowerCase())) return [message];
+    }
+    return [];
+  });
+}
+
 const OTP_LABEL = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b/i;
 const OTP_LABEL_AT_END = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b[^0-9]{0,50}$/i;
 const OTP_LABEL_AFTER = /^[^0-9]{0,50}\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b/i;
@@ -34,10 +80,10 @@ export function fingerprintMessageId(id: string): string {
 }
 
 export function messagesSinceCheckStart(
-  messages: SmsMessage[], baselineHashes: string[], startedAtMs: number,
+  messages: SmsMessage[], baselineHashes: string[], startedAtMs: number, requireOtp = true,
 ): SmsMessage[] {
   const baseline = new Set(baselineHashes);
-  return messages.filter((message) => Boolean(message.otp)
+  return messages.filter((message) => (!requireOtp || Boolean(message.otp))
     && (!baseline.has(fingerprintMessageId(message.id))
       || (message.timestamp > 0 && message.timestamp >= startedAtMs)));
 }

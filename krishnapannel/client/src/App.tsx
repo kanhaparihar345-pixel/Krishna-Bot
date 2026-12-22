@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity, ArrowDownLeft, ArrowLeft, ArrowUpRight, Check, ChevronRight,
-  CircleUserRound, Clock3, Coins, Copy, History as HistoryIcon, LogOut, MessageSquareText,
+  Activity, ArrowDownLeft, ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronLeft, ChevronRight,
+  CircleUserRound, Clock3, Coins, Copy, History as HistoryIcon, LayoutGrid, LogOut, MessageSquareText,
   RefreshCw, Search, ShieldCheck, Smartphone, UserRound, Wifi, X,
 } from 'lucide-react';
 import './app.css';
@@ -50,6 +50,13 @@ interface ServerSection {
   name: string;
   numbers: NumberEntry[];
 }
+interface AppOption {
+  key: string;
+  name: string;
+  description: string;
+  pinned: boolean;
+  official: boolean;
+}
 interface SmsMessage {
   id: string;
   sender: string;
@@ -58,7 +65,7 @@ interface SmsMessage {
   timestamp: number;
   otp?: string;
 }
-type View = 'dashboard' | 'profile' | 'history';
+type View = 'apps' | 'dashboard' | 'profile' | 'history';
 type AuthState = 'loading' | 'signed-out' | 'needs-start' | 'ready' | 'service-error';
 interface MessageDialog {
   deviceId: string;
@@ -131,7 +138,10 @@ export default function App() {
   const [profile, setProfile] = useState<PanelProfile | null>(null);
   const [balance, setBalance] = useState(0);
   const [servers, setServers] = useState<ServerSection[]>([]);
-  const [view, setView] = useState<View>('dashboard');
+  const [apps, setApps] = useState<AppOption[]>([]);
+  const [selectedApp, setSelectedApp] = useState<AppOption | null>(null);
+  const [appPage, setAppPage] = useState(0);
+  const [view, setView] = useState<View>('apps');
   const [historyEntries, setHistoryEntries] = useState<OtpHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -193,12 +203,19 @@ export default function App() {
       }
       if (!profileResponse.ok) throw new Error('profile_unavailable');
       const account = await profileResponse.json() as { user: PanelUser; balance: number; profile: PanelProfile };
-      const serverResponse = await fetch('/api/servers');
-      if (!serverResponse.ok) throw new Error('pool_unavailable');
-      const result = await serverResponse.json() as { servers: ServerSection[] };
+      const [serverResponse, appsResponse] = await Promise.all([fetch('/api/servers'), fetch('/api/apps')]);
+      if (!serverResponse.ok || !appsResponse.ok) throw new Error('pool_or_apps_unavailable');
+      const [result, appResult] = await Promise.all([
+        serverResponse.json() as Promise<{ servers: ServerSection[] }>,
+        appsResponse.json() as Promise<{ apps: AppOption[] }>,
+      ]);
       setUser(account.user);
       setProfile(account.profile);
       setBalance(account.balance);
+      setApps(appResult.apps ?? []);
+      setSelectedApp(null);
+      setAppPage(0);
+      setView('apps');
       const candidates = (result.servers ?? []).flatMap((server) => server.numbers.map((number) => ({ server: server.name, number })));
       setServers((result.servers ?? []).map((server) => ({ ...server, numbers: [] })));
       setScanProgress({ checked: 0, total: candidates.length, running: candidates.length > 0 });
@@ -505,7 +522,7 @@ export default function App() {
       const response = await fetch('/api/check-otp', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ deviceId: number.id, actionId: crypto.randomUUID() }),
+        body: JSON.stringify({ deviceId: number.id, actionId: crypto.randomUUID(), ...(selectedApp ? { appKey: selectedApp.key } : {}) }),
       });
       const result = await response.json() as ApiError & {
         number?: string; server?: string; messages?: SmsMessage[]; charged?: boolean;
@@ -674,6 +691,9 @@ export default function App() {
   }
 
   const totalNumbers = servers.reduce((total, server) => total + server.numbers.length, 0);
+  const appPageSize = 5;
+  const appPages = Math.max(1, Math.ceil(apps.length / appPageSize));
+  const visibleApps = apps.slice(appPage * appPageSize, (appPage + 1) * appPageSize);
   const historyPageSize = 10;
   const historyPages = Math.max(1, Math.ceil(historyEntries.length / historyPageSize));
   const visibleHistory = historyEntries.slice(historyPage * historyPageSize, (historyPage + 1) * historyPageSize);
@@ -705,22 +725,46 @@ export default function App() {
             <p className="ot-hero-sub">BOT · DEVICE MANAGEMENT CONSOLE</p>
           </div>
           <div className="panel-hero-actions">
-            <button className="panel-identity" onClick={() => setView(view === 'dashboard' ? 'profile' : 'dashboard')} aria-label={view === 'dashboard' ? 'Open profile' : 'Back to numbers'}>
+            <button type="button" className={`panel-all-number ${view === 'dashboard' && !selectedApp ? 'active' : ''}`} onClick={() => { setSelectedApp(null); setView('dashboard'); }}><LayoutGrid size={14} /> All Number</button>
+            <button className="panel-identity" onClick={() => setView(view === 'dashboard' || view === 'apps' ? 'profile' : 'dashboard')} aria-label={view === 'dashboard' || view === 'apps' ? 'Open profile' : 'Back to numbers'}>
               <span className="panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</span>
-              <span>{view === 'dashboard' ? displayName(user) : 'Back to numbers'}</span>
-              {view === 'dashboard' ? <UserRound size={15} /> : <ArrowLeft size={15} />}
+              <span>{view === 'dashboard' || view === 'apps' ? displayName(user) : 'Back to numbers'}</span>
+              {view === 'dashboard' || view === 'apps' ? <UserRound size={15} /> : <ArrowLeft size={15} />}
             </button>
             <div className="panel-balance"><Coins size={15} /><strong>{formatBalance(balance)}</strong><span>PTS</span></div>
           </div>
         </header>
 
-        {view === 'dashboard' ? (
+        {view === 'apps' ? (
+          <section className="panel-card glass-card app-picker" aria-label="Choose an app for OTP">
+            <div className="panel-card-heading">
+              <div className="panel-card-title"><LayoutGrid size={17} /><h2>Get Number</h2></div>
+              <span className="panel-count">{apps.length} apps</span>
+            </div>
+            <p className="panel-card-description">Choose an app to see matching OTP messages, or use All Number for the regular number pool.</p>
+            <button type="button" className="all-number-card" onClick={() => { setSelectedApp(null); setView('dashboard'); }}>
+              <span className="all-number-icon"><Wifi size={18} /></span>
+              <span><strong>All Number</strong><small>Show OTPs across all apps</small></span>
+              <ArrowRight size={17} />
+            </button>
+            <div className="app-picker-heading"><span>PINNED &amp; AVAILABLE APPS</span><small>{apps.length ? `${appPage + 1} / ${appPages}` : 'No apps'}</small></div>
+            {apps.length ? <div className="app-picker-grid">
+              {visibleApps.map((app, index) => <button type="button" className="app-picker-item" key={app.key} onClick={() => { setSelectedApp(app); setView('dashboard'); setQuery(''); }} style={{ animationDelay: `${index * 45}ms` }}>
+                <span className="app-picker-icon"><Smartphone size={17} /></span>
+                <span className="app-picker-copy"><strong>{app.name}</strong><small>{app.description || (app.pinned ? 'Pinned app · filtered OTPs' : 'App-specific OTP filter')}</small></span>
+                {app.pinned && <span className="app-pin-badge">Pinned</span>}
+                <ChevronRight size={15} />
+              </button>)}
+            </div> : <div className="panel-empty"><LayoutGrid size={25} /><strong>No apps configured</strong><span>You can still use All Number to open the full number pool.</span></div>}
+            {appPages > 1 && <div className="app-pagination"><button type="button" disabled={appPage === 0} onClick={() => setAppPage((page) => Math.max(0, page - 1))}><ChevronLeft size={14} /> Previous</button><span>{appPage + 1} / {appPages}</span><button type="button" disabled={appPage >= appPages - 1} onClick={() => setAppPage((page) => Math.min(appPages - 1, page + 1))}>Next <ChevronRight size={14} /></button></div>}
+          </section>
+        ) : view === 'dashboard' ? (
           <section className="panel-card glass-card" aria-label="Available phone numbers">
             <div className="panel-card-heading">
-              <div className="panel-card-title"><Wifi size={17} /><h2>Available Numbers</h2></div>
-              <span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked · 20 workers` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span>
+              <div className="panel-card-title"><Wifi size={17} /><h2>{selectedApp ? `${selectedApp.name} Numbers` : 'Available Numbers'}</h2></div>
+              <div className="number-heading-actions">{selectedApp && <button type="button" className="app-filter-chip" onClick={() => setView('apps')}>{selectedApp.name}<span>Change app</span></button>}<span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked · 20 workers` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span></div>
             </div>
-            <p className="panel-card-description">Tap a verified number to open its live inbox. 2 points are charged only when a new SMS arrives.</p>
+            <p className="panel-card-description">{selectedApp ? `Tap a verified number to receive only messages matching ${selectedApp.name} app rules. 2 points are charged only for a matching OTP.` : 'Tap a verified number to open its live inbox. 2 points are charged only when a new OTP arrives.'}</p>
             {scanProgress.running && <div className="scan-progress" role="status"><span className="button-spinner" /> Checking with up to 20 workers · {scanProgress.checked} of {scanProgress.total}</div>}
             <label className="panel-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search numbers" aria-label="Search numbers" /><kbd>/</kbd></label>
 

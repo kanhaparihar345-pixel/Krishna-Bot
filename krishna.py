@@ -9897,7 +9897,7 @@ async def validate_device_for_number_selection(
     client_url = f"{url}/clients/{quote(dev_id, safe='')}.json"
     try:
         client_result = await fetch_json_async(
-            session, client_url, timeout=2.0, retries=0,
+            session, client_url, timeout=3.5, retries=1,
             return_details=True, source="number.selection_client_validate")
     except Exception:
         return False, "client_unverified"
@@ -9910,7 +9910,7 @@ async def validate_device_for_number_selection(
     messages_url = f"{url}/messages/{quote(dev_id, safe='')}.json"
     try:
         result = await fetch_json_async(
-            session, messages_url, timeout=2.5, retries=0,
+            session, messages_url, timeout=3.5, retries=1,
             return_details=True, source="number.selection_validate")
     except Exception:
         return False, "messages_unverified"
@@ -15245,59 +15245,86 @@ async def search_and_connect_device(
             item.get("key") not in seen_for_user
             for pool in all_pools.values() for item in pool):
         seen_for_user.clear()
-    best_match_rank: Optional[int] = None
+
+    # Keep every match, not only the first cached row: app pools and Watch
+    # records can temporarily point at stale Firebase nodes for the same SIM.
+    candidates = []
     for srv_name, pool in all_pools.items():
         for idx, item in enumerate(pool):
             match_rank = _search_match_rank(query_str, item)
-            if match_rank is not None and (
-                    best_match_rank is None or match_rank < best_match_rank):
-                best_match_rank = match_rank
-                found_item = item
-                real_sim_found = item["sim"]
-                matched_srv_name = srv_name
-                user_active_index[user_id] = (srv_name, idx)
+            if match_rank is not None:
+                candidates.append((match_rank, srv_name, idx, dict(item)))
 
-    # The notifier can detect a device just before the next pool refresh. In
-    # that short window, reuse its persisted Firebase endpoint so Search does
-    # not incorrectly report a number that was just announced online as absent.
-    if not found_item:
-        try:
-            await load_number_watch_requests()
-            target_number = exact_source_clean_number(query_str)
-            for watch in number_watch_requests.values():
-                if not isinstance(watch, dict) or watch.get("status") != "online":
+    try:
+        await load_number_watch_requests()
+        target_number = exact_source_clean_number(query_str)
+        for watch in number_watch_requests.values():
+            if not isinstance(watch, dict) or watch.get("status") != "online":
+                continue
+            watch_key = str(watch.get("key", ""))
+            if target_number:
+                if exact_source_clean_number(watch.get("number")) != target_number:
                     continue
-                if target_number:
-                    if exact_source_clean_number(watch.get("number")) != target_number:
-                        continue
-                elif str(query_str).casefold() not in str(watch.get("key", "")).casefold():
+                match_rank = 1
+            else:
+                match_rank = _search_match_rank(query_str, {
+                    "key": watch_key, "sim": watch.get("number")})
+                if match_rank is None:
                     continue
-                if not watch.get("url") or not watch.get("key"):
-                    continue
-                found_item = {
-                    "url": watch["url"],
-                    "key": str(watch["key"]),
-                    "sim": exact_source_clean_number(watch.get("number")) or watch.get("number"),
-                }
-                real_sim_found = found_item["sim"]
-                matched_srv_name = str(watch.get("server") or "Server 1")
-                user_active_index[user_id] = (matched_srv_name, -1)
+            if not watch.get("url") or not watch_key:
+                continue
+            watch_item = {
+                "url": str(watch["url"]).rstrip("/"),
+                "key": watch_key,
+                "sim": exact_source_clean_number(watch.get("number")) or watch.get("number"),
+            }
+            candidates.append((match_rank, str(watch.get("server") or "Server 1"), -1,
+                              watch_item))
+    except Exception as exc:
+        logger.warning("Watched-number search fallback failed (%s)", type(exc).__name__)
+
+    # Stable deduplication keeps the strongest match first and avoids hitting
+    # the same Firebase endpoint twice when a Watch and cache share a record.
+    candidates.sort(key=lambda candidate: candidate[0])
+    seen_endpoints = set()
+    ranked_candidates = []
+    for rank, srv_name, idx, item in candidates:
+        identity = (str(item.get("url", "")).rstrip("/"), str(item.get("key", "")))
+        if identity in seen_endpoints:
+            continue
+        seen_endpoints.add(identity)
+        ranked_candidates.append((rank, srv_name, idx, item))
+
+    if ranked_candidates:
+        validation_session = await get_http_session()
+        for rank, srv_name, idx, candidate in ranked_candidates[:10]:
+            try:
+                eligible, validation_reason = await validate_device_for_number_selection(
+                    validation_session, candidate)
+            except Exception as exc:
+                eligible, validation_reason = False, type(exc).__name__
+            if eligible:
+                found_item = candidate
+                real_sim_found = candidate.get("sim") or "Not Found"
+                matched_srv_name = srv_name
+                if idx >= 0:
+                    user_active_index[user_id] = (srv_name, idx)
+                else:
+                    user_active_index[user_id] = (srv_name, -1)
                 break
-        except Exception as exc:
-            logger.warning("Watched-number search fallback failed (%s)", type(exc).__name__)
+            logger.info(
+                "Number-search candidate skipped: user=%s device=%s reason=%s",
+                user_id, str(candidate.get("key", ""))[:32], validation_reason)
+
+    if ranked_candidates and not found_item:
+        logger.info(
+            "Number-search exhausted %s matching endpoint(s): user=%s query=%s",
+            min(len(ranked_candidates), 10), user_id, query_str[:32])
+        await reply_target.reply_text(
+            "Is number ka live check pass nahi hua (offline ya Firebase node unavailable). Dobara try karein.")
+        return
 
     if found_item:
-        try:
-            eligible, validation_reason = await validate_device_for_number_selection(
-                await get_http_session(), found_item)
-        except Exception:
-            eligible, validation_reason = False, "live_validation_failed"
-        if not eligible:
-            logger.info("Number-search selection rejected before assignment: user=%s device=%s reason=%s",
-                        user_id, str(found_item.get("key", ""))[:32], validation_reason)
-            await reply_target.reply_text(
-                "Is number ka live check pass nahi hua (offline ya Firebase node unavailable). Dobara try karein.")
-            return
         user_seen_devices.setdefault(user_id, set()).add(found_item["key"])
         session_started_ms = time.time() * 1000
         otp_cache_key = f"{user_id}_{found_item['key']}"

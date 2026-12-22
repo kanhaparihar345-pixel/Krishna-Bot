@@ -227,6 +227,7 @@ col_otps_count = db["otps_count"]
 col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
 col_user_pinned_apps = db["user_pinned_apps"]
+col_pending_otp_reveals = db["pending_otp_reveals"]
 
 ALERT_GROUP_USERNAME = os.getenv("ALERT_GROUP_USERNAME", "@KrishnaaAlerts")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
@@ -985,7 +986,9 @@ async def reconcile_historical_otp_number_charges() -> None:
             except (TypeError, ValueError):
                 continue
         rows = await col_user_otp_number_usage.find(
-            {}, {"user_id": 1}).to_list(length=None)
+            {"$or": [{"otp_unmasked": {"$exists": False}},
+                     {"otp_unmasked": True}]},
+            {"user_id": 1}).to_list(length=None)
         counts: Dict[int, int] = {}
         for row in rows:
             try:
@@ -1320,7 +1323,7 @@ async def claim_user_otp_number(
         "_id": f"{user_id}:{cleaned}", "user_id": int(user_id),
         "number": cleaned, "event_key": str(event_key),
         "received_at": str(received_at), "source": "delivered_otp",
-        "session_key": str(session_key),
+        "session_key": str(session_key), "otp_unmasked": False,
     }
     try:
         await col_user_otp_number_usage.insert_one(doc)
@@ -4095,6 +4098,44 @@ def create_background_task(context: Any, coroutine: Any, name: str) -> asyncio.T
     return asyncio.create_task(coroutine, name=name)
 
 
+def mask_otp_value(otp: Any) -> str:
+    """Mask an OTP while preserving its length for a safe preview."""
+    value = str(otp or "")
+    return "•" * len(value) if value else "••••"
+
+
+def mask_otp_in_text(text: str, otp: Any) -> str:
+    """Replace the extracted OTP everywhere in an SMS body with bullets."""
+    value = str(otp or "")
+    if not value:
+        return text
+    return str(text).replace(value, mask_otp_value(value))
+
+
+async def create_pending_otp_reveal(
+    token: str, user_id: int, full_text: str, masked_text: str,
+    charge_event_key: str,
+) -> bool:
+    """Persist the OTP until the owner explicitly presses Unmask OTP."""
+    try:
+        await col_pending_otp_reveals.update_one(
+            {"_id": token},
+            {"$set": {
+                "user_id": int(user_id),
+                "full_text": full_text,
+                "masked_text": masked_text,
+                "charge_event_key": charge_event_key,
+                "status": "pending",
+                "created_at": time.time(),
+            }},
+            upsert=True,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Could not persist pending OTP reveal (%s)", type(exc).__name__)
+        return False
+
+
 async def _send_otp_destination(
     bot: Any, chat_id: Any, text: str, reply_markup: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
@@ -4164,6 +4205,7 @@ async def _send_otp_destination(
 async def deliver_otp_notifications(
     context: Any, bot: Any, user_id: int, alert_chat_id: Any, private_text: str,
     group_text: str, reply_markup: Any, delivery_key: str,
+    alert_reply_markup: Any = None, delivery_metadata: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Confirm the user DM on the poll path; send the slower alert independently."""
     state = otp_notification_delivery_state.setdefault(
@@ -4179,6 +4221,8 @@ async def deliver_otp_notifications(
                 type(result).__name__)
             return False
         state["dm"] = True
+        if delivery_metadata is not None:
+            delivery_metadata["dm_message_id"] = result
         if isinstance(result, int):
             user_sent_msg_ids.setdefault(user_id, []).append(result)
 
@@ -4189,7 +4233,7 @@ async def deliver_otp_notifications(
                 for attempt in range(3):
                     try:
                         alert_result = await _send_otp_destination(
-                            bot, alert_chat_id, group_text, reply_markup,
+                            bot, alert_chat_id, group_text, alert_reply_markup,
                             semaphore=otp_alert_send_semaphore)
                     except asyncio.CancelledError:
                         raise
@@ -15912,8 +15956,8 @@ async def background_sms_checker(
                         safe_body = html.escape(str(text_body), quote=False)
                         safe_service_name = html.escape(str(service_name), quote=False)
                         balance_line = (
-                            f"<b>{fancy('Balance after OTP:')}</b> "
-                            f"<code>{balance_after_otp}</code>\n"
+                            f"<b>{fancy('Points:')}</b> "
+                            f"<code>{fancy('Deducted after Unmask OTP')}</code>\n"
                         )
 
                         service_line_priv = f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Service:')}</b> <code>{safe_service_name}</code>\n" if custom_app_name else ""
@@ -15939,6 +15983,9 @@ async def background_sms_checker(
                             if multiple_number_position is not None else ""
                         )
 
+                        full_otp_body = safe_body
+                        masked_otp = mask_otp_value(extracted_otp)
+                        masked_otp_body = mask_otp_in_text(full_otp_body, extracted_otp)
                         alert_text_priv = (
                             f"{dm_position_prefix}"
                             '<tg-emoji emoji-id="6260027284753750258">⬇️</tg-emoji> '
@@ -15953,10 +16000,10 @@ async def background_sms_checker(
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{extracted_otp}</code>\n\n"
+                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{masked_otp}</code>\n\n"
                             '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
                             '<b>𝐌ᴇssᴀɢᴇ:</b>\n'
-                            f"<code>{safe_body}</code>\n\n"
+                            f"<code>{masked_otp_body}</code>\n\n"
                             f"{balance_line}"
                             '━━━ <tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji> '
                             '𝐊ʀɪsʜɴᴀ 𝐗 𝐎ᴛᴘs '
@@ -15986,14 +16033,22 @@ async def background_sms_checker(
                             f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
                             f"<code>{safe_time}</code>\n\n"
                             f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
-                            f"<b>{fancy('OTP:')}</b> <code>{extracted_otp}</code>\n\n"
+                            f"<b>{fancy('OTP:')}</b> <code>{masked_otp}</code>\n\n"
                             f"<tg-emoji emoji-id=\"5040036030414062506\">😀</tg-emoji> "
-                            f"<code>{safe_body}</code>"
+                            f"<code>{masked_otp_body}</code>"
                         )
 
-                        btn_markup = InlineKeyboardMarkup([
-                            [InlineKeyboardButton(btn_fancy(title_case("Get Otp")), url=f"https://t.me/{BOT_USERNAME}?start=getotp")]
-                        ])
+                        reveal_token = uuid.uuid4().hex
+                        session_charge_event_key = f"otp-unmask:{reveal_token}"
+                        full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
+                        btn_markup = InlineKeyboardMarkup([[
+                            InlineKeyboardButton(btn_fancy("Unmask OTP"), callback_data=f"unmask_otp:{reveal_token}")
+                        ]])
+                        if not await create_pending_otp_reveal(
+                                reveal_token, user_id, full_alert_text_priv, alert_text_priv,
+                                session_charge_event_key):
+                            logger.warning("OTP reveal state unavailable; holding delivery for user %s", user_id)
+                            return
 
                         delivery_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
@@ -16009,10 +16064,20 @@ async def background_sms_checker(
                         logger.warning(
                             "OTP detected; attempting user DM for session=%s message=%s",
                             str(cache_key)[:80], str(latest_key)[:80])
+                        delivery_metadata: Dict[str, Any] = {}
                         delivered = await deliver_otp_notifications(
                             context, context.bot, user_id, ALERT_GROUP_USERNAME,
                             alert_text_priv, alert_text_group, btn_markup,
-                            delivery_key)
+                            delivery_key, alert_reply_markup=None,
+                            delivery_metadata=delivery_metadata)
+                        if delivered:
+                            await col_pending_otp_reveals.update_one(
+                                {"_id": reveal_token},
+                                {"$set": {
+                                    "message_id": delivery_metadata.get("dm_message_id"),
+                                    "chat_id": int(user_id),
+                                    "usage_id": f"{user_id}:{exact_source_clean_number(active_obj.get('sim', '')) or active_obj.get('sim', '')}",
+                                }})
                         if not delivered:
                             if new_number_claim:
                                 try:
@@ -16027,45 +16092,7 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # Notification is the first user-visible commitment.
-                        # Charge only after both destinations have confirmed the
-                        # OTP message, using the same durable idempotency key.
-                        try:
-                            if cache_key in session_otp_deducted_keys:
-                                live_charge_succeeded = False
-                                charged_balance = get_user_balance(user_id)
-                                charge_status = "already_charged"
-                            else:
-                                charge_lock = otp_balance_charge_locks.get(user_id)
-                                if charge_lock is None:
-                                    charge_lock = otp_balance_charge_locks[user_id] = asyncio.Lock()
-                                async with charge_lock:
-                                    live_charge_succeeded, charged_balance, charge_status = (
-                                        await deduct_otp_event_once_async(
-                                            user_id, session_charge_event_key))
-                            if charge_status in {
-                                    "charged", "already_charged",
-                                    "exempt_free_mode", "exempt_time_access"}:
-                                session_otp_deducted_keys.add(cache_key)
-                                balance_after_otp = charged_balance
-                                if live_charge_succeeded:
-                                    create_background_task(
-                                        context,
-                                        mark_automatic_otp_number_charge(
-                                            user_id, str(exact_source_clean_number(
-                                                active_obj.get("sim", "")) or active_obj.get("sim", ""))),
-                                        name="mark-otp-charge",
-                                    )
-                            else:
-                                logger.error(
-                                    "OTP delivered but post-delivery charge pending for user %s: charge_status=%s",
-                                    user_id, charge_status)
-                        except Exception as debit_exc:
-                            logger.exception(
-                                "OTP delivered but post-delivery charge failed for user %s (%s)",
-                                user_id, type(debit_exc).__name__)
-
-                        schedule_user_dashboard_refresh(context, user_id)
+                        # Points are charged only by the Unmask OTP callback.
 
                         history_time = datetime.now(
                             timezone(timedelta(hours=5, minutes=30))
@@ -20143,6 +20170,39 @@ async def button_handler(
 
     user_id = query.from_user.id
     chat = update.effective_chat
+    if data.startswith("unmask_otp:"):
+        token = data.split(":", 1)[1].strip()
+        if not token or not chat or chat.type != "private":
+            await safe_query_answer(query, "OTP ko sirf bot ke private chat mein unmask karein.", show_alert=True)
+            return
+        pending = await col_pending_otp_reveals.find_one({"_id": token, "user_id": int(user_id)})
+        if not pending:
+            await safe_query_answer(query, "Yeh OTP expire ho gaya hai.", show_alert=True)
+            return
+        if pending.get("status") == "revealed":
+            full_text = pending.get("full_text", "")
+            await query.edit_message_text(text=full_text, parse_mode="HTML")
+            await safe_query_answer(query, "OTP already unmasked hai.")
+            return
+        charged, _, charge_status = await deduct_otp_event_once_async(
+            user_id, str(pending.get("charge_event_key") or f"otp-unmask:{token}"))
+        if charge_status not in {"charged", "already_charged", "exempt_free_mode", "exempt_time_access"}:
+            await safe_query_answer(query, "Balance kam hai, OTP unmask nahi kiya gaya.", show_alert=True)
+            return
+        updated = await col_pending_otp_reveals.update_one(
+            {"_id": token, "user_id": int(user_id), "status": "pending"},
+            {"$set": {"status": "revealed", "revealed_at": time.time()}})
+        usage_id = pending.get("usage_id")
+        if usage_id:
+            await col_user_otp_number_usage.update_one(
+                {"_id": str(usage_id)},
+                {"$set": {"otp_unmasked": True, "otp_unmasked_at": time.time()}})
+        if getattr(updated, "matched_count", 0) == 0:
+            pending = await col_pending_otp_reveals.find_one({"_id": token, "user_id": int(user_id)})
+        await query.edit_message_text(text=pending.get("full_text", ""), parse_mode="HTML")
+        schedule_user_dashboard_refresh(context, user_id)
+        await safe_query_answer(query, "OTP unmasked ho gaya.")
+        return
     if data.startswith("direct_firebase_add:"):
         if not is_admin(user_id):
             return

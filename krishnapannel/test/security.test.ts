@@ -1,9 +1,12 @@
 import { createHash, createHmac } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims, verifyLiveCheckToken } from '../server/live-check.js';
 import { extractOtpCode, fingerprintMessageId, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
+import { validateDeviceForSelection } from '../server/validation.js';
+
+afterEach(() => vi.unstubAllGlobals());
 
 function signedTelegramPayload(botToken: string, fields: Record<string, string>): Record<string, string> {
   const check = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value}`).join('\n');
@@ -68,6 +71,14 @@ describe('Live inbox authorization', () => {
     expect(verifyLiveCheckToken(token, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBe(false);
     expect(() => createLiveCheckToken('', userId, deviceId, session, now)).toThrow();
   });
+
+  it('keeps refresh tokens bound to the original five-minute session deadline', () => {
+    const refreshed = createLiveCheckToken(secret, userId, deviceId, session, now + 120);
+    const claims = readLiveCheckClaims(refreshed, secret, userId, deviceId, now + 120);
+    expect(claims?.expiresAt).toBe(now + LIVE_CHECK_TTL_SECONDS);
+    expect(readLiveCheckClaims(refreshed, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBeNull();
+    expect(() => createLiveCheckToken(secret, userId, deviceId, session, now + LIVE_CHECK_TTL_SECONDS)).toThrow('expired');
+  });
 });
 
 describe('SMS normalization', () => {
@@ -100,6 +111,37 @@ describe('SMS normalization', () => {
     expect(fresh.map((message) => message.id)).toContain('arrivedDuringStart');
     expect(fresh.map((message) => message.id)).toContain('newWithoutTime');
     expect(fresh.map((message) => message.id)).not.toContain('old');
+  });
+});
+
+describe('Live number verification', () => {
+  const root = 'https://example-default-rtdb.firebaseio.com';
+  const key = 'device/with slash';
+
+  it('accepts an online client with an available messages node', async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const isMessages = String(input).includes('/messages/');
+      return new Response(JSON.stringify(isMessages ? {} : { status: 'online' }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(validateDeviceForSelection(root, key)).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('device%2Fwith%20slash.json');
+  });
+
+  it('rejects confirmed offline clients and candidates whose messages node is missing', async () => {
+    const offlineFetch = vi.fn(async () => new Response(JSON.stringify({ status: 'offline' }), { status: 200 }));
+    vi.stubGlobal('fetch', offlineFetch);
+    await expect(validateDeviceForSelection(root, key)).resolves.toBe(false);
+    expect(offlineFetch).toHaveBeenCalledTimes(1);
+
+    const missingFeedFetch = vi.fn(async (input: string | URL | Request) => {
+      if (String(input).includes('/messages/')) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify({ status: 'online' }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', missingFeedFetch);
+    await expect(validateDeviceForSelection(root, key)).resolves.toBe(false);
   });
 });
 

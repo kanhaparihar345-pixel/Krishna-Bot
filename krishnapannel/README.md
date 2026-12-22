@@ -1,6 +1,6 @@
 # Krishna OTP Panel
 
-This is the separate web application for the Krishna Bot number dashboard. It keeps Telegram sign-in, MongoDB reads/debits, and Firebase SMS reads in the server process; it does not modify the bot source. Tap a number to copy it, then choose `Check OTP` to start a live scan of that inbox while it remains open.
+This is the separate web application for the Krishna Bot number dashboard. It keeps Telegram sign-in, MongoDB reads/debits, and Firebase SMS reads in the server process; it does not modify the bot source. When the panel opens, it validates pool entries one at a time against the bot's Firebase client and messages nodes and adds only numbers that pass. Tap a verified number (or `Check OTP`) to open its stable live inbox; use the copy icon to copy the phone number.
 
 ## Run locally
 
@@ -18,4 +18,4 @@ The Telegram Login Widget also requires the bot's login domain to be configured 
 - `pnpm test`
 - `pnpm build`
 
-A valid `Check OTP` request charges 2 points through the bot's shared MongoDB ledger. The selected inbox refreshes every six seconds without an additional charge; closing it stops refreshes. No production balance was changed by the automated tests.
+A valid `Check OTP` request uses the bot's shared MongoDB balance rules. The selected inbox refreshes every five seconds for a fixed five-minute session; refreshes do not restart the timer. The back action and close control ask for confirmation before stopping the scan. OTP-bearing messages include a copy button. No production balance was changed by the automated tests.

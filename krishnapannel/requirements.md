@@ -3,11 +3,11 @@
 ## Requested behavior
 - Deliver a new hosted web app separate from the existing Krishna Bot and keep the supplied OTPanel HTML's visual style.
 - Remove the initial Saved Accounts / New Account or add-panel/account flow; after sign-in, open directly to the main dashboard.
-- Show the bot's configured Server One / Server Two-style sections and their available phone numbers.
+- Show the bot's configured Server One / Server Two-style sections; validate candidates one by one on panel load and append only numbers that pass the live availability check.
 - Include a user Profile section and the user's existing balance from the bot's MongoDB data.
-- Tapping a phone number copies it to the clipboard. Its `Check OTP` action opens that number's SMS box and starts a six-second live refresh while the box remains open.
+- Tapping a verified number or its `Check OTP` action opens that number's SMS box; a separate copy control copies the number.
 - Every valid Check OTP action costs exactly 2 points, charged against that same Telegram user's bot balance.
-- The active inbox's follow-up refreshes do not deduct more points. Close the inbox to stop its live refresh; do not scan every number in the background.
+- The selected inbox remains stable, refreshes every five seconds for a fixed five-minute session, and does not restart its timer on refresh. Back/close must ask for confirmation before stopping the scan; do not scan all inboxes in the background.
 
 ## Authorization and data rules
 - Use the existing bot Mongo database and collections; do not modify the bot repository for this separate panel.
@@ -21,7 +21,7 @@
 ## Screen and interaction rules
 - The direct post-login landing page is the dashboard; Profile is reachable from app navigation.
 - Numbers are from the persisted bot server pool; hide numbers already marked used by that Telegram user.
-- `Check OTP` performs the paid initial read and displays messages in a focused box. Subsequent authorized refreshes update that same inbox every six seconds only while open and while the page is visible.
+- `Check OTP` displays messages in a focused box. Subsequent authorized refreshes update that same inbox every five seconds only while open, before the five-minute expiry, and while the page is visible. OTP-bearing messages have a copy button.
 - The WebDev app has its own hosted project/runtime and does not touch the bot's runtime or files.
 
 ## Known integration boundary

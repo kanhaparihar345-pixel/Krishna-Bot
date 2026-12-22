@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
-export const LIVE_CHECK_TTL_SECONDS = 60 * 60;
+export const LIVE_CHECK_TTL_SECONDS = 5 * 60;
 const TOKEN_DOMAIN = 'krishna-otp-panel-live-check-v2';
 const MAX_BASELINE_HASHES = 100;
 
@@ -34,13 +34,15 @@ export function createLiveCheckToken(
     || session.baselineHashes.some((hash) => !/^[A-Za-z0-9_-]{43}$/.test(hash))) {
     throw new Error('Invalid live-check token parameters');
   }
+  const sessionExpiresAt = Math.floor(session.startedAtMs / 1000) + LIVE_CHECK_TTL_SECONDS;
+  if (sessionExpiresAt <= nowSeconds) throw new Error('Live-check session has expired');
   const payload: LiveCheckClaims = {
     userId,
     deviceId,
     actionId: session.actionId,
     startedAtMs: session.startedAtMs,
     baselineHashes: [...new Set(session.baselineHashes)],
-    expiresAt: nowSeconds + LIVE_CHECK_TTL_SECONDS,
+    expiresAt: sessionExpiresAt,
     nonce: randomBytes(16).toString('base64url'),
   };
   const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
@@ -75,7 +77,7 @@ export function readLiveCheckClaims(
       || typeof payload.expiresAt !== 'number'
       || !Number.isSafeInteger(payload.expiresAt)
       || payload.expiresAt <= nowSeconds
-      || payload.expiresAt > nowSeconds + LIVE_CHECK_TTL_SECONDS
+      || payload.expiresAt !== Math.floor(payload.startedAtMs! / 1000) + LIVE_CHECK_TTL_SECONDS
       || typeof payload.nonce !== 'string'
       || !/^[A-Za-z0-9_-]{20,30}$/.test(payload.nonce)
       || typeof payload.actionId !== 'string'

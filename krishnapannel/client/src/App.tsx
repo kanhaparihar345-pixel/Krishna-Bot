@@ -41,6 +41,7 @@ interface MessageDialog {
   messages: SmsMessage[];
   liveToken?: string;
   checkedAt?: string;
+  expiresAt?: number;
   refreshError?: string;
   explanation?: string;
   charged?: boolean;
@@ -58,6 +59,12 @@ interface TelegramWebApp {
   initData: string;
   ready: () => void;
   expand: () => void;
+  BackButton?: {
+    show: () => void;
+    hide: () => void;
+    onClick: (callback: () => void) => void;
+    offClick: (callback: () => void) => void;
+  };
 }
 interface ApiError {
   error?: string;
@@ -67,6 +74,7 @@ interface ApiError {
 }
 
 const formatBalance = (value: number) => new Intl.NumberFormat('en-US').format(value);
+const formatTimer = (seconds: number) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 const displayName = (user: PanelUser | null) => {
   if (!user) return 'Krishna user';
   return [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username || 'Krishna user';
@@ -83,10 +91,17 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [busyNumber, setBusyNumber] = useState('');
   const [dialog, setDialog] = useState<MessageDialog | null>(null);
+  const [cancelConfirm, setCancelConfirm] = useState(false);
+  const [scanProgress, setScanProgress] = useState({ checked: 0, total: 0, running: false });
+  const [checkingNumber, setCheckingNumber] = useState('');
+  const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [notice, setNotice] = useState('');
   const loginMount = useRef<HTMLDivElement>(null);
+  const scanGeneration = useRef(0);
+  const allowHistoryBack = useRef(false);
 
   const loadAccount = useCallback(async () => {
+    const generation = ++scanGeneration.current;
     setAuth('loading');
     try {
       const profileResponse = await fetch('/api/me');
@@ -105,8 +120,33 @@ export default function App() {
       const result = await serverResponse.json() as { servers: ServerSection[] };
       setUser(profile.user);
       setBalance(profile.balance);
-      setServers(result.servers ?? []);
+      const candidates = (result.servers ?? []).flatMap((server) => server.numbers.map((number) => ({ server: server.name, number })));
+      setServers((result.servers ?? []).map((server) => ({ ...server, numbers: [] })));
+      setScanProgress({ checked: 0, total: candidates.length, running: candidates.length > 0 });
       setAuth('ready');
+      for (let index = 0; index < candidates.length; index += 1) {
+        if (scanGeneration.current !== generation) return;
+        const candidate = candidates[index]!;
+        setCheckingNumber(candidate.number.number);
+        try {
+          const verification = await fetch('/api/verify-number', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ deviceId: candidate.number.id }),
+          });
+          const check = await verification.json() as { available?: boolean };
+          if (verification.ok && check.available && scanGeneration.current === generation) {
+            setServers((current) => current.map((server) => server.name === candidate.server
+              ? { ...server, numbers: server.numbers.some((item) => item.id === candidate.number.id)
+                ? server.numbers : [...server.numbers, candidate.number] }
+              : server));
+          }
+        } catch {
+          // A failed or indeterminate verification is not added to the available pool.
+        }
+        if (scanGeneration.current === generation) setScanProgress({ checked: index + 1, total: candidates.length, running: index + 1 < candidates.length });
+      }
+      if (scanGeneration.current === generation) setCheckingNumber('');
     } catch {
       setAuth('service-error');
     }
@@ -185,6 +225,48 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const requestCancelSession = useCallback(() => setCancelConfirm(true), []);
+
+  const confirmCancelSession = useCallback(() => {
+    setCancelConfirm(false);
+    setDialog(null);
+    allowHistoryBack.current = true;
+    window.history.back();
+  }, []);
+
+  useEffect(() => {
+    if (!dialog) return;
+    const marker = { krishnaOtpSession: dialog.deviceId };
+    window.history.pushState(marker, '', window.location.href);
+    const onPopState = () => {
+      if (allowHistoryBack.current) {
+        allowHistoryBack.current = false;
+        return;
+      }
+      window.history.pushState(marker, '', window.location.href);
+      setCancelConfirm(true);
+    };
+    window.addEventListener('popstate', onPopState);
+    const backButton = window.Telegram?.WebApp?.BackButton;
+    backButton?.show();
+    backButton?.onClick(requestCancelSession);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      backButton?.offClick(requestCancelSession);
+      backButton?.hide();
+    };
+  }, [dialog?.deviceId, requestCancelSession]);
+
+  useEffect(() => {
+    if (!dialog || (dialog.state !== 'loading' && !dialog.liveToken)) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dialog?.deviceId, dialog?.liveToken, dialog?.state]);
+
   useEffect(() => {
     const deviceId = dialog?.deviceId;
     const liveToken = dialog?.liveToken;
@@ -204,7 +286,7 @@ export default function App() {
           body: JSON.stringify({ deviceId, liveToken }),
           signal: controller.signal,
         });
-        const result = await response.json() as { messages?: SmsMessage[]; checkedAt?: string; liveToken?: string; error?: string; balance?: number; charged?: boolean };
+        const result = await response.json() as { messages?: SmsMessage[]; checkedAt?: string; liveToken?: string; error?: string; balance?: number; charged?: boolean; expiresAt?: number };
         if (!active) return;
         if (response.status === 410) {
           setDialog((current) => current?.liveToken === liveToken ? {
@@ -238,6 +320,7 @@ export default function App() {
             messages,
             liveToken: result.liveToken ?? liveToken,
             checkedAt: result.checkedAt,
+            expiresAt: result.expiresAt ?? current.expiresAt,
             charged: result.charged ?? current.charged ?? false,
             refreshError: undefined,
           };
@@ -252,7 +335,7 @@ export default function App() {
       }
     };
 
-    const timer = window.setInterval(() => void refresh(), 6_000);
+    const timer = window.setInterval(() => void refresh(), 5_000);
     const onVisibilityChange = () => { if (!document.hidden) void refresh(); };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
@@ -262,6 +345,27 @@ export default function App() {
       controller?.abort();
     };
   }, [dialog?.deviceId, dialog?.liveToken, dialog?.state]);
+
+  useEffect(() => {
+    if (!dialog?.expiresAt || dialog.state !== 'success' || !dialog.liveToken) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const remaining = Math.max(0, Math.ceil((dialog.expiresAt! - Date.now()) / 1000));
+      setRemainingSeconds(remaining);
+      if (remaining === 0) {
+        setDialog((current) => current?.deviceId === dialog.deviceId ? {
+          ...current,
+          liveToken: undefined,
+          refreshError: undefined,
+        } : current);
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1_000);
+    return () => window.clearInterval(timer);
+  }, [dialog?.deviceId, dialog?.expiresAt, dialog?.liveToken, dialog?.state]);
 
   const handleCheckOtp = async (number: NumberEntry) => {
     setBusyNumber(number.id);
@@ -274,7 +378,7 @@ export default function App() {
       });
       const result = await response.json() as ApiError & {
         number?: string; server?: string; messages?: SmsMessage[]; charged?: boolean;
-        liveToken?: string; checkedAt?: string;
+        liveToken?: string; checkedAt?: string; expiresAt?: number;
       };
       if (typeof result.balance === 'number') setBalance(result.balance);
       if (response.status === 402) {
@@ -294,6 +398,7 @@ export default function App() {
         messages: result.messages ?? [],
         liveToken: result.liveToken,
         checkedAt: result.checkedAt,
+        expiresAt: result.expiresAt,
         charged: result.charged ?? false,
       });
     } catch {
@@ -331,6 +436,9 @@ export default function App() {
   };
 
   const signOut = async () => {
+    scanGeneration.current += 1;
+    setScanProgress((current) => ({ ...current, running: false }));
+    setCheckingNumber('');
     try {
       await fetch('/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     } finally {
@@ -432,9 +540,10 @@ export default function App() {
           <section className="panel-card glass-card" aria-label="Available phone numbers">
             <div className="panel-card-heading">
               <div className="panel-card-title"><Wifi size={17} /><h2>Available Numbers</h2></div>
-              <span className="panel-count">{totalNumbers} {totalNumbers === 1 ? 'number' : 'numbers'}</span>
+              <span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span>
             </div>
-            <p className="panel-card-description">Choose a number to copy it. 2 points are charged only when a new SMS arrives.</p>
+            <p className="panel-card-description">Tap a verified number to open its live inbox. 2 points are charged only when a new SMS arrives.</p>
+            {scanProgress.running && <div className="scan-progress" role="status"><span className="button-spinner" /> Checking {checkingNumber || 'next number'} · {scanProgress.checked} of {scanProgress.total}</div>}
             <label className="panel-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search numbers" aria-label="Search numbers" /><kbd>/</kbd></label>
 
             <div className="panel-list">
@@ -444,18 +553,20 @@ export default function App() {
                   {server.numbers.length ? server.numbers.map((number) => (
                     <article className="ot-panel-row number-row" key={number.id}>
                       <div className="number-row-icon"><Smartphone size={16} /></div>
-                      <button className="number-row-copy" type="button" onClick={() => void copyNumber(number.number)} title="Tap to copy number" aria-label={`Copy phone number ${number.number}`}>
-                        <strong>{number.number}</strong><span>{server.name} · Available</span>
+                      <button className="number-row-copy" type="button" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id} title="Open live inbox" aria-label={`Open live inbox for ${number.number}`}>
+                        <strong>{number.number}</strong><span>{server.name} · Verified · Tap to scan</span>
                       </button>
+                      <button className="number-copy-icon" type="button" onClick={() => void copyNumber(number.number)} title="Copy phone number" aria-label={`Copy phone number ${number.number}`}><Copy size={13} /></button>
                       <button className="number-row-check" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id}>
                         {busyNumber === number.id ? <span className="button-spinner" /> : <MessageSquareText size={14} />}
                         <span>{busyNumber === number.id ? 'Opening…' : 'Check OTP'}</span>
                       </button>
                     </article>
-                  )) : <div className="panel-empty-row"><Smartphone size={15} /><span>No numbers available</span></div>}
+                  )) : <div className="panel-empty-row"><Smartphone size={15} /><span>{scanProgress.running ? 'Checking for verified numbers…' : 'No verified numbers available'}</span></div>}
                 </section>
               ))}
-              {!servers.length && <div className="panel-empty"><Wifi size={29} /><strong>No numbers available</strong><span>Configured number pools will appear here.</span></div>}
+              {!servers.length && <div className="panel-empty"><Wifi size={29} /><strong>{scanProgress.running ? 'Checking number pool' : 'No numbers available'}</strong><span>{scanProgress.running ? 'Numbers will appear one by one after they pass the live check.' : 'Configured number pools will appear here.'}</span></div>}
+              {servers.length > 0 && !scanProgress.running && scanProgress.total > 0 && totalNumbers === 0 && <div className="panel-empty panel-search-empty"><Wifi size={25} /><strong>No verified online numbers</strong><span>The bot check did not find an available number right now.</span></div>}
               {servers.length > 0 && query.trim() && filteredServers.every((server) => server.numbers.length === 0) && <div className="panel-empty panel-search-empty"><Search size={25} /><strong>No matching numbers</strong><span>Try another search.</span></div>}
             </div>
 
@@ -480,7 +591,7 @@ export default function App() {
         <footer className="panel-footer"><span className="panel-footer-brand">KRISHNA BOT</span><span>Secure OTP control panel · Telegram linked</span></footer>
       </main>
       {notice && <div className="toast"><Check size={15} /> {notice}</div>}
-      {dialog && <MessageModal dialog={dialog} onClose={() => setDialog(null)} onCopyOtp={(otp) => void copyOtp(otp)} />}
+      {dialog && <MessageModal dialog={dialog} remainingSeconds={remainingSeconds} cancelConfirm={cancelConfirm} onClose={requestCancelSession} onCancelConfirm={() => setCancelConfirm(false)} onConfirmCancel={confirmCancelSession} onCopyOtp={(otp) => void copyOtp(otp)} />}
     </div>
   );
 }
@@ -503,23 +614,25 @@ function StatusScreen({ icon, title, detail, action }: { icon: React.ReactNode; 
   return <div className="auth-screen"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><section className="status-card glass-card"><div className="metric-icon blue status-icon">{icon}</div><div className="eyebrow">KRISHNA BOT · OTP PANEL</div><h1>{title}</h1><p>{detail}</p>{action}<div className="status-foot"><ShieldCheck size={14} /> Secure Telegram-linked access</div></section></div>;
 }
 
-function MessageModal({ dialog, onClose, onCopyOtp }: { dialog: MessageDialog; onClose: () => void; onCopyOtp: (otp: string) => void }) {
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+function MessageModal({ dialog, remainingSeconds, cancelConfirm, onClose, onCancelConfirm, onConfirmCancel, onCopyOtp }: { dialog: MessageDialog; remainingSeconds: number; cancelConfirm: boolean; onClose: () => void; onCancelConfirm: () => void; onConfirmCancel: () => void; onCopyOtp: (otp: string) => void }) {
+  return <div className="modal-backdrop" role="presentation">
     <section className="message-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="message-title">
       <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><h2 id="message-title">{dialog.number}</h2><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Close message box" onClick={onClose}><X size={18} /></button></header>
-      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live inbox · refreshing every 6s</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className="charge-chip"><Coins size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
+      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live inbox · refreshing every 5s</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className="charge-chip"><Coins size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
+      {dialog.state === 'success' && dialog.expiresAt && <div className="session-timer" role="timer" aria-label={`Session time remaining ${formatTimer(remainingSeconds)}`}><span>{dialog.liveToken ? 'SESSION TIME LEFT' : 'SESSION ENDED'}</span><strong>{formatTimer(remainingSeconds)}</strong><small>{dialog.liveToken ? 'This inbox stays open while it scans' : 'The five-minute scan is complete'}</small></div>}
       <div className="message-list">
         {dialog.state === 'loading' && <div className="message-state"><span className="button-spinner" /><strong>Checking inbox…</strong><span>Retrieving messages for this number.</span></div>}
         {dialog.state === 'error' && <div className="message-state error-state"><div className="message-state-icon"><Activity size={18} /></div><strong>Inbox not available</strong><span>{dialog.explanation}</span></div>}
         {dialog.refreshError && <div className="refresh-warning" role="status">{dialog.refreshError}</div>}
-        {dialog.state === 'success' && dialog.messages.length === 0 && <div className="message-state"><div className="message-state-icon"><ArrowDownLeft size={18} /></div><strong>No messages yet</strong><span>{dialog.liveToken ? 'Waiting for a new SMS. No points are deducted until one arrives.' : 'The live session ended. Select Check OTP to start a new scan.'}</span></div>}
+        {dialog.state === 'success' && dialog.messages.length === 0 && <div className="message-state"><div className="message-state-icon"><ArrowDownLeft size={18} /></div><strong>No messages yet</strong><span>{dialog.liveToken ? 'Waiting for a new SMS. No points are deducted until one arrives.' : 'The five-minute session ended. Open a number again to start a new scan.'}</span></div>}
         {dialog.state === 'success' && dialog.messages.length > 0 && <>
           <div className="message-count"><span>{dialog.messages.length} {dialog.messages.length === 1 ? 'message' : 'messages'}</span><span>Updated {dialog.checkedAt ? new Date(dialog.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'just now'}</span></div>
           {dialog.messages.map((message) => <article className="sms-card" key={message.id}><div className="sms-head"><span className="sms-sender">{message.sender || 'Message'}</span><div className="sms-actions"><time>{message.receivedAt ? new Date(message.receivedAt).toLocaleString() : 'Time unavailable'}</time>{message.otp && <button className="copy-otp-button" type="button" onClick={() => onCopyOtp(message.otp!)} aria-label={`Copy OTP code ${message.otp}`}><Copy size={12} /> Copy OTP</button>}</div></div><p>{message.text}</p></article>)}
         </>}
       </div>
-      <footer className="modal-footer"><span><ShieldCheck size={13} /> Visible only in your signed-in panel</span><button className="modal-done" onClick={onClose}>Close</button></footer>
+      <footer className="modal-footer"><span><ShieldCheck size={13} /> Selected inbox stays open until you cancel or time ends</span><button className="modal-done" onClick={onClose}>{dialog.liveToken ? 'Cancel session' : 'Close'}</button></footer>
     </section>
+    {cancelConfirm && <div className="cancel-confirm-backdrop" role="presentation"><section className="cancel-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="cancel-session-title"><div className="cancel-confirm-icon"><X size={18} /></div><h3 id="cancel-session-title">Are you sure you want to cancel?</h3><p>The live scan for <strong>{dialog.number}</strong> will stop. You can reopen it from the number list.</p><div className="cancel-confirm-actions"><button type="button" className="cancel-keep" onClick={onCancelConfirm}>Keep scanning</button><button type="button" className="cancel-stop" onClick={onConfirmCancel}>Cancel session</button></div></section></div>}
   </div>;
 }
 

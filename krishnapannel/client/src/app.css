@@ -412,3 +412,30 @@ body { background: #080808; }
   .sms-actions { gap: 5px; }
   .copy-otp-button { min-height: 24px; padding: 0 6px; font-size: 7px; }
 }
+
+
+/* Live verified-number scan and stable five-minute inbox session */
+.scan-progress { display:flex; align-items:center; gap:8px; margin:-5px 0 11px; padding:8px 10px; border:1px solid rgba(59,130,246,.18); border-radius:10px; color:#a9c8ec; background:rgba(37,99,235,.07); font-size:9px; }
+.scan-progress .button-spinner { width:12px; height:12px; flex:none; }
+.number-row-copy:disabled { cursor:wait; }
+.number-copy-icon { width:29px; height:29px; display:grid; flex:none; place-items:center; padding:0; border:1px solid rgba(148,163,184,.18); border-radius:8px; color:#8492a4; background:rgba(255,255,255,.025); cursor:pointer; }
+.number-copy-icon:hover { color:#d7e8fc; border-color:rgba(96,165,250,.4); background:rgba(37,99,235,.12); }
+.session-timer { display:flex; flex-direction:column; align-items:center; gap:3px; padding:13px 14px 12px; border-bottom:1px solid rgba(148,184,255,.08); background:radial-gradient(ellipse at center,rgba(37,99,235,.12),transparent 70%); }
+.session-timer > span { color:#8ba1bd; font-size:8px; font-weight:700; letter-spacing:.18em; }
+.session-timer strong { color:#eff6ff; font:700 clamp(31px,8vw,40px)/1 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.04em; font-variant-numeric:tabular-nums; text-shadow:0 0 22px rgba(96,165,250,.28); }
+.session-timer small { color:#71839d; font-size:8px; }
+.cancel-confirm-backdrop { position:fixed; z-index:25; inset:0; display:grid; place-items:center; padding:18px; background:rgba(1,3,8,.78); backdrop-filter:blur(8px); }
+.cancel-confirm-card { width:min(100%,360px); padding:22px; border:1px solid rgba(148,184,255,.16); border-radius:18px; color:#e7edf7; background:linear-gradient(160deg,#151922,#0c1018); box-shadow:0 25px 80px rgba(0,0,0,.66); text-align:center; }
+.cancel-confirm-icon { width:40px; height:40px; display:grid; place-items:center; margin:0 auto 12px; border:1px solid rgba(248,113,113,.24); border-radius:13px; color:#f7a3a3; background:rgba(127,29,29,.13); }
+.cancel-confirm-card h3 { margin:0 0 7px; color:#f4f6fb; font-size:15px; }
+.cancel-confirm-card p { margin:0; color:#909db0; font-size:10px; line-height:1.55; }
+.cancel-confirm-card p strong { color:#dbeafe; font-variant-numeric:tabular-nums; }
+.cancel-confirm-actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:17px; }
+.cancel-confirm-actions button { min-height:38px; border-radius:9px; font-size:10px; font-weight:700; cursor:pointer; }
+.cancel-keep { border:1px solid rgba(59,130,246,.3); color:#dcecff; background:rgba(37,99,235,.18); }
+.cancel-stop { border:1px solid rgba(248,113,113,.28); color:#ffc1c1; background:rgba(127,29,29,.18); }
+@media (max-width:480px) {
+  .number-copy-icon { width:26px; height:26px; }
+  .session-timer { padding:11px 12px 10px; }
+  .cancel-confirm-card { padding:20px 17px; }
+}

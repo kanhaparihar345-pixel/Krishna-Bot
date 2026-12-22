@@ -6,8 +6,9 @@ import { createServer as createViteServer } from 'vite';
 import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
 import { getBotDatabase } from './db.js';
-import { createLiveCheckToken, readLiveCheckClaims } from './live-check.js';
+import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims } from './live-check.js';
 import { fetchFirebaseMessages, fingerprintMessageId, messagesSinceCheckStart } from './messages.js';
+import { validateDeviceForSelection } from './validation.js';
 import {
   clearSessionCookie,
   decodeSession,
@@ -145,6 +146,22 @@ app.get('/api/servers', requireLogin, async (_req, res) => {
   }
 });
 
+app.post('/api/verify-number', requireSameSiteJson, requireLogin, async (req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
+  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_number_request');
+
+  try {
+    const db = await getBotDatabase();
+    const device = await resolveDevice(db, principal.id, deviceId);
+    if (!device) return res.json({ available: false });
+    const available = await validateDeviceForSelection(device.url, device.key);
+    return res.json({ available });
+  } catch {
+    return res.json({ available: false });
+  }
+});
+
 app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) => {
   const principal = res.locals.principal as PanelSession;
   const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
@@ -186,6 +203,7 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
       charged: false,
       liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
       checkedAt: new Date(startedAtMs).toISOString(),
+      expiresAt: startedAtMs + LIVE_CHECK_TTL_SECONDS * 1000,
     });
   } catch {
     return apiError(res, 503, 'check_service_unavailable');
@@ -235,6 +253,7 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
       ...(charged !== undefined ? { charged } : {}),
       liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
       checkedAt: new Date().toISOString(),
+      expiresAt: claims.expiresAt * 1000,
     });
   } catch {
     return apiError(res, 502, 'sms_feed_unavailable');

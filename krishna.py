@@ -1502,7 +1502,7 @@ bot_settings: Dict[str, Any] = {
 
 DEFAULT_SEARCH_COST = 1
 MAX_SEARCH_COST = 1000
-DEFAULT_OTP_COST = 2
+DEFAULT_OTP_COST = 3
 MAX_OTP_COST = 1_000_000
 
 
@@ -2108,7 +2108,7 @@ async def load_all_from_mongodb():
         db_load_doc(col_settings, "admin_users", [OWNER_ID]),
         db_load_doc(col_settings, "premium_users", []),
         db_load_required_user_state(),
-        db_load_doc(col_settings, "bot_settings", {"otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "fast_deposit_enabled": True, "slow_deposit_enabled": True, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
+        db_load_doc(col_settings, "bot_settings", {"otp_cost": 3, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "fast_deposit_enabled": True, "slow_deposit_enabled": True, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
         db_load_doc(col_channels, "required_channels", []),
         db_load_doc(col_groups, "required_groups", []),
         db_load_doc(col_join_requests, "join_requests", {}),
@@ -2131,6 +2131,15 @@ async def load_all_from_mongodb():
         db_load_doc(col_servers, "cached_device_pool", None),
         db_load_doc(col_servers, FIREBASE_SCAN_STATE_DOC_ID, {}),
     )
+    # Apply the requested one-time price migration from the previous default
+    # without overwriting a deliberately configured non-default admin price.
+    if (isinstance(bot_settings, dict)
+            and bot_settings.get("otp_cost") == 2
+            and not bot_settings.get("otp_cost_v3_migrated")):
+        bot_settings["otp_cost"] = 3
+        bot_settings["otp_cost_v3_migrated"] = True
+        await db_save_doc(col_settings, "bot_settings", bot_settings)
+
     # A manual server reset intentionally removes the whole servers collection.
     # Recreate the authoritative config document before admin uploads begin;
     # otherwise upload_firebase_urls() rejects the missing document and rolls
@@ -16049,7 +16058,10 @@ async def background_sms_checker(
                         )
 
                         reveal_token = uuid.uuid4().hex
-                        session_charge_event_key = f"otp-unmask:{reveal_token}"
+                        # One charge per number/session: all OTP reveals from
+                        # this same session reuse one durable charge key.
+                        session_charge_event_key = (
+                            f"otp-unmask-session:{claim_session_key}")
                         full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
                         # Private DM: only the owner can reveal the OTP.
                         btn_markup = InlineKeyboardMarkup([[

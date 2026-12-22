@@ -307,7 +307,7 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return apiError(res, 404, 'number_unavailable');
     const feed = await fetchFirebaseMessages(device.url, device.key);
-    let messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs, !claims.appKey);
+    let messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs, false);
     if (claims.appKey) {
       const appRecord = await readAppRecord(db, claims.appKey);
       if (appRecord === null) return apiError(res, 410, 'selected_app_unavailable');
@@ -339,17 +339,10 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
       }
     }
 
-    const session = {
-      actionId: claims.actionId,
-      startedAtMs: claims.startedAtMs,
-      baselineHashes: claims.baselineHashes,
-      ...(claims.appKey ? { appKey: claims.appKey } : {}),
-    };
     return res.json({
       messages,
       ...(balance !== undefined ? { balance } : {}),
       ...(charged !== undefined ? { charged } : {}),
-      liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
       checkedAt: new Date().toISOString(),
       expiresAt: claims.expiresAt * 1000,
     });

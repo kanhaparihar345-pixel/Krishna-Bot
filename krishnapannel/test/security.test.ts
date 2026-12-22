@@ -67,7 +67,7 @@ describe('Live inbox authorization', () => {
   it('rejects a changed signature, an expired token, and an invalid secret', () => {
     const token = createLiveCheckToken(secret, userId, deviceId, session, now);
     const [payload, signature = ''] = token.split('.');
-    const tampered = `${payload}.${signature.slice(0, -1)}${signature.endsWith('A') ? 'B' : 'A'}`;
+    const tampered = `${payload}.${signature.startsWith('A') ? 'B' : 'A'}${signature.slice(1)}`;
     expect(verifyLiveCheckToken(tampered, secret, userId, deviceId, now)).toBe(false);
     expect(verifyLiveCheckToken(token, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBe(false);
     expect(() => createLiveCheckToken('', userId, deviceId, session, now)).toThrow();
@@ -114,6 +114,7 @@ describe('SMS normalization', () => {
     const messages = normalizeSmsFeed({
       old: { message: 'Old code 111111', timestamp: startedAtMs - 1000 },
       arrivedDuringStart: { message: 'Your verification code: 222222', timestamp: startedAtMs + 1000 },
+      newWithoutOtp: { message: 'Your request is being processed', timestamp: startedAtMs + 2000 },
       newWithoutTime: 'Your OTP is 333333',
     });
     const fresh = messagesSinceCheckStart(messages, [fingerprintMessageId('old')], startedAtMs);
@@ -122,6 +123,9 @@ describe('SMS normalization', () => {
     expect(fresh.map((message) => message.id)).not.toContain('old');
     expect(fresh.map((message) => message.id)).not.toContain('phone');
     expect(fresh.every((message) => Boolean(message.otp))).toBe(true);
+    const allNewMessages = messagesSinceCheckStart(messages, [fingerprintMessageId('old')], startedAtMs, false);
+    expect(allNewMessages.map((message) => message.id)).toContain('newWithoutOtp');
+    expect(allNewMessages.find((message) => message.id === 'newWithoutOtp')?.otp).toBeUndefined();
   });
 
   it('limits previous-message lookup to the two minutes before scan start', () => {

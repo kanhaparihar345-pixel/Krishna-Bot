@@ -543,14 +543,14 @@ export default function App() {
   }, [dialog?.deviceId, dialog?.liveToken, dialog?.state]);
 
   useEffect(() => {
-    if (!dialog?.expiresAt || dialog.state !== 'success' || !dialog.liveToken) {
+    if (!dialog?.expiresAt || (dialog.state !== 'loading' && (dialog.state !== 'success' || !dialog.liveToken))) {
       setRemainingSeconds(0);
       return;
     }
     const updateRemaining = () => {
       const remaining = Math.max(0, Math.ceil((dialog.expiresAt! - Date.now()) / 1000));
       setRemainingSeconds(remaining);
-      if (remaining === 0) {
+      if (remaining === 0 && dialog.state === 'success') {
         setDialog((current) => current?.deviceId === dialog.deviceId ? {
           ...current,
           liveToken: undefined,
@@ -565,7 +565,7 @@ export default function App() {
 
   const handleCheckOtp = async (number: NumberEntry) => {
     setBusyNumber(number.id);
-    setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'loading', messages: [], charged: false });
+    setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'loading', messages: [], charged: false, expiresAt: Date.now() + 5 * 60_000 });
     try {
       const response = await fetch('/api/check-otp', {
         method: 'POST',
@@ -963,8 +963,8 @@ function MessageModal({ dialog, remainingSeconds, cancelConfirm, canNextNumber, 
   return <div className="modal-backdrop" role="presentation">
     <section className="message-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="message-title">
       <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><div className="modal-number-line"><h2 id="message-title">{dialog.number}</h2><button type="button" className="modal-copy-number" onClick={() => onCopyNumber(dialog.number)} aria-label={`Copy phone number ${dialog.number}`}><Copy size={12} /> Copy</button></div><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Back to number list" onClick={onClose}><ArrowLeft size={17} /></button></header>
-      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live scan · checking every second</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className={`charge-chip ${dialog.liveToken && !dialog.charged ? 'charge-waiting' : ''}`}><Coins className={dialog.liveToken && !dialog.charged ? 'coin-spin' : ''} size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
-      {dialog.state === 'success' && dialog.expiresAt && <div className="session-timer" role="timer" aria-label={`Session time remaining ${formatTimer(remainingSeconds)}`}><span>{dialog.liveToken ? 'SESSION TIME LEFT' : 'SESSION ENDED'}</span><strong>{formatTimer(remainingSeconds)}</strong><small>{dialog.liveToken ? 'This inbox stays open while it scans' : 'The five-minute scan is complete'}</small></div>}
+      <div className="modal-cost-row"><span>{dialog.state === 'loading' ? <><span className="live-scan-dot" /> Starting live scan now</> : dialog.liveToken ? <><span className="live-scan-dot" /> Live scan · checking every second</> : <>Live scan ended</>}</span><span className={`charge-chip ${dialog.liveToken && !dialog.charged ? 'charge-waiting' : ''}`}><Coins className={dialog.liveToken && !dialog.charged ? 'coin-spin' : ''} size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
+      {(dialog.state === 'loading' || dialog.state === 'success') && dialog.expiresAt && <div className="session-timer" role="timer" aria-label={`Session time remaining ${formatTimer(remainingSeconds)}`}><span>{dialog.state === 'loading' ? 'SCAN STARTED · TIME LEFT' : dialog.liveToken ? 'SESSION TIME LEFT' : 'SESSION ENDED'}</span><strong>{formatTimer(remainingSeconds)}</strong><small>{dialog.state === 'loading' ? 'Connecting to inbox; live scanning starts immediately' : dialog.liveToken ? 'This inbox stays open while it scans' : 'The five-minute scan is complete'}</small></div>}
       <div className="message-list">
         {dialog.state === 'loading' && <div className="message-state"><span className="button-spinner" /><strong>Checking inbox…</strong><span>Retrieving messages for this number.</span></div>}
         {dialog.state === 'error' && <div className="message-state error-state"><div className="message-state-icon"><Activity size={18} /></div><strong>Inbox not available</strong><span>{dialog.explanation}</span></div>}

@@ -9,9 +9,9 @@ export interface SmsMessage {
   timestamp: number;
 }
 
-const OTP_LABEL = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b/i;
-const OTP_LABEL_AT_END = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b[^0-9]{0,50}$/i;
-const OTP_LABEL_AFTER = /^[^0-9]{0,50}\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b/i;
+const OTP_LABEL = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b/i;
+const OTP_LABEL_AT_END = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b[^0-9]{0,50}$/i;
+const OTP_LABEL_AFTER = /^[^0-9]{0,50}\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode)\b/i;
 
 export function extractOtpCode(text: string): string | undefined {
   const tokens = [...text.matchAll(/(?:^|[^A-Z0-9])([A-Z0-9]*\d[A-Z0-9]{3,7})(?![A-Z0-9])/gi)]
@@ -37,8 +37,9 @@ export function messagesSinceCheckStart(
   messages: SmsMessage[], baselineHashes: string[], startedAtMs: number,
 ): SmsMessage[] {
   const baseline = new Set(baselineHashes);
-  return messages.filter((message) => !baseline.has(fingerprintMessageId(message.id))
-    || (message.timestamp > 0 && message.timestamp >= startedAtMs));
+  return messages.filter((message) => Boolean(message.otp)
+    && (!baseline.has(fingerprintMessageId(message.id))
+      || (message.timestamp > 0 && message.timestamp >= startedAtMs)));
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

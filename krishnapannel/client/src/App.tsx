@@ -313,7 +313,9 @@ export default function App() {
         setDialog((current) => {
           if (current?.liveToken !== liveToken) return current;
           const merged = new Map(current.messages.map((message) => [message.id, message]));
-          for (const message of result.messages ?? []) merged.set(message.id, message);
+          for (const message of result.messages ?? []) {
+            if (message.otp) merged.set(message.id, message);
+          }
           const messages = [...merged.values()].sort((a, b) => b.timestamp - a.timestamp).slice(0, 100);
           return {
             ...current,

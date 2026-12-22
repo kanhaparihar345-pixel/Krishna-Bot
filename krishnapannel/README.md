@@ -18,4 +18,4 @@ The Telegram Login Widget also requires the bot's login domain to be configured 
 - `pnpm test`
 - `pnpm build`
 
-A valid `Check OTP` request uses the bot's shared MongoDB balance rules. The selected inbox refreshes every five seconds for a fixed five-minute session; refreshes do not restart the timer. The back action and close control ask for confirmation before stopping the scan. OTP-bearing messages include a copy button. No production balance was changed by the automated tests.
+A valid `Check OTP` request uses the bot's shared MongoDB balance rules. The selected inbox refreshes every five seconds for a fixed five-minute session; refreshes do not restart the timer. The back action and close control ask for confirmation before stopping the scan. Only messages with an extracted OTP are shown, with a copy button for the code. No production balance was changed by the automated tests.

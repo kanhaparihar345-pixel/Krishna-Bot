@@ -97,20 +97,24 @@ describe('SMS normalization', () => {
     expect(JSON.stringify(messages)).not.toContain('<script>');
   });
 
-  it('extracts a labelled code only and excludes feed items present before a check started', () => {
+  it('extracts a labelled code only and returns only fresh OTP-bearing feed items', () => {
     expect(extractOtpCode('Your OTP is 482691.')).toBe('482691');
     expect(extractOtpCode('Verification code: AB12CD')).toBe('AB12CD');
     expect(extractOtpCode('Call support at 5551212')).toBeUndefined();
+    expect(extractOtpCode('Your PIN is 482691.')).toBeUndefined();
+    expect(extractOtpCode('Error code: 4045')).toBeUndefined();
     const startedAtMs = 1_700_000_020_000;
     const messages = normalizeSmsFeed({
       old: { message: 'Old code 111111', timestamp: startedAtMs - 1000 },
-      arrivedDuringStart: { message: 'Code: 222222', timestamp: startedAtMs + 1000 },
+      arrivedDuringStart: { message: 'Your verification code: 222222', timestamp: startedAtMs + 1000 },
       newWithoutTime: 'Your OTP is 333333',
     });
     const fresh = messagesSinceCheckStart(messages, [fingerprintMessageId('old')], startedAtMs);
     expect(fresh.map((message) => message.id)).toContain('arrivedDuringStart');
     expect(fresh.map((message) => message.id)).toContain('newWithoutTime');
     expect(fresh.map((message) => message.id)).not.toContain('old');
+    expect(fresh.map((message) => message.id)).not.toContain('phone');
+    expect(fresh.every((message) => Boolean(message.otp))).toBe(true);
   });
 });
 

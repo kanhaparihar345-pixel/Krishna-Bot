@@ -1,6 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
+import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, verifyLiveCheckToken } from '../server/live-check.js';
 import { normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload } from '../server/telegram.js';
 
@@ -24,6 +25,30 @@ describe('Check OTP billing', () => {
     expect(pipelineText).toContain('"amount":{"$literal":-2}');
     expect(JSON.stringify(plan.filter)).toContain('$gte');
     expect(JSON.stringify(plan.filter)).toContain('$in');
+  });
+});
+
+describe('Live inbox authorization', () => {
+  const secret = 'unit-test-bot-token';
+  const now = 1_800_000_000;
+  const userId = '987654321';
+  const deviceId = 'aBcD_123-device';
+
+  it('accepts a fresh token only for its bound user and device', () => {
+    const token = createLiveCheckToken(secret, userId, deviceId, now);
+    expect(verifyLiveCheckToken(token, secret, userId, deviceId, now)).toBe(true);
+    expect(verifyLiveCheckToken(token, secret, '987654322', deviceId, now)).toBe(false);
+    expect(verifyLiveCheckToken(token, secret, userId, 'other-device', now)).toBe(false);
+    expect(verifyLiveCheckToken(token, 'wrong-secret', userId, deviceId, now)).toBe(false);
+  });
+
+  it('rejects a changed signature, an expired token, and an invalid secret', () => {
+    const token = createLiveCheckToken(secret, userId, deviceId, now);
+    const [payload, signature = ''] = token.split('.');
+    const tampered = `${payload}.${signature.slice(0, -1)}${signature.endsWith('A') ? 'B' : 'A'}`;
+    expect(verifyLiveCheckToken(tampered, secret, userId, deviceId, now)).toBe(false);
+    expect(verifyLiveCheckToken(token, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBe(false);
+    expect(() => createLiveCheckToken('', userId, deviceId, now)).toThrow();
   });
 });
 

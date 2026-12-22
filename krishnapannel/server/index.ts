@@ -5,6 +5,7 @@ import { createServer as createViteServer } from 'vite';
 import { chargeCheckOtp } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
 import { getBotDatabase } from './db.js';
+import { createLiveCheckToken, verifyLiveCheckToken } from './live-check.js';
 import { fetchFirebaseMessages } from './messages.js';
 import {
   clearSessionCookie,
@@ -165,6 +166,7 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
         balance: charge.balance,
         chargeApplied: charge.status === 'charged',
         duplicateAction: charge.status === 'duplicate',
+        liveToken: createLiveCheckToken(token(), principal.id, device.id),
         checkedAt: new Date().toISOString(),
       });
     } catch {
@@ -176,6 +178,30 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
     }
   } catch {
     return apiError(res, 503, 'check_service_unavailable');
+  }
+});
+
+app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
+  const liveToken = req.body?.liveToken;
+  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_refresh_request');
+  if (!verifyLiveCheckToken(liveToken, token(), principal.id, deviceId)) {
+    return apiError(res, 410, 'live_check_expired');
+  }
+
+  try {
+    const db = await getBotDatabase();
+    const device = await resolveDevice(db, principal.id, deviceId);
+    if (!device) return apiError(res, 404, 'number_unavailable');
+    const messages = await fetchFirebaseMessages(device.url, device.key);
+    return res.json({
+      messages,
+      liveToken: createLiveCheckToken(token(), principal.id, device.id),
+      checkedAt: new Date().toISOString(),
+    });
+  } catch {
+    return apiError(res, 502, 'sms_feed_unavailable');
   }
 });
 

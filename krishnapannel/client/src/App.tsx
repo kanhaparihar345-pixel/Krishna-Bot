@@ -33,10 +33,14 @@ interface SmsMessage {
 type View = 'dashboard' | 'profile';
 type AuthState = 'loading' | 'signed-out' | 'needs-start' | 'ready' | 'service-error';
 interface MessageDialog {
+  deviceId: string;
   number: string;
   server: string;
   state: 'loading' | 'success' | 'error';
   messages: SmsMessage[];
+  liveToken?: string;
+  checkedAt?: string;
+  refreshError?: string;
   explanation?: string;
   charged?: boolean;
 }
@@ -157,9 +161,67 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  useEffect(() => {
+    const deviceId = dialog?.deviceId;
+    const liveToken = dialog?.liveToken;
+    if (dialog?.state !== 'success' || !deviceId || !liveToken) return;
+
+    let active = true;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+    const refresh = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      try {
+        const response = await fetch('/api/refresh-otp', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ deviceId, liveToken }),
+          signal: controller.signal,
+        });
+        const result = await response.json() as { messages?: SmsMessage[]; checkedAt?: string; liveToken?: string; error?: string };
+        if (!active) return;
+        if (response.status === 410) {
+          setDialog((current) => current?.liveToken === liveToken ? {
+            ...current,
+            liveToken: undefined,
+            refreshError: 'Live scan expired. Select Check OTP again to start a new 2-point session.',
+          } : current);
+          return;
+        }
+        if (!response.ok) throw new Error(result.error ?? 'refresh_failed');
+        setDialog((current) => current?.liveToken === liveToken ? {
+          ...current,
+          messages: result.messages ?? [],
+          liveToken: result.liveToken ?? liveToken,
+          checkedAt: result.checkedAt,
+          refreshError: undefined,
+        } : current);
+      } catch {
+        if (active) setDialog((current) => current?.liveToken === liveToken ? {
+          ...current,
+          refreshError: 'Live refresh could not connect. It will retry automatically.',
+        } : current);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const timer = window.setInterval(() => void refresh(), 6_000);
+    const onVisibilityChange = () => { if (!document.hidden) void refresh(); };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      controller?.abort();
+    };
+  }, [dialog?.deviceId, dialog?.liveToken, dialog?.state]);
+
   const handleCheckOtp = async (number: NumberEntry) => {
     setBusyNumber(number.id);
-    setDialog({ number: number.number, server: number.server, state: 'loading', messages: [] });
+    setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'loading', messages: [] });
     try {
       const response = await fetch('/api/check-otp', {
         method: 'POST',
@@ -168,26 +230,30 @@ export default function App() {
       });
       const result = await response.json() as ApiError & {
         number?: string; server?: string; messages?: SmsMessage[]; duplicateAction?: boolean;
+        liveToken?: string; checkedAt?: string;
       };
       if (typeof result.balance === 'number') setBalance(result.balance);
       if (response.status === 402) {
-        setDialog({ number: number.number, server: number.server, state: 'error', messages: [], explanation: 'You need at least 2 points to check this inbox. No points were deducted.' });
+        setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'error', messages: [], charged: false, explanation: 'You need at least 2 points to check this inbox. No points were deducted.' });
         return;
       }
       if (result.error === 'sms_feed_unavailable') {
-        setDialog({ number: number.number, server: number.server, state: 'error', messages: [], charged: result.chargeApplied, explanation: result.chargeApplied ? '2 points were charged, but this SMS feed is temporarily unavailable. Please try again later.' : 'This SMS feed is temporarily unavailable. Please try again later.' });
+        setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'error', messages: [], charged: result.chargeApplied, explanation: result.chargeApplied ? '2 points were charged, but this SMS feed is temporarily unavailable. Please try again later.' : 'This SMS feed is temporarily unavailable. Please try again later.' });
         return;
       }
       if (!response.ok) throw new Error(result.error ?? 'check_failed');
       setDialog({
+        deviceId: number.id,
         number: result.number ?? number.number,
         server: result.server ?? number.server,
         state: 'success',
         messages: result.messages ?? [],
+        liveToken: result.liveToken,
+        checkedAt: result.checkedAt,
         charged: result.chargeApplied,
       });
     } catch {
-      setDialog({ number: number.number, server: number.server, state: 'error', messages: [], explanation: 'The OTP check could not be completed. Please refresh the panel and try again.' });
+      setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'error', messages: [], explanation: 'The OTP check could not be completed. Please refresh the panel and try again.' });
     } finally {
       setBusyNumber('');
     }
@@ -208,6 +274,35 @@ export default function App() {
       setNotice('Telegram ID copied');
     } catch {
       setNotice('Could not copy Telegram ID');
+    }
+  };
+
+  const copyNumber = async (number: string) => {
+    try {
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(number);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const temporary = document.createElement('textarea');
+        temporary.value = number;
+        temporary.setAttribute('readonly', '');
+        temporary.style.position = 'fixed';
+        temporary.style.opacity = '0';
+        document.body.appendChild(temporary);
+        temporary.select();
+        const copied = document.execCommand('copy');
+        temporary.remove();
+        if (!copied) throw new Error('clipboard_unavailable');
+      }
+      setNotice('Phone number copied');
+    } catch {
+      setNotice('Could not copy phone number');
     }
   };
 
@@ -280,7 +375,7 @@ export default function App() {
               <div>
                 <div className="eyebrow"><span className="eyebrow-line" /> DEVICE MANAGEMENT CONSOLE</div>
                 <h1>Number <span className="title-accent">dashboard</span></h1>
-                <p className="page-subtitle">Choose a server and check a number’s message box on demand.</p>
+                <p className="page-subtitle">Tap a number to copy it. Check OTP opens a live SMS scan.</p>
               </div>
               <div className="header-status"><span className="status-orb" /> BOT LINKED</div>
             </div>
@@ -292,7 +387,7 @@ export default function App() {
             </div>
 
             <div className="section-toolbar">
-              <div><div className="section-title-row"><h2>Available numbers</h2><span className="count-badge">{totalNumbers}</span></div><p>Pick a number to open its SMS inbox. No automatic scanning.</p></div>
+              <div><div className="section-title-row"><h2>Available numbers</h2><span className="count-badge">{totalNumbers}</span></div><p>Tap a number to copy it, or check its inbox for 2 points.</p></div>
               <label className="search-box"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search number" aria-label="Search numbers" /><kbd>/</kbd></label>
             </div>
 
@@ -309,7 +404,7 @@ export default function App() {
                       {server.numbers.map((number) => (
                         <article className="number-card" key={number.id}>
                           <div className="number-card-top"><div className="number-icon"><Smartphone size={16} /></div><span className="available-tag"><span /> Available</span></div>
-                          <div className="phone-number">{number.number}</div>
+                          <button className="phone-number-copy" type="button" onClick={() => void copyNumber(number.number)} aria-label={`Copy phone number ${number.number}`} title="Tap to copy number"><span className="phone-number">{number.number}</span><Copy size={14} /></button>
                           <div className="number-meta"><span><Activity size={13} /> {server.name}</span>{number.lastSeen && <span><Clock3 size={13} /> Feed updated</span>}</div>
                           <button className="check-button" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id}>
                             {busyNumber === number.id ? <span className="button-spinner" /> : <MessageSquareText size={15} />}
@@ -378,13 +473,14 @@ function MessageModal({ dialog, onClose }: { dialog: MessageDialog; onClose: () 
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="message-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="message-title">
       <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><h2 id="message-title">{dialog.number}</h2><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Close message box" onClick={onClose}><X size={18} /></button></header>
-      <div className="modal-cost-row"><span><MessageSquareText size={14} /> One-time inbox check</span><span className="charge-chip"><Coins size={13} /> {dialog.charged === false ? 'No charge' : '2 points'}</span></div>
+      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live scan · every 6s · no extra points</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className="charge-chip"><Coins size={13} /> {dialog.charged === false ? 'No extra charge' : '2 points once'}</span></div>
       <div className="message-list">
         {dialog.state === 'loading' && <div className="message-state"><span className="button-spinner" /><strong>Checking inbox…</strong><span>Retrieving messages for this number.</span></div>}
         {dialog.state === 'error' && <div className="message-state error-state"><div className="message-state-icon"><Activity size={18} /></div><strong>Inbox not available</strong><span>{dialog.explanation}</span></div>}
-        {dialog.state === 'success' && dialog.messages.length === 0 && <div className="message-state"><div className="message-state-icon"><ArrowDownLeft size={18} /></div><strong>No messages yet</strong><span>This inbox is empty at the time of the check. No automatic scan is running.</span></div>}
+        {dialog.refreshError && <div className="refresh-warning" role="status">{dialog.refreshError}</div>}
+        {dialog.state === 'success' && dialog.messages.length === 0 && <div className="message-state"><div className="message-state-icon"><ArrowDownLeft size={18} /></div><strong>No messages yet</strong><span>{dialog.liveToken ? 'The inbox will keep refreshing while this window stays open.' : 'The live session ended. Close this window and select Check OTP to start a new scan.'}</span></div>}
         {dialog.state === 'success' && dialog.messages.length > 0 && <>
-          <div className="message-count"><span>{dialog.messages.length} {dialog.messages.length === 1 ? 'message' : 'messages'}</span><span>Checked just now</span></div>
+          <div className="message-count"><span>{dialog.messages.length} {dialog.messages.length === 1 ? 'message' : 'messages'}</span><span>Updated {dialog.checkedAt ? new Date(dialog.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'just now'}</span></div>
           {dialog.messages.map((message) => <article className="sms-card" key={message.id}><div className="sms-head"><span className="sms-sender">{message.sender || 'Message'}</span><time>{message.receivedAt ? new Date(message.receivedAt).toLocaleString() : 'Time unavailable'}</time></div><p>{message.text}</p></article>)}
         </>}
       </div>

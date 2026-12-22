@@ -108,7 +108,10 @@ h1 { color: #eff5ff; font-size: clamp(27px, 3vw, 36px); letter-spacing: -.045em;
 .number-icon { display: grid; place-items: center; width: 28px; height: 28px; color: #72b6ff; border: 1px solid rgba(59,130,246,.18); border-radius: 9px; background: rgba(37,99,235,.1); }
 .available-tag { display: flex; align-items: center; gap: 5px; padding: 4px 7px; color: #7cdbb5; border: 1px solid rgba(52,211,153,.13); border-radius: 20px; background: rgba(16,185,129,.06); font-size: 8px; }
 .available-tag span { width: 5px; height: 5px; border-radius: 50%; background: #34d399; box-shadow: 0 0 7px rgba(52,211,153,.55); }
-.phone-number { color: #edf4ff; font-size: 17px; font-weight: 700; letter-spacing: .025em; margin: 11px 0 7px; font-variant-numeric: tabular-nums; }
+.phone-number-copy { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 11px 0 7px; padding: 0; border: 0; color: #edf4ff; background: transparent; text-align: left; cursor: pointer; }
+.phone-number-copy > svg { flex: none; color: #83bbf5; opacity: .7; transition: opacity .18s, transform .18s; }
+.phone-number-copy:hover > svg { opacity: 1; transform: translateY(-1px); }
+.phone-number { color: inherit; font-size: 17px; font-weight: 700; letter-spacing: .025em; font-variant-numeric: tabular-nums; }
 .number-meta { display: flex; justify-content: space-between; gap: 7px; color: #71829b; font-size: 8px; }
 .number-meta span { display: inline-flex; align-items: center; gap: 4px; }
 .check-button { width: 100%; height: 34px; display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 12px; border: 1px solid rgba(96,165,250,.3); border-radius: 9px; color: #e8f3ff; background: linear-gradient(120deg,rgba(37,99,235,.84),rgba(59,130,246,.66)); box-shadow: 0 4px 16px rgba(37,99,235,.14),inset 0 1px rgba(255,255,255,.12); font-size: 10px; font-weight: 650; cursor: pointer; transition: filter .2s, transform .2s; }
@@ -190,6 +193,8 @@ h1 { color: #eff5ff; font-size: clamp(27px, 3vw, 36px); letter-spacing: -.045em;
 .modal-close { flex:none; border-color:rgba(148,184,255,.1); }
 .modal-cost-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:11px 20px; border-bottom:1px solid rgba(148,184,255,.07); color:#8b9ab0; font-size:9px; }
 .modal-cost-row > span:first-child, .charge-chip { display:inline-flex; align-items:center; gap:7px; }
+.live-scan-dot { width:7px; height:7px; display:inline-block; flex:none; border-radius:50%; background:#34d399; box-shadow:0 0 9px rgba(52,211,153,.65); animation:live-pulse 1.6s ease-in-out infinite; }
+@keyframes live-pulse { 50% { opacity:.45; box-shadow:0 0 3px rgba(52,211,153,.3); } }
 .charge-chip { padding:5px 8px; border:1px solid rgba(245,158,11,.14); border-radius:8px; color:#f4c77e; background:rgba(245,158,11,.06); font-size:8px; }
 .message-list { min-height:160px; overflow:auto; padding:14px 18px; }
 .message-state { min-height:190px; display:flex; flex-direction:column; justify-content:center; align-items:center; gap:9px; text-align:center; color:#8a9ab1; }
@@ -199,6 +204,7 @@ h1 { color: #eff5ff; font-size: clamp(27px, 3vw, 36px); letter-spacing: -.045em;
 .message-state-icon { width:40px; height:40px; display:grid; place-items:center; margin-bottom:3px; border:1px solid rgba(59,130,246,.19); border-radius:13px; color:#84c2ff; background:rgba(37,99,235,.1); }
 .error-state .message-state-icon { color:#f3b37a; border-color:rgba(245,158,11,.18); background:rgba(245,158,11,.07); }
 .message-count { display:flex; justify-content:space-between; color:#8c9bb1; font-size:9px; padding:1px 1px 9px; }
+.refresh-warning { padding:9px 10px; margin:0 0 10px; border:1px solid rgba(245,158,11,.18); border-radius:9px; color:#e8c486; background:rgba(245,158,11,.06); font-size:9px; line-height:1.45; }
 .sms-card { padding:12px; margin-bottom:8px; border:1px solid rgba(148,184,255,.1); border-radius:12px; background:linear-gradient(155deg,rgba(20,31,51,.72),rgba(8,13,23,.68)); }
 .sms-head { display:flex; justify-content:space-between; gap:10px; color:#7f90a8; font-size:8px; }
 .sms-sender { color:#73b8ff; font-size:9px; font-weight:700; }

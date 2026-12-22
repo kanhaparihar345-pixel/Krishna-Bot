@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowDownLeft, ArrowLeft, ArrowUpRight, Check, ChevronRight,
-  CircleUserRound, Clock3, Coins, Copy, LogOut, MessageSquareText,
+  CircleUserRound, Clock3, Coins, Copy, History as HistoryIcon, LogOut, MessageSquareText,
   RefreshCw, Search, ShieldCheck, Smartphone, UserRound, Wifi, X,
 } from 'lucide-react';
 import './app.css';
@@ -11,6 +11,33 @@ interface PanelUser {
   firstName: string;
   lastName: string;
   username: string;
+}
+interface BalanceHistoryEntry {
+  kind: string;
+  amount: number;
+  balanceAfter: number;
+  note: string;
+  at: number;
+}
+interface PanelProfile {
+  accessUntil: number;
+  referralCount: number;
+  referrerId: string | null;
+  referred: boolean;
+  referralRewarded: boolean;
+  referralRewardMode: 'points' | 'time' | null;
+  referralRewardBalance: number;
+  referralRewardDurationMinutes: number;
+  pointsReferralReward: number;
+  timeReferralRewardMinutes: number;
+  balanceHistory: BalanceHistoryEntry[];
+}
+interface OtpHistoryEntry {
+  event_id?: string;
+  number: string;
+  received_at: string;
+  service: string;
+  otp: string;
 }
 interface NumberEntry {
   id: string;
@@ -31,7 +58,7 @@ interface SmsMessage {
   timestamp: number;
   otp?: string;
 }
-type View = 'dashboard' | 'profile';
+type View = 'dashboard' | 'profile' | 'history';
 type AuthState = 'loading' | 'signed-out' | 'needs-start' | 'ready' | 'service-error';
 interface MessageDialog {
   deviceId: string;
@@ -75,6 +102,24 @@ interface ApiError {
 
 const formatBalance = (value: number) => new Intl.NumberFormat('en-US').format(value);
 const formatTimer = (seconds: number) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+const formatAccessRemaining = (accessUntil: number) => {
+  const seconds = Math.max(0, Math.floor(accessUntil - Date.now() / 1000));
+  if (!seconds) return '0m';
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  return [days ? `${days}d` : '', hours ? `${hours}h` : '', !days && !hours ? `${minutes}m` : ''].filter(Boolean).join(' ');
+};
+const formatRewardTime = (minutes: number) => {
+  const hours = Math.floor(minutes / 60);
+  const remainingMinutes = minutes % 60;
+  return [hours ? `${hours}h` : '', remainingMinutes ? `${remainingMinutes}m` : ''].filter(Boolean).join(' ') || '1m';
+};
+const formatHistoryDate = (value: string) => {
+  if (!value) return 'Time unavailable';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+};
 const displayName = (user: PanelUser | null) => {
   if (!user) return 'Krishna user';
   return [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username || 'Krishna user';
@@ -83,9 +128,14 @@ const displayName = (user: PanelUser | null) => {
 export default function App() {
   const [auth, setAuth] = useState<AuthState>('loading');
   const [user, setUser] = useState<PanelUser | null>(null);
+  const [profile, setProfile] = useState<PanelProfile | null>(null);
   const [balance, setBalance] = useState(0);
   const [servers, setServers] = useState<ServerSection[]>([]);
   const [view, setView] = useState<View>('dashboard');
+  const [historyEntries, setHistoryEntries] = useState<OtpHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [historyPage, setHistoryPage] = useState(0);
   const [query, setQuery] = useState('');
   const [botUsername, setBotUsername] = useState('');
   const [loginError, setLoginError] = useState('');
@@ -99,6 +149,7 @@ export default function App() {
   const loginMount = useRef<HTMLDivElement>(null);
   const scanGeneration = useRef(0);
   const allowHistoryBack = useRef(false);
+  const sessionHistoryEntry = useRef(false);
 
   const loadAccount = useCallback(async () => {
     const generation = ++scanGeneration.current;
@@ -114,12 +165,13 @@ export default function App() {
         return;
       }
       if (!profileResponse.ok) throw new Error('profile_unavailable');
-      const profile = await profileResponse.json() as { user: PanelUser; balance: number };
+      const account = await profileResponse.json() as { user: PanelUser; balance: number; profile: PanelProfile };
       const serverResponse = await fetch('/api/servers');
       if (!serverResponse.ok) throw new Error('pool_unavailable');
       const result = await serverResponse.json() as { servers: ServerSection[] };
-      setUser(profile.user);
-      setBalance(profile.balance);
+      setUser(account.user);
+      setProfile(account.profile);
+      setBalance(account.balance);
       const candidates = (result.servers ?? []).flatMap((server) => server.numbers.map((number) => ({ server: server.name, number })));
       setServers((result.servers ?? []).map((server) => ({ ...server, numbers: [] })));
       setScanProgress({ checked: 0, total: candidates.length, running: candidates.length > 0 });
@@ -220,6 +272,36 @@ export default function App() {
   }, [auth, botUsername, loadAccount]);
 
   useEffect(() => {
+    if (auth !== 'ready') return;
+    let active = true;
+    fetch('/api/auth/config')
+      .then(async (response) => {
+        if (!response.ok) throw new Error('bot_config_unavailable');
+        return response.json() as Promise<{ botUsername: string }>;
+      })
+      .then((result) => { if (active) setBotUsername(result.botUsername); })
+      .catch(() => { if (active) setBotUsername(''); });
+    return () => { active = false; };
+  }, [auth]);
+
+  useEffect(() => {
+    if (auth !== 'ready' || view !== 'history') return;
+    let active = true;
+    setHistoryLoading(true);
+    setHistoryError('');
+    setHistoryPage(0);
+    fetch('/api/otp-history')
+      .then(async (response) => {
+        if (!response.ok) throw new Error('history_unavailable');
+        return response.json() as Promise<{ entries: OtpHistoryEntry[] }>;
+      })
+      .then((result) => { if (active) setHistoryEntries(result.entries ?? []); })
+      .catch(() => { if (active) setHistoryError('OTP history could not be loaded. Please try again.'); })
+      .finally(() => { if (active) setHistoryLoading(false); });
+    return () => { active = false; };
+  }, [auth, view]);
+
+  useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(''), 3600);
     return () => window.clearTimeout(timer);
@@ -230,14 +312,20 @@ export default function App() {
   const confirmCancelSession = useCallback(() => {
     setCancelConfirm(false);
     setDialog(null);
+    sessionHistoryEntry.current = false;
     allowHistoryBack.current = true;
     window.history.back();
+    window.setTimeout(() => { allowHistoryBack.current = false; }, 250);
   }, []);
 
   useEffect(() => {
     if (!dialog) return;
     const marker = { krishnaOtpSession: dialog.deviceId };
-    window.history.pushState(marker, '', window.location.href);
+    if (sessionHistoryEntry.current) window.history.replaceState(marker, '', window.location.href);
+    else {
+      window.history.pushState(marker, '', window.location.href);
+      sessionHistoryEntry.current = true;
+    }
     const onPopState = () => {
       if (allowHistoryBack.current) {
         allowHistoryBack.current = false;
@@ -410,6 +498,17 @@ export default function App() {
     }
   };
 
+  const handleNextNumber = () => {
+    if (!dialog) return;
+    const available = servers.flatMap((section) => section.numbers);
+    if (available.length < 2) return;
+    const currentIndex = available.findIndex((item) => item.id === dialog.deviceId);
+    const next = available[(currentIndex + 1 + available.length) % available.length];
+    if (!next || next.id === dialog.deviceId) return;
+    setCancelConfirm(false);
+    void handleCheckOtp(next);
+  };
+
   const copyOtp = async (otp: string) => {
     try {
       if (navigator.clipboard?.writeText) {
@@ -444,7 +543,7 @@ export default function App() {
     try {
       await fetch('/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     } finally {
-      setUser(null); setServers([]); setBalance(0); setView('dashboard'); setAuth('signed-out');
+      setUser(null); setProfile(null); setServers([]); setBalance(0); setHistoryEntries([]); setView('dashboard'); setAuth('signed-out');
     }
   };
 
@@ -487,6 +586,32 @@ export default function App() {
     }
   };
 
+  const copyInviteLink = async (link: string) => {
+    if (!link) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(link);
+          setNotice('Invitation link copied');
+          return;
+        } catch { /* Continue with the browser-compatible fallback. */ }
+      }
+      const temporary = document.createElement('textarea');
+      temporary.value = link;
+      temporary.setAttribute('readonly', '');
+      temporary.style.position = 'fixed';
+      temporary.style.opacity = '0';
+      document.body.appendChild(temporary);
+      temporary.select();
+      const copied = document.execCommand('copy');
+      temporary.remove();
+      if (!copied) throw new Error('clipboard_unavailable');
+      setNotice('Invitation link copied');
+    } catch {
+      setNotice('Could not copy invitation link');
+    }
+  };
+
   if (auth === 'loading') return <BootScreen />;
   if (auth === 'signed-out') {
     return <LoginScreen mount={loginMount} error={loginError} />;
@@ -509,13 +634,22 @@ export default function App() {
   }
 
   const totalNumbers = servers.reduce((total, server) => total + server.numbers.length, 0);
+  const historyPageSize = 10;
+  const historyPages = Math.max(1, Math.ceil(historyEntries.length / historyPageSize));
+  const visibleHistory = historyEntries.slice(historyPage * historyPageSize, (historyPage + 1) * historyPageSize);
+  const pointsInviteLink = botUsername && user ? `https://t.me/${botUsername}?start=refp_${user.id}` : '';
+  const timeInviteLink = botUsername && user ? `https://t.me/${botUsername}?start=reft_${user.id}` : '';
+  const pointsReward = profile?.pointsReferralReward ?? 10;
+  const timeReward = formatRewardTime(profile?.timeReferralRewardMinutes ?? 60);
+  const pointsShareLink = pointsInviteLink ? `https://t.me/share/url?${new URLSearchParams({ url: pointsInviteLink, text: `Join the bot with my link; I get +${pointsReward} points after a successful referral.` })}` : '';
+  const timeShareLink = timeInviteLink ? `https://t.me/share/url?${new URLSearchParams({ url: timeInviteLink, text: `Join the bot with my link; I get +${timeReward} of access after a successful referral.` })}` : '';
   const filteredServers = servers.map((server) => ({
     ...server,
     numbers: server.numbers.filter((number) => number.number.toLowerCase().includes(query.trim().toLowerCase())),
   }));
 
   return (
-    <div className="panel-shell">
+    <div className={`panel-shell ${view === 'dashboard' ? '' : 'panel-shell-scroll'}`}>
       <div className="panel-grid" aria-hidden="true" />
       <div className="panel-glow panel-glow-top ot-glow" aria-hidden="true" />
       <div className="panel-glow panel-glow-bottom ot-glow" aria-hidden="true" />
@@ -554,11 +688,13 @@ export default function App() {
                   <div className="panel-server-heading"><span className="server-live-dot" />{server.name}<span className="panel-server-count">{server.numbers.length} {server.numbers.length === 1 ? 'number' : 'numbers'}</span></div>
                   {server.numbers.length ? server.numbers.map((number) => (
                     <article className="ot-panel-row number-row" key={number.id}>
-                      <div className="number-row-icon"><Smartphone size={16} /></div>
-                      <button className="number-row-copy" type="button" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id} title="Open live inbox" aria-label={`Open live inbox for ${number.number}`}>
-                        <strong>{number.number}</strong><span>{server.name} · Verified · Tap to scan</span>
-                      </button>
-                      <button className="number-copy-icon" type="button" onClick={() => void copyNumber(number.number)} title="Copy phone number" aria-label={`Copy phone number ${number.number}`}><Copy size={13} /></button>
+                      <div className="number-row-main">
+                        <div className="number-row-icon"><Smartphone size={16} /></div>
+                        <button className="number-row-copy" type="button" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id} title="Open live inbox" aria-label={`Open live inbox for ${number.number}`}>
+                          <strong>{number.number}</strong><span>{server.name} · Verified · Tap to scan</span>
+                        </button>
+                        <button className="number-copy-icon" type="button" onClick={() => void copyNumber(number.number)} title="Copy phone number" aria-label={`Copy phone number ${number.number}`}><Copy size={13} /></button>
+                      </div>
                       <button className="number-row-check" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id}>
                         {busyNumber === number.id ? <span className="button-spinner" /> : <MessageSquareText size={14} />}
                         <span>{busyNumber === number.id ? 'Opening…' : 'Check OTP'}</span>
@@ -574,26 +710,67 @@ export default function App() {
 
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Protected by Telegram</span><span>2 points on first SMS</span></div>
           </section>
-        ) : (
+        ) : view === 'profile' ? (
           <section className="panel-card glass-card profile-panel" aria-label="Telegram profile">
             <div className="panel-card-heading">
-              <div className="panel-card-title"><UserRound size={17} /><h2>Account Profile</h2></div>
+              <div className="panel-card-title"><UserRound size={17} /><h2>Complete Profile</h2></div>
               <span className="profile-connected"><span className="server-live-dot" /> Connected</span>
             </div>
-            <p className="panel-card-description">Your Telegram identity and shared bot balance.</p>
+            <p className="panel-card-description">Telegram account, bot balance, access time and referral status.</p>
             <div className="profile-panel-user"><div className="profile-panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</div><div><strong>{displayName(user)}</strong><span>{user?.username ? `@${user.username}` : 'Telegram account'}</span></div></div>
             <div className="profile-panel-detail"><span>Telegram user ID</span><button className="id-copy" onClick={() => void copyUserId()}>{user?.id}<Copy size={13} /></button></div>
             <div className="profile-panel-detail"><span>Authentication</span><span className="profile-verified"><ShieldCheck size={14} /> Verified</span></div>
             <div className="profile-panel-balance"><span><Coins size={15} /> Current balance</span><strong>{formatBalance(balance)} <small>PTS</small></strong><p>Synced from your Krishna Bot account.</p></div>
+            <div className="profile-stat-grid">
+              <div className="profile-stat"><span><Clock3 size={13} /> Access time</span><strong>{formatAccessRemaining(profile?.accessUntil ?? 0)}</strong></div>
+              <div className="profile-stat"><span><UserRound size={13} /> Successful referrals</span><strong>{profile?.referralCount ?? 0}</strong></div>
+            </div>
+            <div className="profile-panel-detail"><span>Invited by</span><strong>{profile?.referrerId ?? 'Direct / not recorded'}</strong></div>
+            <div className="profile-panel-detail"><span>Referral status</span><strong>{profile?.referred ? 'Referred' : 'Not referred'}</strong></div>
+
+            <div className="invite-section">
+              <div className="invite-section-title"><span><ArrowUpRight size={14} /> Refer &amp; Earn</span><small>{profile?.referralCount ?? 0} successful</small></div>
+              {!botUsername ? <div className="invite-loading"><span className="button-spinner" /> Preparing bot invitation links…</div> : <>
+                <div className="invite-link-card"><div><strong>+{pointsReward} points · Points link</strong><span>{pointsInviteLink}</span></div><button type="button" onClick={() => void copyInviteLink(pointsInviteLink)} aria-label="Copy points invitation link"><Copy size={13} /></button><a href={pointsShareLink} target="_blank" rel="noreferrer" aria-label="Share points invitation link"><ArrowUpRight size={13} /></a></div>
+                <div className="invite-link-card"><div><strong>+{timeReward} access · Time link</strong><span>{timeInviteLink}</span></div><button type="button" onClick={() => void copyInviteLink(timeInviteLink)} aria-label="Copy time invitation link"><Copy size={13} /></button><a href={timeShareLink} target="_blank" rel="noreferrer" aria-label="Share time invitation link"><ArrowUpRight size={13} /></a></div>
+              </>}
+              <p>Referral rewards follow the same verification rules as the Krishna Bot.</p>
+            </div>
+
+            <div className="profile-activity">
+              <div className="invite-section-title"><span><Coins size={14} /> Recent balance activity</span></div>
+              {profile?.balanceHistory.length ? profile.balanceHistory.slice(0, 5).map((entry, index) => <div className="balance-history-row" key={`${entry.at}-${index}`}><span>{entry.kind.replaceAll('_', ' ')}</span><strong className={entry.amount < 0 ? 'negative' : 'positive'}>{entry.amount > 0 ? '+' : ''}{formatBalance(entry.amount)} PTS</strong><small>{entry.balanceAfter} after</small></div>) : <p className="profile-no-activity">No balance activity recorded yet.</p>}
+            </div>
+            <button className="profile-history-button" onClick={() => setView('history')}><HistoryIcon size={15} /> Open OTP number history <ChevronRight size={15} /></button>
             <button className="panel-signout" onClick={() => void signOut()}><LogOut size={15} /> Sign out of panel <ArrowUpRight size={14} /></button>
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Secure Telegram-linked access</span><span>Krishna Bot</span></div>
+          </section>
+        ) : (
+          <section className="panel-card glass-card history-panel" aria-label="OTP number history">
+            <div className="panel-card-heading">
+              <div className="panel-card-title"><HistoryIcon size={17} /><h2>OTP Number History</h2></div>
+              <span className="panel-count">{historyEntries.length} records</span>
+            </div>
+            <p className="panel-card-description">Delivered OTPs with the phone number, service and received time.</p>
+            {historyLoading && <div className="invite-loading"><span className="button-spinner" /> Loading your history…</div>}
+            {historyError && <div className="history-error" role="alert">{historyError}</div>}
+            {!historyLoading && !historyError && visibleHistory.length === 0 && <div className="panel-empty history-empty"><HistoryIcon size={26} /><strong>No OTP history yet</strong><span>Successfully received OTPs will appear here with their number.</span></div>}
+            <div className="history-list">
+              {visibleHistory.map((entry, index) => <article className="history-entry" key={entry.event_id ?? `${entry.number}-${entry.received_at}-${index}`}>
+                <div className="history-entry-head"><div><strong>{entry.number}</strong><span>{entry.service}</span></div><button type="button" className="history-copy-number" onClick={() => void copyNumber(entry.number)} aria-label={`Copy phone number ${entry.number}`}><Copy size={12} /></button></div>
+                <div className="history-entry-foot"><time>{formatHistoryDate(entry.received_at)}</time>{entry.otp ? <button type="button" className="history-otp-copy" onClick={() => void copyOtp(entry.otp)}><span>OTP <code>{entry.otp}</code></span><Copy size={12} /></button> : <span className="history-otp-missing">OTP unavailable (older history)</span>}</div>
+              </article>)}
+            </div>
+            {historyEntries.length > historyPageSize && <div className="history-pagination"><button type="button" onClick={() => setHistoryPage((page) => Math.max(0, page - 1))} disabled={historyPage === 0}><ArrowLeft size={13} /> Previous</button><span>{historyPage + 1} / {historyPages}</span><button type="button" onClick={() => setHistoryPage((page) => Math.min(historyPages - 1, page + 1))} disabled={historyPage >= historyPages - 1}>Next <ChevronRight size={13} /></button></div>}
+            <button className="profile-history-button history-back-button" onClick={() => setView('profile')}><ArrowLeft size={15} /> Back to profile</button>
+            <div className="panel-card-foot"><span><ShieldCheck size={14} /> Private to your Telegram account</span><span>Latest 1,000 records</span></div>
           </section>
         )}
 
         <footer className="panel-footer"><span className="panel-footer-brand">KRISHNA BOT</span><span>Secure OTP control panel · Telegram linked</span></footer>
       </main>
       {notice && <div className="toast"><Check size={15} /> {notice}</div>}
-      {dialog && <MessageModal dialog={dialog} remainingSeconds={remainingSeconds} cancelConfirm={cancelConfirm} onClose={requestCancelSession} onCancelConfirm={() => setCancelConfirm(false)} onConfirmCancel={confirmCancelSession} onCopyOtp={(otp) => void copyOtp(otp)} />}
+      {dialog && <MessageModal dialog={dialog} remainingSeconds={remainingSeconds} cancelConfirm={cancelConfirm} canNextNumber={servers.flatMap((section) => section.numbers).some((number) => number.id !== dialog.deviceId)} onClose={requestCancelSession} onCancelConfirm={() => setCancelConfirm(false)} onConfirmCancel={confirmCancelSession} onCopyOtp={(otp) => void copyOtp(otp)} onCopyNumber={(number) => void copyNumber(number)} onNextNumber={handleNextNumber} />}
     </div>
   );
 }
@@ -616,11 +793,11 @@ function StatusScreen({ icon, title, detail, action }: { icon: React.ReactNode; 
   return <div className="auth-screen"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><section className="status-card glass-card"><div className="metric-icon blue status-icon">{icon}</div><div className="eyebrow">KRISHNA BOT · OTP PANEL</div><h1>{title}</h1><p>{detail}</p>{action}<div className="status-foot"><ShieldCheck size={14} /> Secure Telegram-linked access</div></section></div>;
 }
 
-function MessageModal({ dialog, remainingSeconds, cancelConfirm, onClose, onCancelConfirm, onConfirmCancel, onCopyOtp }: { dialog: MessageDialog; remainingSeconds: number; cancelConfirm: boolean; onClose: () => void; onCancelConfirm: () => void; onConfirmCancel: () => void; onCopyOtp: (otp: string) => void }) {
+function MessageModal({ dialog, remainingSeconds, cancelConfirm, canNextNumber, onClose, onCancelConfirm, onConfirmCancel, onCopyOtp, onCopyNumber, onNextNumber }: { dialog: MessageDialog; remainingSeconds: number; cancelConfirm: boolean; canNextNumber: boolean; onClose: () => void; onCancelConfirm: () => void; onConfirmCancel: () => void; onCopyOtp: (otp: string) => void; onCopyNumber: (number: string) => void; onNextNumber: () => void }) {
   return <div className="modal-backdrop" role="presentation">
     <section className="message-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="message-title">
-      <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><h2 id="message-title">{dialog.number}</h2><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Close message box" onClick={onClose}><X size={18} /></button></header>
-      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live inbox · refreshing every 5s</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className="charge-chip"><Coins size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
+      <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><div className="modal-number-line"><h2 id="message-title">{dialog.number}</h2><button type="button" className="modal-copy-number" onClick={() => onCopyNumber(dialog.number)} aria-label={`Copy phone number ${dialog.number}`}><Copy size={12} /> Copy</button></div><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Close message box" onClick={onClose}><X size={18} /></button></header>
+      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live inbox · refreshing every 5s</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className={`charge-chip ${dialog.liveToken && !dialog.charged ? 'charge-waiting' : ''}`}><Coins className={dialog.liveToken && !dialog.charged ? 'coin-spin' : ''} size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
       {dialog.state === 'success' && dialog.expiresAt && <div className="session-timer" role="timer" aria-label={`Session time remaining ${formatTimer(remainingSeconds)}`}><span>{dialog.liveToken ? 'SESSION TIME LEFT' : 'SESSION ENDED'}</span><strong>{formatTimer(remainingSeconds)}</strong><small>{dialog.liveToken ? 'This inbox stays open while it scans' : 'The five-minute scan is complete'}</small></div>}
       <div className="message-list">
         {dialog.state === 'loading' && <div className="message-state"><span className="button-spinner" /><strong>Checking inbox…</strong><span>Retrieving messages for this number.</span></div>}
@@ -632,7 +809,7 @@ function MessageModal({ dialog, remainingSeconds, cancelConfirm, onClose, onCanc
           {dialog.messages.map((message) => <article className="sms-card" key={message.id}><div className="sms-head"><span className="sms-sender">{message.sender || 'Message'}</span><div className="sms-actions"><time>{message.receivedAt ? new Date(message.receivedAt).toLocaleString() : 'Time unavailable'}</time>{message.otp && <button className="copy-otp-button" type="button" onClick={() => onCopyOtp(message.otp!)} aria-label={`Copy OTP code ${message.otp}`}><Copy size={12} /> Copy OTP</button>}</div></div><p>{message.text}</p></article>)}
         </>}
       </div>
-      <footer className="modal-footer"><span><ShieldCheck size={13} /> Selected inbox stays open until you cancel or time ends</span><button className="modal-done" onClick={onClose}>{dialog.liveToken ? 'Cancel session' : 'Close'}</button></footer>
+      <footer className="modal-footer"><span><ShieldCheck size={13} /> Selected inbox stays open until you cancel or time ends</span><div className="modal-footer-actions">{dialog.liveToken && <button type="button" className="modal-next-number" disabled={!canNextNumber || dialog.state === 'loading'} onClick={onNextNumber}><RefreshCw size={12} /> Next Number</button>}<button className="modal-done" onClick={onClose}>{dialog.liveToken ? 'Cancel session' : 'Close'}</button></div></footer>
     </section>
     {cancelConfirm && <div className="cancel-confirm-backdrop" role="presentation"><section className="cancel-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="cancel-session-title"><div className="cancel-confirm-icon"><X size={18} /></div><h3 id="cancel-session-title">Are you sure you want to cancel?</h3><p>The live scan for <strong>{dialog.number}</strong> will stop. You can reopen it from the number list.</p><div className="cancel-confirm-actions"><button type="button" className="cancel-keep" onClick={onCancelConfirm}>Keep scanning</button><button type="button" className="cancel-stop" onClick={onConfirmCancel}>Cancel session</button></div></section></div>}
   </div>;

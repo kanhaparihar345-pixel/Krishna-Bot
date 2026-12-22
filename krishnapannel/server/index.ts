@@ -6,6 +6,7 @@ import { createServer as createViteServer } from 'vite';
 import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
 import { getBotDatabase } from './db.js';
+import { appendOtpHistory, buildOtpHistoryEntries, normalizeOtpHistory } from './history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims } from './live-check.js';
 import { fetchFirebaseMessages, fingerprintMessageId, messagesSinceCheckStart } from './messages.js';
 import { validateDeviceForSelection } from './validation.js';
@@ -56,6 +57,11 @@ function requireSameSiteJson(req: Request, res: Response, next: NextFunction) {
 function numericBalance(value: unknown): number {
   const amount = typeof value === 'number' ? value : Number(value ?? 0);
   return Number.isFinite(amount) ? Math.max(0, Math.trunc(amount)) : 0;
+}
+
+function finiteNumber(value: unknown): number {
+  const amount = typeof value === 'number' ? value : Number(value ?? 0);
+  return Number.isFinite(amount) ? amount : 0;
 }
 
 async function telegramUsername(): Promise<string> {
@@ -114,14 +120,23 @@ app.get('/api/me', requireLogin, async (_req, res) => {
   try {
     const db = await getBotDatabase();
     const users = db.collection<{ _id: string } & Record<string, unknown>>('users');
-    const document = await users.findOne(
-      { _id: 'referral_data' },
-      { projection: { [`data.users.${principal.id}`]: 1 } },
-    );
+    const settings = db.collection<{ _id: string; data?: Record<string, unknown> }>('settings');
+    const [document, settingsDocument] = await Promise.all([
+      users.findOne({ _id: 'referral_data' }, { projection: { [`data.users.${principal.id}`]: 1 } }),
+      settings.findOne({ _id: 'bot_settings' }, { projection: { data: 1 } }),
+    ]);
     const data = document?.data as Record<string, unknown> | undefined;
     const profiles = data?.users as Record<string, unknown> | undefined;
     const record = profiles?.[principal.id] as Record<string, unknown> | undefined;
     if (!record || typeof record !== 'object') return apiError(res, 404, 'bot_account_missing');
+    const settingsData = settingsDocument?.data ?? {};
+    const rawTimeValue = settingsData.ref_bonus_time_minutes !== undefined
+      ? Number(settingsData.ref_bonus_time_minutes)
+      : Number(settingsData.ref_bonus_time_hours ?? 1) * 60;
+    const configuredTimeMinutes = Number.isFinite(rawTimeValue) ? Math.trunc(rawTimeValue) : 60;
+    const referralTimeRewardMinutes = Math.min(43_200, Math.max(1, configuredTimeMinutes));
+    const rawPoints = Number(settingsData.ref_bonus_balance ?? 10);
+    const pointsReferralReward = Number.isFinite(rawPoints) ? Math.max(0, Math.trunc(rawPoints)) : 10;
     return res.json({
       user: {
         id: principal.id,
@@ -130,9 +145,48 @@ app.get('/api/me', requireLogin, async (_req, res) => {
         username: principal.username,
       },
       balance: numericBalance(record.balance),
+      profile: {
+        accessUntil: Math.max(0, finiteNumber(record.referral_access_until)),
+        referralCount: numericBalance(record.refs),
+        referrerId: typeof record.referrer_id === 'string' || typeof record.referrer_id === 'number'
+          ? String(record.referrer_id) : null,
+        referred: record.referred === true,
+        referralRewarded: record.referral_rewarded === true,
+        referralRewardMode: record.referral_reward_mode === 'time' ? 'time'
+          : record.referral_reward_mode === 'points' ? 'points' : null,
+        referralRewardBalance: numericBalance(record.referral_reward_balance),
+        referralRewardDurationMinutes: numericBalance(record.referral_reward_duration_minutes),
+        pointsReferralReward,
+        timeReferralRewardMinutes: referralTimeRewardMinutes,
+        balanceHistory: Array.isArray(record.balance_ledger)
+          ? record.balance_ledger.slice(-8).reverse().flatMap((entry: unknown) => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+            const item = entry as Record<string, unknown>;
+            return [{
+              kind: typeof item.kind === 'string' ? item.kind.slice(0, 40) : 'event',
+              amount: finiteNumber(item.amount),
+              balanceAfter: numericBalance(item.balance_after),
+              note: typeof item.note === 'string' ? item.note.slice(0, 120) : '',
+              at: Math.max(0, finiteNumber(item.at)),
+            }];
+          })
+          : [],
+      },
     });
   } catch {
     return apiError(res, 503, 'balance_service_unavailable');
+  }
+});
+
+app.get('/api/otp-history', requireLogin, async (_req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  try {
+    const db = await getBotDatabase();
+    const history = await db.collection<{ _id: string; data?: unknown }>('user_number_history')
+      .findOne({ _id: principal.id }, { projection: { data: 1 } });
+    return res.json({ entries: normalizeOtpHistory(history?.data) });
+  } catch {
+    return apiError(res, 503, 'otp_history_unavailable');
   }
 });
 
@@ -240,6 +294,13 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
       }
       balance = charge.balance;
       charged = charge.status === 'charged' || charge.status === 'duplicate';
+      try {
+        const entries = buildOtpHistoryEntries(device.number, device.server, claims.actionId, messages);
+        await appendOtpHistory(db, principal.id, entries);
+      } catch (error) {
+        const name = error instanceof Error ? error.name : 'UnknownError';
+        console.error(`OTP history write failed (${name})`);
+      }
     }
 
     const session = {

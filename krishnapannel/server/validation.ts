@@ -3,10 +3,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
-function firebasePath(rootUrl: string, section: 'clients' | 'messages', key: string): URL {
+function firebasePath(rootUrl: string, key: string): URL {
   const url = new URL(rootUrl);
   const basePath = url.pathname.replace(/\/+$/, '');
-  url.pathname = `${basePath}/${section}/${encodeURIComponent(key)}.json`;
+  url.pathname = `${basePath}/clients/${encodeURIComponent(key)}.json`;
   url.hash = '';
   return url;
 }
@@ -57,32 +57,24 @@ async function readJson(url: URL, timeoutMs: number): Promise<{ ok: boolean; dat
   }
 }
 
-/** Match the bot's selection check: reject confirmed offline devices and require a live client and messages node. */
+/** Fast one-probe selection check: accept only a present, non-empty live client node. */
 export async function validateDeviceForSelection(
   firebaseRoot: string,
   deviceKey: string,
   nowMs = Date.now(),
 ): Promise<boolean> {
   let clientUrl: URL;
-  let messagesUrl: URL;
   try {
-    clientUrl = firebasePath(firebaseRoot, 'clients', deviceKey);
-    messagesUrl = firebasePath(firebaseRoot, 'messages', deviceKey);
+    clientUrl = firebasePath(firebaseRoot, deviceKey);
   } catch {
     return false;
   }
 
-  const ping = await readJson(clientUrl, 1_500);
-  if (ping.status === 404 || ping.status === 410) return false;
-  if (ping.ok && isDefinitelyOffline(ping.data, nowMs)) return false;
-
-  const client = ping.ok ? ping : await readJson(clientUrl, 3_500);
+  const client = await readJson(clientUrl, 1_500);
+  if (!client.ok || isDefinitelyOffline(client.data, nowMs)) return false;
   const clientData = client.data;
   const clientIsPresent = Array.isArray(clientData)
     ? clientData.length > 0
     : Boolean(asRecord(clientData) && Object.keys(asRecord(clientData)!).length > 0);
-  if (!client.ok || !clientIsPresent) return false;
-
-  const messages = await readJson(messagesUrl, 3_500);
-  return messages.ok && (Array.isArray(messages.data) || asRecord(messages.data) !== null);
+  return clientIsPresent;
 }

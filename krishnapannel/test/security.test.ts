@@ -1,6 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
+import { buildOtpHistoryEntries, normalizeOtpHistory, OTP_HISTORY_LIMIT } from '../server/history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims, verifyLiveCheckToken } from '../server/live-check.js';
 import { extractOtpCode, fingerprintMessageId, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
@@ -118,34 +119,61 @@ describe('SMS normalization', () => {
   });
 });
 
+describe('OTP number history', () => {
+  it('stores only the delivered OTP metadata and produces stable deduplication IDs', () => {
+    const messages = normalizeSmsFeed({
+      msg1: { body: 'Your verification code is 654321', timestamp: 1_700_000_010_000 },
+      msg2: { body: 'Call support at 5551212', timestamp: 1_700_000_020_000 },
+    });
+    const first = buildOtpHistoryEntries('+1 (555) 123-4567', 'Server One', '12345678-1234-4234-a234-123456789abc', messages);
+    const second = buildOtpHistoryEntries('+1 (555) 123-4567', 'Server One', '12345678-1234-4234-a234-123456789abc', messages);
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ number: '+1 (555) 123-4567', service: 'Server One', otp: '654321' });
+    expect(first[0]?.event_id).toBe(second[0]?.event_id);
+    expect(JSON.stringify(first)).not.toContain('Your verification code');
+  });
+
+  it('returns newest-first bot-format entries, hides invalid records and caps at the bot limit', () => {
+    const normalized = normalizeOtpHistory([
+      { number: '+15551234567', otp: '111111', service: 'A', received_at: 'older' },
+      { number: '+15557654321', otp: '222222', service: 'B', received_at: 'newer' },
+      { number: 'null', otp: '333333', service: 'invalid', received_at: 'bad' },
+    ]);
+    expect(normalized.map((entry) => entry.otp)).toEqual(['222222', '111111']);
+    expect(normalizeOtpHistory(Array.from({ length: OTP_HISTORY_LIMIT + 4 }, (_, index) => ({
+      number: `+1555${String(index).padStart(7, '0')}`,
+      otp: '123456',
+      received_at: String(index),
+    })))).toHaveLength(OTP_HISTORY_LIMIT);
+  });
+});
+
 describe('Live number verification', () => {
   const root = 'https://example-default-rtdb.firebaseio.com';
   const key = 'device/with slash';
 
-  it('accepts an online client with an available messages node', async () => {
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const isMessages = String(input).includes('/messages/');
-      return new Response(JSON.stringify(isMessages ? {} : { status: 'online' }), { status: 200 });
-    });
+  it('accepts a live non-empty client with exactly one probe', async () => {
+    const fetchMock = vi.fn(async (_input: string | URL | Request) => new Response(JSON.stringify({ status: 'online' }), { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
     await expect(validateDeviceForSelection(root, key)).resolves.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('device%2Fwith%20slash.json');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/clients/');
   });
 
-  it('rejects confirmed offline clients and candidates whose messages node is missing', async () => {
+  it('rejects offline, null and empty client nodes without retrying or probing messages', async () => {
     const offlineFetch = vi.fn(async () => new Response(JSON.stringify({ status: 'offline' }), { status: 200 }));
     vi.stubGlobal('fetch', offlineFetch);
     await expect(validateDeviceForSelection(root, key)).resolves.toBe(false);
     expect(offlineFetch).toHaveBeenCalledTimes(1);
 
-    const missingFeedFetch = vi.fn(async (input: string | URL | Request) => {
-      if (String(input).includes('/messages/')) return new Response('not found', { status: 404 });
-      return new Response(JSON.stringify({ status: 'online' }), { status: 200 });
-    });
-    vi.stubGlobal('fetch', missingFeedFetch);
-    await expect(validateDeviceForSelection(root, key)).resolves.toBe(false);
+    for (const body of ['null', '{}', '[]']) {
+      const emptyFetch = vi.fn(async () => new Response(body, { status: 200 }));
+      vi.stubGlobal('fetch', emptyFetch);
+      await expect(validateDeviceForSelection(root, key)).resolves.toBe(false);
+      expect(emptyFetch).toHaveBeenCalledTimes(1);
+    }
   });
 });
 

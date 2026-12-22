@@ -425,7 +425,7 @@ export default function App() {
       }
     };
 
-    const timer = window.setInterval(() => void refresh(), 5_000);
+    const timer = window.setInterval(() => void refresh(), 1_000);
     const onVisibilityChange = () => { if (!document.hidden) void refresh(); };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {

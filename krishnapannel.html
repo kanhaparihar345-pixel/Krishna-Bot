@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Krishna OTP Panel</title>
+  <style>
+    :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:#080c14;color:#e7edf7}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 18% 8%,#1e3a6860,transparent 42%),#080c14}
+    main{width:min(100%,620px);padding:38px;border:1px solid #26354b;border-radius:22px;background:#111827d9;box-shadow:0 24px 90px #0008;backdrop-filter:blur(16px)}
+    .mark{display:inline-grid;place-items:center;width:46px;height:46px;border-radius:14px;background:#2563eb;color:white;font-size:22px;font-weight:800}
+    .eyebrow{margin:22px 0 8px;color:#8db7ff;font-size:11px;font-weight:700;letter-spacing:.16em;text-transform:uppercase}
+    h1{margin:0;font-size:clamp(28px,6vw,42px);letter-spacing:-.04em}h1 span{color:#60a5fa}p{color:#aab6c8;line-height:1.65}
+    code{padding:2px 6px;border:1px solid #2b3a50;border-radius:6px;background:#0c1320;color:#cfe0ff}
+    .steps{margin:22px 0;padding:16px 18px;border:1px solid #27364c;border-radius:14px;background:#0b1220;color:#cbd5e1;line-height:1.9}
+    a.button{display:inline-block;margin-top:12px;padding:12px 17px;border-radius:10px;background:#2563eb;color:white;text-decoration:none;font-weight:700}
+    .note{margin-top:18px;font-size:13px;color:#8291a7}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="mark">K</div>
+    <div class="eyebrow">Krishna Bot · Separate web panel</div>
+    <h1>OTP <span>Panel</span></h1>
+    <p>The complete panel and its secure server-side API are in <code>krishnapannel/</code>. Start that app before opening the dashboard; this HTML file does not contain MongoDB credentials or bot logic.</p>
+    <div class="steps">
+      <div>1. Open a terminal in <code>krishnapannel/</code>.</div>
+      <div>2. Install dependencies and configure the local <code>.env</code> from <code>.env.example</code>.</div>
+      <div>3. Run <code>pnpm dev</code>, then open the panel on port <code>3000</code>.</div>
+    </div>
+    <a class="button" href="http://localhost:3000/" target="_blank" rel="noopener">Open local panel</a>
+    <p class="note">Keep the MongoDB URI and Telegram bot token only in the server environment. The panel app is independent of the Telegram bot process.</p>
+  </main>
+</body>
+</html>

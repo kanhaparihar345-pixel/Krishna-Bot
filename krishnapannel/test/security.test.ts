@@ -1,0 +1,59 @@
+import { createHash, createHmac } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
+import { normalizeSmsFeed } from '../server/messages.js';
+import { verifyTelegramPayload } from '../server/telegram.js';
+
+function signedTelegramPayload(botToken: string, fields: Record<string, string>): Record<string, string> {
+  const check = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value}`).join('\n');
+  const secretKey = createHash('sha256').update(botToken).digest();
+  return { ...fields, hash: createHmac('sha256', secretKey).update(check).digest('hex') };
+}
+
+describe('Check OTP billing', () => {
+  it('builds a guarded atomic debit and appends a negative 2-point ledger entry', () => {
+    const plan = createDebitPlan({ userId: '12345', actionId: '12345678-1234-4234-a234-123456789abc', number: '+15551234567', nowSeconds: 1000 });
+    expect(CHECK_OTP_COST).toBe(2);
+    expect(plan.filter._id).toBe('referral_data');
+    expect(plan.filter['data.users.12345']).toEqual({ $exists: true });
+    expect(plan.update[0]?.$set?.['data.users.12345.balance']).toEqual({
+      $subtract: [{ $convert: { input: { $ifNull: ['$data.users.12345.balance', 0] }, to: 'long', onError: 0, onNull: 0 } }, 2],
+    });
+    const pipelineText = JSON.stringify(plan.update);
+    expect(pipelineText).toContain('check_otp');
+    expect(pipelineText).toContain('"amount":{"$literal":-2}');
+    expect(JSON.stringify(plan.filter)).toContain('$gte');
+    expect(JSON.stringify(plan.filter)).toContain('$in');
+  });
+});
+
+describe('SMS normalization', () => {
+  it('returns safe text-only messages ordered newest first and capped', () => {
+    const messages = normalizeSmsFeed({
+      old: { message: 'Older text', timestamp: 1_700_000_000_000, sender: 'A' },
+      newest: { body: 'Latest text', timestamp_ms: 1_700_000_010_000, from: 'B', html: '<script>no</script>' },
+      empty: { timestamp: 1_700_000_020_000 },
+    });
+    expect(messages).toHaveLength(2);
+    expect(messages[0]?.text).toBe('Latest text');
+    expect(messages[0]?.sender).toBe('B');
+    expect(JSON.stringify(messages)).not.toContain('<script>');
+  });
+});
+
+describe('Telegram login verification', () => {
+  const token = '123456789:unit-test-token';
+  const now = 1_800_000_000;
+  const fields = { id: '987654321', first_name: 'Test', username: 'otp_user', auth_date: String(now) };
+
+  it('accepts an authentic fresh login payload', () => {
+    expect(verifyTelegramPayload(signedTelegramPayload(token, fields), token, now)?.id).toBe(fields.id);
+  });
+
+  it('rejects a changed field, wrong token, and stale login payload', () => {
+    const valid = signedTelegramPayload(token, fields);
+    expect(verifyTelegramPayload({ ...valid, first_name: 'Changed' }, token, now)).toBeNull();
+    expect(verifyTelegramPayload(valid, 'wrong-token', now)).toBeNull();
+    expect(verifyTelegramPayload(valid, token, now + 601)).toBeNull();
+  });
+});

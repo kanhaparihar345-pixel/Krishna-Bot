@@ -60,6 +60,50 @@ export function verifyTelegramPayload(
   };
 }
 
+export function verifyTelegramWebAppInitData(
+  initData: string,
+  botToken: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): TelegramPrincipal | null {
+  if (!botToken || typeof initData !== 'string' || !initData || initData.length > 8192) return null;
+
+  const params = new URLSearchParams(initData);
+  const entries = [...params.entries()];
+  if (!entries.length || new Set(entries.map(([key]) => key)).size !== entries.length) return null;
+
+  const hash = params.get('hash') ?? '';
+  const authDateText = params.get('auth_date') ?? '';
+  const userText = params.get('user') ?? '';
+  if (!/^\d{1,15}$/.test(authDateText) || !userText) return null;
+
+  const fields = entries
+    .filter(([key]) => key !== 'hash')
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n');
+  const secretKey = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const expected = createHmac('sha256', secretKey).update(fields).digest('hex');
+  if (!constantTimeHexEqual(expected, hash)) return null;
+
+  const authDate = Number(authDateText);
+  if (!Number.isSafeInteger(authDate) || authDate > nowSeconds + 60 || nowSeconds - authDate > AUTH_MAX_AGE_SECONDS) return null;
+
+  try {
+    const user = JSON.parse(userText) as TelegramPayload;
+    const id = scalarString(user.id) ?? '';
+    if (!/^\d{1,20}$/.test(id)) return null;
+    return {
+      id,
+      firstName: (scalarString(user.first_name) ?? '').slice(0, 100),
+      lastName: (scalarString(user.last_name) ?? '').slice(0, 100),
+      username: (scalarString(user.username) ?? '').slice(0, 64),
+      photoUrl: (scalarString(user.photo_url) ?? '').slice(0, 1000),
+    };
+  } catch {
+    return null;
+  }
+}
+
 function signingKey(botToken: string): Buffer {
   return createHmac('sha256', botToken).update('krishna-otp-panel-session-v1').digest();
 }

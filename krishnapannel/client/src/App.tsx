@@ -53,6 +53,11 @@ interface TelegramWidgetUser {
   auth_date: number;
   hash: string;
 }
+interface TelegramWebApp {
+  initData: string;
+  ready: () => void;
+  expand: () => void;
+}
 interface ApiError {
   error?: string;
   balance?: number;
@@ -111,6 +116,24 @@ export default function App() {
   useEffect(() => {
     if (auth !== 'signed-out') return;
     let cancelled = false;
+    const webApp = window.Telegram?.WebApp;
+    if (webApp?.initData) {
+      webApp.ready();
+      webApp.expand();
+      fetch('/api/auth/webapp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ initData: webApp.initData }),
+      })
+        .then(async (response) => {
+          if (!response.ok) throw new Error('Telegram Mini App sign-in failed');
+          if (!cancelled) await loadAccount();
+        })
+        .catch(() => {
+          if (!cancelled) setLoginError('Telegram Mini App sign-in could not be verified. Please reopen it from the bot.');
+        });
+      return () => { cancelled = true; };
+    }
     fetch('/api/auth/config')
       .then(async (response) => {
         if (!response.ok) throw new Error('Telegram sign-in unavailable');
@@ -492,5 +515,6 @@ function MessageModal({ dialog, onClose }: { dialog: MessageDialog; onClose: () 
 declare global {
   interface Window {
     onTelegramAuth?: (user: TelegramWidgetUser) => Promise<void>;
+    Telegram?: { WebApp?: TelegramWebApp };
   }
 }

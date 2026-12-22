@@ -3,12 +3,23 @@ import { describe, expect, it } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, verifyLiveCheckToken } from '../server/live-check.js';
 import { normalizeSmsFeed } from '../server/messages.js';
-import { verifyTelegramPayload } from '../server/telegram.js';
+import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
 
 function signedTelegramPayload(botToken: string, fields: Record<string, string>): Record<string, string> {
   const check = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value}`).join('\n');
   const secretKey = createHash('sha256').update(botToken).digest();
   return { ...fields, hash: createHmac('sha256', secretKey).update(check).digest('hex') };
+}
+
+function signedWebAppInitData(botToken: string, now: number): string {
+  const fields = {
+    auth_date: String(now),
+    query_id: 'AAE-test-query',
+    user: JSON.stringify({ id: 987654321, first_name: 'Test', username: 'otp_user' }),
+  };
+  const check = Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `${key}=${value}`).join('\n');
+  const secretKey = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  return new URLSearchParams({ ...fields, hash: createHmac('sha256', secretKey).update(check).digest('hex') }).toString();
 }
 
 describe('Check OTP billing', () => {
@@ -80,5 +91,22 @@ describe('Telegram login verification', () => {
     expect(verifyTelegramPayload({ ...valid, first_name: 'Changed' }, token, now)).toBeNull();
     expect(verifyTelegramPayload(valid, 'wrong-token', now)).toBeNull();
     expect(verifyTelegramPayload(valid, token, now + 601)).toBeNull();
+  });
+});
+
+describe('Telegram Mini App login verification', () => {
+  const token = '123456789:unit-test-token';
+  const now = 1_800_000_000;
+
+  it('accepts fresh signed initData and extracts the Telegram user', () => {
+    expect(verifyTelegramWebAppInitData(signedWebAppInitData(token, now), token, now)?.id).toBe('987654321');
+  });
+
+  it('rejects tampered, stale, wrong-token, and duplicate-field initData', () => {
+    const valid = signedWebAppInitData(token, now);
+    expect(verifyTelegramWebAppInitData(valid.replace('Test', 'Other'), token, now)).toBeNull();
+    expect(verifyTelegramWebAppInitData(valid, token, now + 601)).toBeNull();
+    expect(verifyTelegramWebAppInitData(valid, 'wrong-token', now)).toBeNull();
+    expect(verifyTelegramWebAppInitData(`${valid}&user=%7B%7D`, token, now)).toBeNull();
   });
 });

@@ -15,12 +15,13 @@ import {
   SESSION_COOKIE,
   setSessionCookie,
   verifyTelegramPayload,
+  verifyTelegramWebAppInitData,
   type PanelSession,
 } from './telegram.js';
 
 const app = express();
 const httpServer = createHttpServer(app);
-const token = () => process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
+const token = () => process.env.TELEGRAM_BOT_TOKEN?.trim() || process.env.BOT_TOKEN?.trim() || '';
 let cachedBotUsername = '';
 let botUsernameExpiry = 0;
 
@@ -87,6 +88,16 @@ app.post('/api/auth/telegram', requireSameSiteJson, (req, res) => {
   if (!botToken) return apiError(res, 503, 'telegram_login_unavailable');
   const principal = verifyTelegramPayload(req.body as Record<string, unknown>, botToken);
   if (!principal) return apiError(res, 401, 'telegram_signature_invalid_or_expired');
+  setSessionCookie(res, encodeSession(principal, botToken));
+  return res.json({ ok: true });
+});
+
+app.post('/api/auth/webapp', requireSameSiteJson, (req, res) => {
+  const botToken = token();
+  if (!botToken) return apiError(res, 503, 'telegram_login_unavailable');
+  const initData = typeof req.body?.initData === 'string' ? req.body.initData : '';
+  const principal = verifyTelegramWebAppInitData(initData, botToken);
+  if (!principal) return apiError(res, 401, 'telegram_webapp_signature_invalid_or_expired');
   setSessionCookie(res, encodeSession(principal, botToken));
   return res.json({ ok: true });
 });

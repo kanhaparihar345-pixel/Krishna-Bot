@@ -16114,19 +16114,9 @@ async def background_sms_checker(
 
                         # Points are charged only by the Unmask OTP callback.
 
-                        history_time = datetime.now(
-                            timezone(timedelta(hours=5, minutes=30))
-                        ).strftime("%Y-%m-%d %H:%M:%S")
-                        # Delivery, billing, and cursor advancement are already
-                        # complete. History is audit/UI data and must not hold
-                        # the global poll lock or delay the next OTP cycle.
-                        create_background_task(
-                            context,
-                            append_user_number_history(
-                                user_id, str(priv_sim), history_time,
-                                str(service_name), str(extracted_otp)),
-                            name="persist-otp-history",
-                        )
+                        # Do not add newly delivered OTPs to user number history.
+                        # The history view must not become a second place where
+                        # users can retrieve an OTP after the notification.
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
                         advance_otp_poll_cursor(cache_key, latest_key, latest_token)

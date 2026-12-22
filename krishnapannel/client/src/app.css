@@ -402,3 +402,13 @@ body { background: #080808; }
 @media (prefers-reduced-motion: reduce) {
   .panel-shell *, .panel-shell *::before, .panel-shell *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+
+.sms-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.copy-otp-button { min-height: 25px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: none; padding: 0 8px; border: 1px solid rgba(52,211,153,.25); border-radius: 7px; color: #a7ebcf; background: rgba(6,78,59,.18); font-size: 8px; font-weight: 650; cursor: pointer; transition: border-color .18s,background .18s,color .18s; }
+.copy-otp-button:hover { border-color: rgba(52,211,153,.55); color: #e4fff2; background: rgba(6,78,59,.34); }
+.copy-otp-button svg { color: #6fe2b3; }
+@media (max-width: 480px) {
+  .sms-actions { gap: 5px; }
+  .copy-otp-button { min-height: 24px; padding: 0 6px; font-size: 7px; }
+}

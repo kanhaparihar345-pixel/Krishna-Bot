@@ -3,11 +3,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createHttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { chargeCheckOtp } from './balance.js';
+import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
 import { getBotDatabase } from './db.js';
-import { createLiveCheckToken, verifyLiveCheckToken } from './live-check.js';
-import { fetchFirebaseMessages } from './messages.js';
+import { createLiveCheckToken, readLiveCheckClaims } from './live-check.js';
+import { fetchFirebaseMessages, fingerprintMessageId, messagesSinceCheckStart } from './messages.js';
 import {
   clearSessionCookie,
   decodeSession,
@@ -158,36 +158,35 @@ app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) =
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return apiError(res, 404, 'number_unavailable');
 
-    const charge = await chargeCheckOtp(db.collection<{ _id: string } & Record<string, unknown>>('users'), {
-      userId: principal.id,
-      actionId,
-      number: device.number,
-      nowSeconds: Math.floor(Date.now() / 1000),
-    });
-    if (charge.status === 'user_missing') return apiError(res, 404, 'bot_account_missing');
-    if (charge.status === 'insufficient') {
-      return apiError(res, 402, 'insufficient_balance', { balance: charge.balance, cost: 2 });
+    const users = db.collection<{ _id: string } & Record<string, unknown>>('users');
+    const account = await readCheckOtpBalance(users, principal.id);
+    if (account.status === 'user_missing') return apiError(res, 404, 'bot_account_missing');
+    if (account.balance < CHECK_OTP_COST) {
+      return apiError(res, 402, 'insufficient_balance', { balance: account.balance, cost: CHECK_OTP_COST });
     }
 
+    const startedAtMs = Date.now();
+    let baselineMessages;
     try {
-      const messages = await fetchFirebaseMessages(device.url, device.key);
-      return res.json({
-        number: device.number,
-        server: device.server,
-        messages,
-        balance: charge.balance,
-        chargeApplied: charge.status === 'charged',
-        duplicateAction: charge.status === 'duplicate',
-        liveToken: createLiveCheckToken(token(), principal.id, device.id),
-        checkedAt: new Date().toISOString(),
-      });
+      baselineMessages = await fetchFirebaseMessages(device.url, device.key);
     } catch {
-      return apiError(res, 502, 'sms_feed_unavailable', {
-        balance: charge.balance,
-        chargeApplied: charge.status === 'charged',
-        duplicateAction: charge.status === 'duplicate',
-      });
+      return apiError(res, 502, 'sms_feed_unavailable', { balance: account.balance, chargeApplied: false });
     }
+
+    const session = {
+      actionId,
+      startedAtMs,
+      baselineHashes: baselineMessages.map((message) => fingerprintMessageId(message.id)),
+    };
+    return res.json({
+      number: device.number,
+      server: device.server,
+      messages: [],
+      balance: account.balance,
+      charged: false,
+      liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
+      checkedAt: new Date(startedAtMs).toISOString(),
+    });
   } catch {
     return apiError(res, 503, 'check_service_unavailable');
   }
@@ -198,18 +197,43 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
   const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
   const liveToken = req.body?.liveToken;
   if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_refresh_request');
-  if (!verifyLiveCheckToken(liveToken, token(), principal.id, deviceId)) {
-    return apiError(res, 410, 'live_check_expired');
-  }
+  const claims = readLiveCheckClaims(liveToken, token(), principal.id, deviceId);
+  if (!claims) return apiError(res, 410, 'live_check_expired');
 
   try {
     const db = await getBotDatabase();
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return apiError(res, 404, 'number_unavailable');
-    const messages = await fetchFirebaseMessages(device.url, device.key);
+    const feed = await fetchFirebaseMessages(device.url, device.key);
+    const messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs);
+
+    let balance: number | undefined;
+    let charged: boolean | undefined;
+    if (messages.length) {
+      const charge = await chargeCheckOtp(db.collection<{ _id: string } & Record<string, unknown>>('users'), {
+        userId: principal.id,
+        actionId: claims.actionId,
+        number: device.number,
+        nowSeconds: Math.floor(Date.now() / 1000),
+      });
+      if (charge.status === 'user_missing') return apiError(res, 404, 'bot_account_missing');
+      if (charge.status === 'insufficient') {
+        return apiError(res, 402, 'insufficient_balance', { balance: charge.balance, cost: CHECK_OTP_COST });
+      }
+      balance = charge.balance;
+      charged = charge.status === 'charged' || charge.status === 'duplicate';
+    }
+
+    const session = {
+      actionId: claims.actionId,
+      startedAtMs: claims.startedAtMs,
+      baselineHashes: claims.baselineHashes,
+    };
     return res.json({
       messages,
-      liveToken: createLiveCheckToken(token(), principal.id, device.id),
+      ...(balance !== undefined ? { balance } : {}),
+      ...(charged !== undefined ? { charged } : {}),
+      liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
       checkedAt: new Date().toISOString(),
     });
   } catch {

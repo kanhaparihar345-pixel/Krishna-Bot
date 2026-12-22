@@ -1,8 +1,8 @@
 import { createHash, createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
-import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, verifyLiveCheckToken } from '../server/live-check.js';
-import { normalizeSmsFeed } from '../server/messages.js';
+import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims, verifyLiveCheckToken } from '../server/live-check.js';
+import { extractOtpCode, fingerprintMessageId, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
 
 function signedTelegramPayload(botToken: string, fields: Record<string, string>): Record<string, string> {
@@ -45,21 +45,28 @@ describe('Live inbox authorization', () => {
   const userId = '987654321';
   const deviceId = 'aBcD_123-device';
 
-  it('accepts a fresh token only for its bound user and device', () => {
-    const token = createLiveCheckToken(secret, userId, deviceId, now);
+  const session = {
+    actionId: '12345678-1234-4234-a234-123456789abc',
+    startedAtMs: now * 1000,
+    baselineHashes: [fingerprintMessageId('existing-message')],
+  };
+
+  it('accepts a fresh token only for its bound user and device, retaining its signed billing session', () => {
+    const token = createLiveCheckToken(secret, userId, deviceId, session, now);
     expect(verifyLiveCheckToken(token, secret, userId, deviceId, now)).toBe(true);
     expect(verifyLiveCheckToken(token, secret, '987654322', deviceId, now)).toBe(false);
     expect(verifyLiveCheckToken(token, secret, userId, 'other-device', now)).toBe(false);
     expect(verifyLiveCheckToken(token, 'wrong-secret', userId, deviceId, now)).toBe(false);
+    expect(readLiveCheckClaims(token, secret, userId, deviceId, now)).toMatchObject(session);
   });
 
   it('rejects a changed signature, an expired token, and an invalid secret', () => {
-    const token = createLiveCheckToken(secret, userId, deviceId, now);
+    const token = createLiveCheckToken(secret, userId, deviceId, session, now);
     const [payload, signature = ''] = token.split('.');
     const tampered = `${payload}.${signature.slice(0, -1)}${signature.endsWith('A') ? 'B' : 'A'}`;
     expect(verifyLiveCheckToken(tampered, secret, userId, deviceId, now)).toBe(false);
     expect(verifyLiveCheckToken(token, secret, userId, deviceId, now + LIVE_CHECK_TTL_SECONDS)).toBe(false);
-    expect(() => createLiveCheckToken('', userId, deviceId, now)).toThrow();
+    expect(() => createLiveCheckToken('', userId, deviceId, session, now)).toThrow();
   });
 });
 
@@ -67,13 +74,32 @@ describe('SMS normalization', () => {
   it('returns safe text-only messages ordered newest first and capped', () => {
     const messages = normalizeSmsFeed({
       old: { message: 'Older text', timestamp: 1_700_000_000_000, sender: 'A' },
-      newest: { body: 'Latest text', timestamp_ms: 1_700_000_010_000, from: 'B', html: '<script>no</script>' },
+      newest: { body: 'Your verification code is 654321', timestamp_ms: 1_700_000_010_000, from: 'B', html: '<script>no</script>' },
+      phone: { body: 'Call support at 5551212', timestamp: 1_700_000_005_000 },
       empty: { timestamp: 1_700_000_020_000 },
     });
-    expect(messages).toHaveLength(2);
-    expect(messages[0]?.text).toBe('Latest text');
+    expect(messages).toHaveLength(3);
+    expect(messages[0]?.text).toBe('Your verification code is 654321');
+    expect(messages[0]?.otp).toBe('654321');
     expect(messages[0]?.sender).toBe('B');
+    expect(messages.find((message) => message.id === 'phone')?.otp).toBeUndefined();
     expect(JSON.stringify(messages)).not.toContain('<script>');
+  });
+
+  it('extracts a labelled code only and excludes feed items present before a check started', () => {
+    expect(extractOtpCode('Your OTP is 482691.')).toBe('482691');
+    expect(extractOtpCode('Verification code: AB12CD')).toBe('AB12CD');
+    expect(extractOtpCode('Call support at 5551212')).toBeUndefined();
+    const startedAtMs = 1_700_000_020_000;
+    const messages = normalizeSmsFeed({
+      old: { message: 'Old code 111111', timestamp: startedAtMs - 1000 },
+      arrivedDuringStart: { message: 'Code: 222222', timestamp: startedAtMs + 1000 },
+      newWithoutTime: 'Your OTP is 333333',
+    });
+    const fresh = messagesSinceCheckStart(messages, [fingerprintMessageId('old')], startedAtMs);
+    expect(fresh.map((message) => message.id)).toContain('arrivedDuringStart');
+    expect(fresh.map((message) => message.id)).toContain('newWithoutTime');
+    expect(fresh.map((message) => message.id)).not.toContain('old');
   });
 });
 

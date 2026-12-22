@@ -69,6 +69,18 @@ function recordAt(document: Document | null, userId: string): Document | null {
   return record && typeof record === 'object' ? record as Document : null;
 }
 
+export async function readCheckOtpBalance(
+  users: Collection<BotDocument>, userId: string,
+): Promise<{ status: 'ok' | 'user_missing'; balance: number }> {
+  if (!/^\d{1,20}$/.test(userId)) throw new Error('Invalid user ID');
+  const document = await users.findOne({ _id: BALANCE_DOC_ID }, {
+    projection: { [`data.users.${userId}`]: 1 },
+  });
+  const record = recordAt(document, userId);
+  if (!record) return { status: 'user_missing', balance: 0 };
+  return { status: 'ok', balance: numericBalance(record.balance) };
+}
+
 export async function chargeCheckOtp(
   users: Collection<BotDocument>, command: DebitCommand,
 ): Promise<{ status: 'charged' | 'duplicate' | 'insufficient' | 'user_missing'; balance: number }> {

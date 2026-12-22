@@ -1,9 +1,44 @@
+import { createHash } from 'node:crypto';
+
 export interface SmsMessage {
   id: string;
   sender: string;
   text: string;
+  otp?: string;
   receivedAt: string;
   timestamp: number;
+}
+
+const OTP_LABEL = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b/i;
+const OTP_LABEL_AT_END = /\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b[^0-9]{0,50}$/i;
+const OTP_LABEL_AFTER = /^[^0-9]{0,50}\b(?:otp|one[ -]time(?:\s+(?:password|code))?|verification(?:\s+code)?|security\s+code|authentication(?:\s+code)?|passcode|pin|code)\b/i;
+
+export function extractOtpCode(text: string): string | undefined {
+  const tokens = [...text.matchAll(/(?:^|[^A-Z0-9])([A-Z0-9]*\d[A-Z0-9]{3,7})(?![A-Z0-9])/gi)]
+    .map((match) => {
+      const code = match[1] ?? '';
+      const start = (match.index ?? 0) + match[0].indexOf(code);
+      return { code, start, end: start + code.length };
+    });
+  for (const token of tokens) {
+    const before = text.slice(Math.max(0, token.start - 80), token.start);
+    const after = text.slice(token.end, token.end + 60);
+    if (OTP_LABEL_AT_END.test(before) || OTP_LABEL_AFTER.test(after)) return token.code;
+  }
+  if (tokens.length === 1 && OTP_LABEL.test(text)) return tokens[0]?.code;
+  return undefined;
+}
+
+export function fingerprintMessageId(id: string): string {
+  return createHash('sha256').update(id).digest('base64url');
+}
+
+export function messagesSinceCheckStart(
+  messages: SmsMessage[], baselineHashes: string[], startedAtMs: number,
+): SmsMessage[] {
+  const baseline = new Set(baselineHashes);
+  return messages.filter((message) => !baseline.has(fingerprintMessageId(message.id))
+    || (message.timestamp > 0 && message.timestamp >= startedAtMs));
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -53,10 +88,12 @@ export function normalizeSmsFeed(data: unknown, limit = 100): SmsMessage[] {
       entry.timestamp_ms ?? entry.timestamp ?? entry.time ?? entry.dateTime ?? entry.date ?? entry.created_at ?? entry.received_at,
     );
     const sender = stringValue(entry.sender ?? entry.from ?? entry.address ?? entry.source_sender ?? entry.title).slice(0, 200);
+    const otp = extractOtpCode(text);
     return {
       id: id.slice(0, 120),
       sender,
       text,
+      ...(otp ? { otp } : {}),
       timestamp,
       receivedAt: timestamp ? new Date(timestamp).toISOString() : '',
     } satisfies SmsMessage;

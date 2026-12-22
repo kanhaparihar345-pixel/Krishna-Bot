@@ -4238,38 +4238,37 @@ async def deliver_otp_notifications(
             user_sent_msg_ids.setdefault(user_id, []).append(result)
 
     if not state.get("alert", False):
-        async def send_alert_in_background() -> None:
+        # Keep the poll cursor pending until the alert channel confirms delivery.
+        # Previously this ran in the background; a channel permission/API error
+        # could therefore advance the cursor and permanently lose the group OTP.
+        for attempt in range(3):
             try:
-                # A channel hiccup must never block the user's OTP or poll cycle.
-                for attempt in range(3):
-                    try:
-                        alert_result = await _send_otp_destination(
-                            bot, alert_chat_id, group_text, alert_reply_markup,
-                            semaphore=otp_alert_send_semaphore)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        alert_result = exc
-                    if not isinstance(alert_result, BaseException):
-                        state["alert"] = True
-                        logger.info(
-                            "OTP alert delivered for user %s/message %s",
-                            user_id, delivery_key.rsplit(":", 1)[-1][:32])
-                        return
-                    log_error_metric(
-                        f"OTP alert delivery failed ({type(alert_result).__name__}: {str(alert_result)[:240]})")
-                    logger.warning(
-                        "OTP alert delivery attempt %s/3 failed for user %s/message %s (%s)",
-                        attempt + 1, user_id,
-                        delivery_key.rsplit(":", 1)[-1][:32],
-                        type(alert_result).__name__)
-                    if attempt < 2:
-                        await asyncio.sleep(0.5 * (attempt + 1))
-            finally:
+                alert_result = await _send_otp_destination(
+                    bot, alert_chat_id, group_text, alert_reply_markup,
+                    semaphore=otp_alert_send_semaphore)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                alert_result = exc
+            if not isinstance(alert_result, BaseException):
+                state["alert"] = True
+                logger.info(
+                    "OTP alert delivered for user %s/message %s",
+                    user_id, delivery_key.rsplit(":", 1)[-1][:32])
                 otp_notification_delivery_state.pop(delivery_key, None)
-
-        create_background_task(
-            context, send_alert_in_background(), name="otp-alert-delivery")
+                return True
+            log_error_metric(
+                f"OTP alert delivery failed ({type(alert_result).__name__}: {str(alert_result)[:240]})")
+            logger.warning(
+                "OTP alert delivery attempt %s/3 failed for user %s/message %s (%s)",
+                attempt + 1, user_id,
+                delivery_key.rsplit(":", 1)[-1][:32],
+                type(alert_result).__name__)
+            if attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
+        # Keep the delivery state so a subsequent poll retries only the alert;
+        # the already-confirmed private DM is not sent a second time.
+        return False
 
     # User DM is the critical delivery commitment; alert retries run separately.
     return True

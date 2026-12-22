@@ -143,13 +143,40 @@ export default function App() {
   const [dialog, setDialog] = useState<MessageDialog | null>(null);
   const [cancelConfirm, setCancelConfirm] = useState(false);
   const [scanProgress, setScanProgress] = useState({ checked: 0, total: 0, running: false });
-  const [checkingNumber, setCheckingNumber] = useState('');
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [notice, setNotice] = useState('');
   const loginMount = useRef<HTMLDivElement>(null);
   const scanGeneration = useRef(0);
   const allowHistoryBack = useRef(false);
   const sessionHistoryEntry = useRef(false);
+  const audioContext = useRef<AudioContext | null>(null);
+  const previousOtpIds = useRef<Set<string>>(new Set());
+
+  const playRobotSound = useCallback((kind: 'click' | 'otp' = 'click') => {
+    try {
+      const AudioContextClass = window.AudioContext;
+      if (!AudioContextClass) return;
+      const context = audioContext.current ?? (audioContext.current = new AudioContextClass());
+      if (context.state === 'suspended') void context.resume();
+      const now = context.currentTime;
+      const tones = kind === 'otp' ? [660, 880, 1046] : [520, 760];
+      tones.forEach((frequency, index) => {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = 'square';
+        oscillator.frequency.setValueAtTime(frequency, now + index * (kind === 'otp' ? 0.09 : 0.035));
+        gain.gain.setValueAtTime(0.0001, now + index * (kind === 'otp' ? 0.09 : 0.035));
+        gain.gain.exponentialRampToValueAtTime(kind === 'otp' ? 0.045 : 0.018, now + index * (kind === 'otp' ? 0.09 : 0.035) + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + index * (kind === 'otp' ? 0.09 : 0.035) + (kind === 'otp' ? 0.075 : 0.045));
+        oscillator.connect(gain);
+        gain.connect(context.destination);
+        oscillator.start(now + index * (kind === 'otp' ? 0.09 : 0.035));
+        oscillator.stop(now + index * (kind === 'otp' ? 0.09 : 0.035) + (kind === 'otp' ? 0.08 : 0.05));
+      });
+    } catch {
+      // Sound is an optional enhancement; unsupported audio must not affect panel actions.
+    }
+  }, []);
 
   const loadAccount = useCallback(async () => {
     const generation = ++scanGeneration.current;
@@ -176,29 +203,36 @@ export default function App() {
       setServers((result.servers ?? []).map((server) => ({ ...server, numbers: [] })));
       setScanProgress({ checked: 0, total: candidates.length, running: candidates.length > 0 });
       setAuth('ready');
-      for (let index = 0; index < candidates.length; index += 1) {
-        if (scanGeneration.current !== generation) return;
-        const candidate = candidates[index]!;
-        setCheckingNumber(candidate.number.number);
-        try {
-          const verification = await fetch('/api/verify-number', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ deviceId: candidate.number.id }),
-          });
-          const check = await verification.json() as { available?: boolean };
-          if (verification.ok && check.available && scanGeneration.current === generation) {
-            setServers((current) => current.map((server) => server.name === candidate.server
-              ? { ...server, numbers: server.numbers.some((item) => item.id === candidate.number.id)
-                ? server.numbers : [...server.numbers, candidate.number] }
-              : server));
+      let nextIndex = 0;
+      let completed = 0;
+      const verifyWorker = async () => {
+        while (scanGeneration.current === generation) {
+          const index = nextIndex++;
+          if (index >= candidates.length) return;
+          const candidate = candidates[index]!;
+          try {
+            const verification = await fetch('/api/verify-number', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ deviceId: candidate.number.id }),
+            });
+            const check = await verification.json() as { available?: boolean };
+            if (verification.ok && check.available && scanGeneration.current === generation) {
+              setServers((current) => current.map((server) => server.name === candidate.server
+                ? { ...server, numbers: server.numbers.some((item) => item.id === candidate.number.id)
+                  ? server.numbers : [...server.numbers, candidate.number] }
+                : server));
+            }
+          } catch {
+            // A failed or indeterminate verification is not added to the available pool.
           }
-        } catch {
-          // A failed or indeterminate verification is not added to the available pool.
+          completed += 1;
+          if (scanGeneration.current === generation) {
+            setScanProgress({ checked: completed, total: candidates.length, running: completed < candidates.length });
+          }
         }
-        if (scanGeneration.current === generation) setScanProgress({ checked: index + 1, total: candidates.length, running: index + 1 < candidates.length });
-      }
-      if (scanGeneration.current === generation) setCheckingNumber('');
+      };
+      await Promise.all(Array.from({ length: Math.min(20, candidates.length) }, () => verifyWorker()));
     } catch {
       setAuth('service-error');
     }
@@ -306,6 +340,13 @@ export default function App() {
     const timer = window.setTimeout(() => setNotice(''), 3600);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    const currentIds = new Set((dialog?.messages ?? []).filter((message) => message.otp).map((message) => message.id));
+    const arrived = [...currentIds].some((id) => !previousOtpIds.current.has(id));
+    if (arrived) playRobotSound('otp');
+    previousOtpIds.current = currentIds;
+  }, [dialog?.deviceId, dialog?.messages, playRobotSound]);
 
   const requestCancelSession = useCallback(() => setCancelConfirm(true), []);
 
@@ -539,7 +580,6 @@ export default function App() {
   const signOut = async () => {
     scanGeneration.current += 1;
     setScanProgress((current) => ({ ...current, running: false }));
-    setCheckingNumber('');
     try {
       await fetch('/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     } finally {
@@ -649,7 +689,9 @@ export default function App() {
   }));
 
   return (
-    <div className={`panel-shell ${view === 'dashboard' ? '' : 'panel-shell-scroll'}`}>
+    <div className={`panel-shell ${view === 'dashboard' ? '' : 'panel-shell-scroll'}`} onClickCapture={(event) => {
+      if ((event.target as HTMLElement).closest('button, a, [role="button"]')) playRobotSound('click');
+    }}>
       <div className="panel-grid" aria-hidden="true" />
       <div className="panel-glow panel-glow-top ot-glow" aria-hidden="true" />
       <div className="panel-glow panel-glow-bottom ot-glow" aria-hidden="true" />
@@ -676,10 +718,10 @@ export default function App() {
           <section className="panel-card glass-card" aria-label="Available phone numbers">
             <div className="panel-card-heading">
               <div className="panel-card-title"><Wifi size={17} /><h2>Available Numbers</h2></div>
-              <span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span>
+              <span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked · 20 workers` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span>
             </div>
             <p className="panel-card-description">Tap a verified number to open its live inbox. 2 points are charged only when a new SMS arrives.</p>
-            {scanProgress.running && <div className="scan-progress" role="status"><span className="button-spinner" /> Checking {checkingNumber || 'next number'} · {scanProgress.checked} of {scanProgress.total}</div>}
+            {scanProgress.running && <div className="scan-progress" role="status"><span className="button-spinner" /> Checking with up to 20 workers · {scanProgress.checked} of {scanProgress.total}</div>}
             <label className="panel-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search numbers" aria-label="Search numbers" /><kbd>/</kbd></label>
 
             <div className="panel-list">
@@ -741,8 +783,10 @@ export default function App() {
               <div className="invite-section-title"><span><Coins size={14} /> Recent balance activity</span></div>
               {profile?.balanceHistory.length ? profile.balanceHistory.slice(0, 5).map((entry, index) => <div className="balance-history-row" key={`${entry.at}-${index}`}><span>{entry.kind.replaceAll('_', ' ')}</span><strong className={entry.amount < 0 ? 'negative' : 'positive'}>{entry.amount > 0 ? '+' : ''}{formatBalance(entry.amount)} PTS</strong><small>{entry.balanceAfter} after</small></div>) : <p className="profile-no-activity">No balance activity recorded yet.</p>}
             </div>
-            <button className="profile-history-button" onClick={() => setView('history')}><HistoryIcon size={15} /> Open OTP number history <ChevronRight size={15} /></button>
-            <button className="panel-signout" onClick={() => void signOut()}><LogOut size={15} /> Sign out of panel <ArrowUpRight size={14} /></button>
+            <div className="profile-actions">
+              <button className="profile-history-button" onClick={() => setView('history')}><HistoryIcon size={15} /><span>Open OTP number history</span><ChevronRight size={15} /></button>
+              <button className="panel-signout" onClick={() => void signOut()}><LogOut size={15} /><span>Sign out of panel</span><ArrowUpRight size={14} /></button>
+            </div>
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Secure Telegram-linked access</span><span>Krishna Bot</span></div>
           </section>
         ) : (

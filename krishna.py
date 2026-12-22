@@ -16042,12 +16042,16 @@ async def background_sms_checker(
                         reveal_token = uuid.uuid4().hex
                         session_charge_event_key = f"otp-unmask:{reveal_token}"
                         full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
+                        # Private DM: only the owner can reveal the OTP.
                         btn_markup = InlineKeyboardMarkup([[
                             InlineKeyboardButton(
                                 btn_fancy("Unmask OTP"),
                                 callback_data=f"unmask_otp:{reveal_token}"),
+                        ]])
+                        # Notification channel/group: public Get OTP link.
+                        alert_btn_markup = InlineKeyboardMarkup([[
                             InlineKeyboardButton(
-                                btn_fancy("Online"),
+                                btn_fancy("Get OTP"),
                                 url=f"https://t.me/{BOT_USERNAME}?start=getotp"),
                         ]])
                         if not await create_pending_otp_reveal(
@@ -16074,7 +16078,7 @@ async def background_sms_checker(
                         delivered = await deliver_otp_notifications(
                             context, context.bot, user_id, ALERT_GROUP_USERNAME,
                             alert_text_priv, alert_text_group, btn_markup,
-                            delivery_key, alert_reply_markup=None,
+                            delivery_key, alert_reply_markup=alert_btn_markup,
                             delivery_metadata=delivery_metadata)
                         if delivered:
                             await col_pending_otp_reveals.update_one(

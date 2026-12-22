@@ -357,117 +357,80 @@ export default function App() {
   }));
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar glass-card">
-        <div className="brand-lockup">
-          <div className="brand-mark"><Smartphone size={21} strokeWidth={2.3} /></div>
-          <div><div className="brand-name">KRISHNA<span>BOT</span></div><div className="brand-caption">OTP CONTROL PANEL</div></div>
-        </div>
-        <div className="sidebar-label">WORKSPACE</div>
-        <nav className="side-nav" aria-label="Main navigation">
-          <button className={`nav-item ${view === 'dashboard' ? 'active' : ''}`} onClick={() => setView('dashboard')}>
-            <Activity size={17} /><span>Dashboard</span><ChevronRight size={15} className="nav-chevron" />
-          </button>
-          <button className={`nav-item ${view === 'profile' ? 'active' : ''}`} onClick={() => setView('profile')}>
-            <UserRound size={17} /><span>Profile</span><ChevronRight size={15} className="nav-chevron" />
-          </button>
-        </nav>
-        <div className="sidebar-spacer" />
-        <div className="sidebar-account glass-card">
-          <div className="avatar-small">{displayName(user).slice(0, 1).toUpperCase()}</div>
-          <div className="account-copy"><strong>{displayName(user)}</strong><span>Telegram account</span></div>
-          <button className="icon-button sidebar-logout" title="Sign out" aria-label="Sign out" onClick={() => void signOut()}><LogOut size={16} /></button>
-        </div>
-        <div className="sidebar-foot"><span className="live-indicator" /> Secure session <span className="foot-version">v1.0</span></div>
-      </aside>
-
-      <main className="main-content">
-        <header className="topbar">
-          <div className="breadcrumb"><span>Krishna Bot</span><ChevronRight size={14} /><strong>{view === 'dashboard' ? 'Dashboard' : 'Profile'}</strong></div>
-          <div className="topbar-actions">
-            <div className="balance-pill"><Coins size={16} /><span>{formatBalance(balance)}</span><small>PTS</small></div>
-            <button className="profile-chip" onClick={() => setView('profile')} aria-label="Open profile">
-              <span className="avatar-tiny">{displayName(user).slice(0, 1).toUpperCase()}</span><span>{displayName(user)}</span><ChevronRight size={14} />
+    <div className="panel-shell">
+      <div className="panel-grid" aria-hidden="true" />
+      <div className="panel-glow panel-glow-top ot-glow" aria-hidden="true" />
+      <div className="panel-glow panel-glow-bottom ot-glow" aria-hidden="true" />
+      <main className="panel-frame">
+        <header className="panel-hero">
+          <div className="panel-hero-icon ot-hero-icon"><Smartphone size={34} strokeWidth={1.7} /></div>
+          <div className="panel-brand">
+            <h1 className="ot-wave-title" aria-label="KRISHNA">
+              {'KRISHNA'.split('').map((letter, index) => <span className="ot-wl" data-letter={letter} key={`${letter}-${index}`}>{letter}</span>)}
+            </h1>
+            <p className="ot-hero-sub">BOT · DEVICE MANAGEMENT CONSOLE</p>
+          </div>
+          <div className="panel-hero-actions">
+            <button className="panel-identity" onClick={() => setView(view === 'dashboard' ? 'profile' : 'dashboard')} aria-label={view === 'dashboard' ? 'Open profile' : 'Back to numbers'}>
+              <span className="panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</span>
+              <span>{view === 'dashboard' ? displayName(user) : 'Back to numbers'}</span>
+              {view === 'dashboard' ? <UserRound size={15} /> : <ArrowLeft size={15} />}
             </button>
+            <div className="panel-balance"><Coins size={15} /><strong>{formatBalance(balance)}</strong><span>PTS</span></div>
           </div>
         </header>
 
         {view === 'dashboard' ? (
-          <section className="page-view">
-            <div className="page-heading">
-              <div>
-                <div className="eyebrow"><span className="eyebrow-line" /> DEVICE MANAGEMENT CONSOLE</div>
-                <h1>Number <span className="title-accent">dashboard</span></h1>
-                <p className="page-subtitle">Tap a number to copy it. Check OTP opens a live SMS scan.</p>
-              </div>
-              <div className="header-status"><span className="status-orb" /> BOT LINKED</div>
+          <section className="panel-card glass-card" aria-label="Available phone numbers">
+            <div className="panel-card-heading">
+              <div className="panel-card-title"><Wifi size={17} /><h2>Available Numbers</h2></div>
+              <span className="panel-count">{totalNumbers} {totalNumbers === 1 ? 'number' : 'numbers'}</span>
             </div>
+            <p className="panel-card-description">Choose a number to copy it, or check its inbox for 2 points.</p>
+            <label className="panel-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search numbers" aria-label="Search numbers" /><kbd>/</kbd></label>
 
-            <div className="metric-strip">
-              <div className="metric-card glass-card"><div className="metric-icon blue"><Smartphone size={17} /></div><div><span className="metric-label">AVAILABLE NUMBERS</span><strong>{totalNumbers}</strong></div><span className="metric-note">across servers</span></div>
-              <div className="metric-card glass-card"><div className="metric-icon green"><Wifi size={17} /></div><div><span className="metric-label">CONNECTED SERVERS</span><strong>{servers.length}</strong></div><span className="metric-note">bot pool</span></div>
-              <div className="metric-card glass-card"><div className="metric-icon amber"><Coins size={17} /></div><div><span className="metric-label">CHECK OTP FEE</span><strong>2 <small>PTS</small></strong></div><span className="metric-note">per check</span></div>
-            </div>
-
-            <div className="section-toolbar">
-              <div><div className="section-title-row"><h2>Available numbers</h2><span className="count-badge">{totalNumbers}</span></div><p>Tap a number to copy it, or check its inbox for 2 points.</p></div>
-              <label className="search-box"><Search size={16} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search number" aria-label="Search numbers" /><kbd>/</kbd></label>
-            </div>
-
-            <div className="server-list">
-              {filteredServers.map((server, index) => (
-                <section className="server-section glass-card" key={`${server.name}-${index}`}>
-                  <div className="server-heading">
-                    <div className="server-avatar"><Smartphone size={17} /></div>
-                    <div className="server-heading-copy"><h3>{server.name}</h3><span><span className="tiny-status" /> Number pool</span></div>
-                    <span className="server-count">{server.numbers.length} <small>NUMBERS</small></span>
-                  </div>
-                  {server.numbers.length ? (
-                    <div className="number-grid">
-                      {server.numbers.map((number) => (
-                        <article className="number-card" key={number.id}>
-                          <div className="number-card-top"><div className="number-icon"><Smartphone size={16} /></div><span className="available-tag"><span /> Available</span></div>
-                          <button className="phone-number-copy" type="button" onClick={() => void copyNumber(number.number)} aria-label={`Copy phone number ${number.number}`} title="Tap to copy number"><span className="phone-number">{number.number}</span><Copy size={14} /></button>
-                          <div className="number-meta"><span><Activity size={13} /> {server.name}</span>{number.lastSeen && <span><Clock3 size={13} /> Feed updated</span>}</div>
-                          <button className="check-button" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id}>
-                            {busyNumber === number.id ? <span className="button-spinner" /> : <MessageSquareText size={15} />}
-                            <span>{busyNumber === number.id ? 'Opening inbox…' : 'Check OTP'}</span>
-                            <span className="button-cost">2 PTS</span>
-                          </button>
-                        </article>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="empty-pool"><div className="empty-icon"><Smartphone size={18} /></div><div><strong>{query ? 'No matching numbers' : 'No numbers available'}</strong><span>{query ? 'Try a different search.' : 'This server pool is empty right now.'}</span></div></div>
-                  )}
+            <div className="panel-list">
+              {filteredServers.filter((server) => !query.trim() || server.numbers.length > 0).map((server, index) => (
+                <section className="panel-server" key={`${server.name}-${index}`}>
+                  <div className="panel-server-heading"><span className="server-live-dot" />{server.name}<span className="panel-server-count">{server.numbers.length} {server.numbers.length === 1 ? 'number' : 'numbers'}</span></div>
+                  {server.numbers.length ? server.numbers.map((number) => (
+                    <article className="ot-panel-row number-row" key={number.id}>
+                      <div className="number-row-icon"><Smartphone size={16} /></div>
+                      <button className="number-row-copy" type="button" onClick={() => void copyNumber(number.number)} title="Tap to copy number" aria-label={`Copy phone number ${number.number}`}>
+                        <strong>{number.number}</strong><span>{server.name} · Available</span>
+                      </button>
+                      <button className="number-row-check" onClick={() => void handleCheckOtp(number)} disabled={busyNumber === number.id}>
+                        {busyNumber === number.id ? <span className="button-spinner" /> : <MessageSquareText size={14} />}
+                        <span>{busyNumber === number.id ? 'Opening…' : 'Check OTP'}</span>
+                      </button>
+                    </article>
+                  )) : <div className="panel-empty-row"><Smartphone size={15} /><span>No numbers available</span></div>}
                 </section>
               ))}
-              {!servers.length && <div className="empty-pool glass-card"><div className="empty-icon"><Wifi size={18} /></div><div><strong>No server pool found</strong><span>Configured numbers will appear here when the bot pool is available.</span></div></div>}
+              {!servers.length && <div className="panel-empty"><Wifi size={29} /><strong>No numbers available</strong><span>Configured number pools will appear here.</span></div>}
+              {servers.length > 0 && query.trim() && filteredServers.every((server) => server.numbers.length === 0) && <div className="panel-empty panel-search-empty"><Search size={25} /><strong>No matching numbers</strong><span>Try another search.</span></div>}
             </div>
-            <footer className="page-footer"><span><ShieldCheck size={14} /> Protected by your Telegram account</span><span>Each Check OTP action costs 2 points</span></footer>
+
+            <div className="panel-card-foot"><span><ShieldCheck size={14} /> Protected by Telegram</span><span>2 points per check</span></div>
           </section>
         ) : (
-          <section className="page-view profile-view">
-            <div className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> ACCOUNT SETTINGS</div><h1>Your <span className="title-accent">profile</span></h1><p className="page-subtitle">Your Telegram identity and shared bot balance.</p></div></div>
-            <div className="profile-layout">
-              <div className="profile-card glass-card">
-                <div className="profile-card-banner"><div className="banner-glow" /><div className="profile-avatar">{displayName(user).slice(0, 1).toUpperCase()}</div></div>
-                <div className="profile-content"><div className="verified-label"><span className="tiny-status" /> CONNECTED VIA TELEGRAM</div><h2>{displayName(user)}</h2><p className="username">{user?.username ? `@${user.username}` : 'Telegram account'}</p>
-                  <div className="profile-divider" />
-                  <div className="profile-detail-row"><span>Telegram user ID</span><button className="id-copy" onClick={() => void copyUserId()}>{user?.id}<Copy size={13} /></button></div>
-                  <div className="profile-detail-row"><span>Authentication</span><span className="detail-value"><ShieldCheck size={14} /> Verified</span></div>
-                </div>
-              </div>
-              <div className="profile-side">
-                <div className="balance-card glass-card"><div className="balance-card-top"><div className="metric-icon blue"><Coins size={18} /></div><span className="metric-label">CURRENT BALANCE</span></div><div className="balance-total">{formatBalance(balance)} <small>PTS</small></div><p>Synced from your Krishna Bot account.</p><div className="balance-foot"><span>Check OTP</span><strong>−2 points <small>per action</small></strong></div></div>
-                <div className="security-card glass-card"><div className="security-icon"><ShieldCheck size={18} /></div><div><strong>Account protected</strong><p>Your identity comes from Telegram. Balance and inbox actions stay tied to this account.</p></div></div>
-                <button className="signout-button" onClick={() => void signOut()}><LogOut size={16} /> Sign out of panel <ArrowUpRight size={15} /></button>
-              </div>
+          <section className="panel-card glass-card profile-panel" aria-label="Telegram profile">
+            <div className="panel-card-heading">
+              <div className="panel-card-title"><UserRound size={17} /><h2>Account Profile</h2></div>
+              <span className="profile-connected"><span className="server-live-dot" /> Connected</span>
             </div>
+            <p className="panel-card-description">Your Telegram identity and shared bot balance.</p>
+            <div className="profile-panel-user"><div className="profile-panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</div><div><strong>{displayName(user)}</strong><span>{user?.username ? `@${user.username}` : 'Telegram account'}</span></div></div>
+            <div className="profile-panel-detail"><span>Telegram user ID</span><button className="id-copy" onClick={() => void copyUserId()}>{user?.id}<Copy size={13} /></button></div>
+            <div className="profile-panel-detail"><span>Authentication</span><span className="profile-verified"><ShieldCheck size={14} /> Verified</span></div>
+            <div className="profile-panel-balance"><span><Coins size={15} /> Current balance</span><strong>{formatBalance(balance)} <small>PTS</small></strong><p>Synced from your Krishna Bot account.</p></div>
+            <button className="panel-signout" onClick={() => void signOut()}><LogOut size={15} /> Sign out of panel <ArrowUpRight size={14} /></button>
+            <div className="panel-card-foot"><span><ShieldCheck size={14} /> Secure Telegram-linked access</span><span>Krishna Bot</span></div>
           </section>
         )}
-      </main>
 
+        <footer className="panel-footer"><span className="panel-footer-brand">KRISHNA BOT</span><span>Secure OTP control panel · Telegram linked</span></footer>
+      </main>
       {notice && <div className="toast"><Check size={15} /> {notice}</div>}
       {dialog && <MessageModal dialog={dialog} onClose={() => setDialog(null)} />}
     </div>

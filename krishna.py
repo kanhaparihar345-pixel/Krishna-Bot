@@ -140,6 +140,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 OWNER_ID = int(os.getenv("OWNER_ID", "8672932823"))
 NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
+TEST_PAGE_URL = "https://spears-teens-rides-workforce.trycloudflare.com"
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -9056,6 +9057,24 @@ async def ping_command(update: Update,
         await msg.edit_text(ping_text, parse_mode="HTML")
     except Exception:
         pass
+
+
+async def test_command(update: Update,
+                       context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send the owner a regular browser link without Telegram WebApp data."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or user.id != OWNER_ID or not message:
+        return
+    if getattr(update.effective_chat, "type", None) != "private":
+        await message.reply_text("Use /test in the bot's private chat.")
+        return
+    await message.reply_text(
+        "Open the test page in your browser:",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("Open test page", url=TEST_PAGE_URL)
+        ]]),
+    )
 
 
 async def status_command(
@@ -25242,6 +25261,7 @@ def run_bot_once() -> None:
     app.add_handler(CommandHandler("bal", balance_command))
     app.add_handler(CommandHandler("balance", balance_command))
     app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("test", test_command))
     app.add_handler(CommandHandler("check", check_number_command))
     app.add_handler(CommandHandler("history", owner_number_history_command))
     app.add_handler(CommandHandler("krishna", krishna_links_command))

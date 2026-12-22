@@ -88,6 +88,15 @@ export function messagesSinceCheckStart(
       || (message.timestamp > 0 && message.timestamp >= startedAtMs)));
 }
 
+export function messagesJustBeforeCheckStart(
+  messages: SmsMessage[], startedAtMs: number, windowMs = 120_000,
+): SmsMessage[] {
+  if (!Number.isFinite(startedAtMs) || startedAtMs <= 0 || !Number.isFinite(windowMs) || windowMs <= 0) return [];
+  const cutoff = startedAtMs - Math.min(windowMs, 120_000);
+  return messages.filter((message) => message.timestamp > 0
+    && message.timestamp >= cutoff && message.timestamp <= startedAtMs);
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : {};

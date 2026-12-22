@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDebitPlan, CHECK_OTP_COST } from '../server/balance.js';
 import { buildOtpHistoryEntries, normalizeOtpHistory, OTP_HISTORY_LIMIT } from '../server/history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims, verifyLiveCheckToken } from '../server/live-check.js';
-import { extractOtpCode, fingerprintMessageId, matchCustomAppOtp, messagesForCustomApp, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
+import { extractOtpCode, fingerprintMessageId, matchCustomAppOtp, messagesForCustomApp, messagesJustBeforeCheckStart, messagesSinceCheckStart, normalizeSmsFeed } from '../server/messages.js';
 import { verifyTelegramPayload, verifyTelegramWebAppInitData } from '../server/telegram.js';
 import { validateDeviceForSelection } from '../server/validation.js';
 
@@ -122,6 +122,18 @@ describe('SMS normalization', () => {
     expect(fresh.map((message) => message.id)).not.toContain('old');
     expect(fresh.map((message) => message.id)).not.toContain('phone');
     expect(fresh.every((message) => Boolean(message.otp))).toBe(true);
+  });
+
+  it('limits previous-message lookup to the two minutes before scan start', () => {
+    const startedAtMs = 1_700_000_020_000;
+    const messages = normalizeSmsFeed({
+      tooOld: { body: 'Old OTP is 111111', timestamp: startedAtMs - 121_000 },
+      recent: { body: 'Your verification code is 222222', timestamp: startedAtMs - 90_000 },
+      arrivedAfter: { body: 'Your OTP is 333333', timestamp: startedAtMs + 1_000 },
+      noTime: 'Your OTP is 444444',
+    });
+    expect(messagesJustBeforeCheckStart(messages, startedAtMs).map((message) => message.id)).toEqual(['recent']);
+    expect(messagesJustBeforeCheckStart(messages, startedAtMs, 900_000).map((message) => message.id)).toEqual(['recent']);
   });
 
   it('applies selected-app format, sender and keyword filters without leaking unmatched messages', () => {

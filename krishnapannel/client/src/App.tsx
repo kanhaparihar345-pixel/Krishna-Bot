@@ -45,6 +45,9 @@ interface NumberEntry {
   server: string;
   battery: string;
   lastSeen: string;
+  sharedVerified?: boolean;
+  sharedVerifiedAt?: string;
+  availabilitySource?: 'shared' | 'local';
 }
 interface ServerSection {
   name: string;
@@ -77,6 +80,10 @@ interface MessageDialog {
   checkedAt?: string;
   expiresAt?: number;
   refreshError?: string;
+  previousSms?: SmsMessage;
+  previousSmsLoading?: boolean;
+  previousSmsLoaded?: boolean;
+  previousSmsError?: string;
   explanation?: string;
   charged?: boolean;
 }
@@ -138,6 +145,7 @@ export default function App() {
   const [profile, setProfile] = useState<PanelProfile | null>(null);
   const [balance, setBalance] = useState(0);
   const [servers, setServers] = useState<ServerSection[]>([]);
+  const [selectedServer, setSelectedServer] = useState<string | null>(null);
   const [apps, setApps] = useState<AppOption[]>([]);
   const [selectedApp, setSelectedApp] = useState<AppOption | null>(null);
   const [appPage, setAppPage] = useState(0);
@@ -214,11 +222,17 @@ export default function App() {
       setBalance(account.balance);
       setApps(appResult.apps ?? []);
       setSelectedApp(null);
+      setSelectedServer(null);
       setAppPage(0);
       setView('apps');
-      const candidates = (result.servers ?? []).flatMap((server) => server.numbers.map((number) => ({ server: server.name, number })));
-      setServers((result.servers ?? []).map((server) => ({ ...server, numbers: [] })));
-      setScanProgress({ checked: 0, total: candidates.length, running: candidates.length > 0 });
+      const allCandidates = (result.servers ?? []).flatMap((server) => server.numbers.map((number) => ({ server: server.name, number })));
+      const sharedCandidates = allCandidates.filter(({ number }) => number.sharedVerified);
+      const candidates = allCandidates.filter(({ number }) => !number.sharedVerified);
+      setServers((result.servers ?? []).map((server) => ({
+        ...server,
+        numbers: server.numbers.filter((number) => number.sharedVerified).map((number) => ({ ...number, availabilitySource: 'shared' as const })),
+      })));
+      setScanProgress({ checked: sharedCandidates.length, total: allCandidates.length, running: candidates.length > 0 });
       setAuth('ready');
       let nextIndex = 0;
       let completed = 0;
@@ -233,19 +247,19 @@ export default function App() {
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ deviceId: candidate.number.id }),
             });
-            const check = await verification.json() as { available?: boolean };
-            if (verification.ok && check.available && scanGeneration.current === generation) {
-              setServers((current) => current.map((server) => server.name === candidate.server
-                ? { ...server, numbers: server.numbers.some((item) => item.id === candidate.number.id)
-                  ? server.numbers : [...server.numbers, candidate.number] }
-                : server));
+              const check = await verification.json() as { available?: boolean };
+              if (verification.ok && check.available && scanGeneration.current === generation) {
+                setServers((current) => current.map((server) => server.name === candidate.server
+                  ? { ...server, numbers: server.numbers.some((item) => item.id === candidate.number.id)
+                    ? server.numbers : [...server.numbers, { ...candidate.number, availabilitySource: 'local' }] }
+                  : server));
             }
           } catch {
             // A failed or indeterminate verification is not added to the available pool.
           }
           completed += 1;
           if (scanGeneration.current === generation) {
-            setScanProgress({ checked: completed, total: candidates.length, running: completed < candidates.length });
+            setScanProgress({ checked: sharedCandidates.length + completed, total: allCandidates.length, running: completed < candidates.length });
           }
         }
       };
@@ -256,6 +270,41 @@ export default function App() {
   }, []);
 
   useEffect(() => { void loadAccount(); }, [loadAccount]);
+
+  useEffect(() => {
+    if (auth !== 'ready') return;
+    let active = true;
+    let inFlight = false;
+    const syncSharedNumbers = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const response = await fetch('/api/servers', { cache: 'no-store' });
+        if (!response.ok) return;
+        const result = await response.json() as { servers: ServerSection[] };
+        if (!active) return;
+        setServers((current) => (result.servers ?? []).map((server) => {
+          const old = current.find((section) => section.name === server.name);
+          const candidateIds = new Set(server.numbers.map((number) => number.id));
+          const numbers = new Map<string, NumberEntry>();
+          for (const number of old?.numbers ?? []) {
+            if (number.availabilitySource === 'local' && candidateIds.has(number.id)) numbers.set(number.id, number);
+          }
+          for (const number of server.numbers) {
+            if (number.sharedVerified && !numbers.has(number.id)) numbers.set(number.id, { ...number, availabilitySource: 'shared' });
+          }
+          return { ...server, numbers: [...numbers.values()] };
+        }));
+      } catch {
+        // Shared refresh is best-effort; a failed poll must not interrupt local scanning.
+      } finally {
+        inFlight = false;
+      }
+    };
+    void syncSharedNumbers();
+    const timer = window.setInterval(() => void syncSharedNumbers(), 5_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [auth]);
 
   useEffect(() => {
     if (auth !== 'signed-out') return;
@@ -459,9 +508,7 @@ export default function App() {
         setDialog((current) => {
           if (current?.liveToken !== liveToken) return current;
           const merged = new Map(current.messages.map((message) => [message.id, message]));
-          for (const message of result.messages ?? []) {
-            if (message.otp) merged.set(message.id, message);
-          }
+          for (const message of result.messages ?? []) merged.set(message.id, message);
           const messages = [...merged.values()].sort((a, b) => b.timestamp - a.timestamp).slice(0, 100);
           return {
             ...current,
@@ -483,6 +530,7 @@ export default function App() {
       }
     };
 
+    void refresh();
     const timer = window.setInterval(() => void refresh(), 1_000);
     const onVisibilityChange = () => { if (!document.hidden) void refresh(); };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -553,6 +601,28 @@ export default function App() {
       setDialog({ deviceId: number.id, number: number.number, server: number.server, state: 'error', messages: [], explanation: 'The OTP check could not be completed. Please refresh the panel and try again.' });
     } finally {
       setBusyNumber('');
+    }
+  };
+
+  const handleLoadPreviousSms = async () => {
+    if (!dialog?.liveToken || dialog.previousSmsLoaded || dialog.previousSmsLoading) return;
+    const { deviceId, liveToken } = dialog;
+    setDialog((current) => current?.deviceId === deviceId
+      ? { ...current, previousSmsLoading: true, previousSmsError: undefined } : current);
+    try {
+      const response = await fetch('/api/recent-sms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceId, liveToken }),
+      });
+      const result = await response.json() as { message?: SmsMessage | null; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'recent_sms_unavailable');
+      setDialog((current) => current?.deviceId === deviceId
+        ? { ...current, previousSms: result.message ?? undefined, previousSmsLoading: false, previousSmsLoaded: true } : current);
+      if (!result.message) setNotice('No matching SMS in the previous 2 minutes');
+    } catch {
+      setDialog((current) => current?.deviceId === deviceId
+        ? { ...current, previousSmsLoading: false, previousSmsError: 'Could not check the previous 2 minutes. Please try again.' } : current);
     }
   };
 
@@ -703,10 +773,11 @@ export default function App() {
   const timeReward = formatRewardTime(profile?.timeReferralRewardMinutes ?? 60);
   const pointsShareLink = pointsInviteLink ? `https://t.me/share/url?${new URLSearchParams({ url: pointsInviteLink, text: `Join the bot with my link; I get +${pointsReward} points after a successful referral.` })}` : '';
   const timeShareLink = timeInviteLink ? `https://t.me/share/url?${new URLSearchParams({ url: timeInviteLink, text: `Join the bot with my link; I get +${timeReward} of access after a successful referral.` })}` : '';
-  const filteredServers = servers.map((server) => ({
+  const filteredServers = servers.filter((server) => !selectedServer || server.name === selectedServer).map((server) => ({
     ...server,
     numbers: server.numbers.filter((number) => number.number.toLowerCase().includes(query.trim().toLowerCase())),
   }));
+  const visibleNumbers = filteredServers.reduce((total, server) => total + server.numbers.length, 0);
 
   return (
     <div className={`panel-shell ${view === 'dashboard' ? '' : 'panel-shell-scroll'}`} onClickCapture={(event) => {
@@ -726,17 +797,17 @@ export default function App() {
           </div>
           <div className="panel-hero-actions">
             <button type="button" className={`panel-all-number ${view === 'dashboard' && !selectedApp ? 'active' : ''}`} onClick={() => { setSelectedApp(null); setView('dashboard'); }}><LayoutGrid size={14} /> All Number</button>
-            <button className="panel-identity" onClick={() => setView(view === 'dashboard' || view === 'apps' ? 'profile' : 'dashboard')} aria-label={view === 'dashboard' || view === 'apps' ? 'Open profile' : 'Back to numbers'}>
+            <button className="panel-identity panel-profile-link" onClick={() => setView(view === 'history' ? 'profile' : view === 'profile' ? 'dashboard' : 'profile')} aria-label={view === 'history' ? 'Back to profile' : view === 'profile' ? 'Back to numbers' : `Open profile for ${displayName(user)}`}>
               <span className="panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</span>
-              <span>{view === 'dashboard' || view === 'apps' ? displayName(user) : 'Back to numbers'}</span>
-              {view === 'dashboard' || view === 'apps' ? <UserRound size={15} /> : <ArrowLeft size={15} />}
+              <span className="panel-profile-copy"><strong>{view === 'history' ? 'Back to profile' : view === 'profile' ? 'Back to numbers' : 'Profile'}</strong><small>{view === 'dashboard' || view === 'apps' ? displayName(user) : 'Krishna Bot'}</small></span>
+              {view === 'dashboard' || view === 'apps' ? <ChevronRight size={15} /> : <ArrowLeft size={15} />}
             </button>
             <div className="panel-balance"><Coins size={15} /><strong>{formatBalance(balance)}</strong><span>PTS</span></div>
           </div>
         </header>
 
         {view === 'apps' ? (
-          <section className="panel-card glass-card app-picker" aria-label="Choose an app for OTP">
+          <section key={`apps-${appPage}`} className="panel-card glass-card app-picker panel-page" aria-label="Choose an app for OTP">
             <div className="panel-card-heading">
               <div className="panel-card-title"><LayoutGrid size={17} /><h2>Get Number</h2></div>
               <span className="panel-count">{apps.length} apps</span>
@@ -759,14 +830,20 @@ export default function App() {
             {appPages > 1 && <div className="app-pagination"><button type="button" disabled={appPage === 0} onClick={() => setAppPage((page) => Math.max(0, page - 1))}><ChevronLeft size={14} /> Previous</button><span>{appPage + 1} / {appPages}</span><button type="button" disabled={appPage >= appPages - 1} onClick={() => setAppPage((page) => Math.min(appPages - 1, page + 1))}>Next <ChevronRight size={14} /></button></div>}
           </section>
         ) : view === 'dashboard' ? (
-          <section className="panel-card glass-card" aria-label="Available phone numbers">
+          <section key={`dashboard-${selectedApp?.key ?? 'all'}`} className="panel-card glass-card panel-page panel-page-back" aria-label="Available phone numbers">
+            <button type="button" className="corner-back-button" onClick={() => setView('apps')} title="Back to Get Number" aria-label="Back to Get Number"><ArrowLeft size={17} /></button>
             <div className="panel-card-heading">
               <div className="panel-card-title"><Wifi size={17} /><h2>{selectedApp ? `${selectedApp.name} Numbers` : 'Available Numbers'}</h2></div>
-              <div className="number-heading-actions">{selectedApp && <button type="button" className="app-filter-chip" onClick={() => setView('apps')}>{selectedApp.name}<span>Change app</span></button>}<span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked · 20 workers` : `${totalNumbers} ${totalNumbers === 1 ? 'number' : 'numbers'}`}</span></div>
+              <div className="number-heading-actions">{selectedApp && <button type="button" className="app-filter-chip" onClick={() => setView('apps')}>{selectedApp.name}<span>Change app</span></button>}<span className="panel-count">{scanProgress.running ? `${scanProgress.checked}/${scanProgress.total} checked · 20 workers` : `${visibleNumbers} ${visibleNumbers === 1 ? 'number' : 'numbers'}`}</span></div>
             </div>
             <p className="panel-card-description">{selectedApp ? `Tap a verified number to receive only messages matching ${selectedApp.name} app rules. 2 points are charged only for a matching OTP.` : 'Tap a verified number to open its live inbox. 2 points are charged only when a new OTP arrives.'}</p>
             {scanProgress.running && <div className="scan-progress" role="status"><span className="button-spinner" /> Checking with up to 20 workers · {scanProgress.checked} of {scanProgress.total}</div>}
             <label className="panel-search"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search numbers" aria-label="Search numbers" /><kbd>/</kbd></label>
+
+            {servers.length > 0 && <div className="server-picker" role="group" aria-label="Select a server">
+              <button type="button" className={!selectedServer ? 'active' : ''} onClick={() => setSelectedServer(null)}><LayoutGrid size={13} /> All servers</button>
+              {servers.map((server) => <button type="button" key={server.name} className={selectedServer === server.name ? 'active' : ''} onClick={() => { setSelectedServer(server.name); setQuery(''); }}><Wifi size={13} /> {server.name}</button>)}
+            </div>}
 
             <div className="panel-list">
               {filteredServers.filter((server) => !query.trim() || server.numbers.length > 0).map((server, index) => (
@@ -790,27 +867,28 @@ export default function App() {
                 </section>
               ))}
               {!servers.length && <div className="panel-empty"><Wifi size={29} /><strong>{scanProgress.running ? 'Checking number pool' : 'No numbers available'}</strong><span>{scanProgress.running ? 'Numbers will appear one by one after they pass the live check.' : 'Configured number pools will appear here.'}</span></div>}
-              {servers.length > 0 && !scanProgress.running && scanProgress.total > 0 && totalNumbers === 0 && <div className="panel-empty panel-search-empty"><Wifi size={25} /><strong>No verified online numbers</strong><span>The bot check did not find an available number right now.</span></div>}
+              {servers.length > 0 && !scanProgress.running && scanProgress.total > 0 && visibleNumbers === 0 && <div className="panel-empty panel-search-empty"><Wifi size={25} /><strong>No verified online numbers</strong><span>The bot check did not find an available number right now.</span></div>}
               {servers.length > 0 && query.trim() && filteredServers.every((server) => server.numbers.length === 0) && <div className="panel-empty panel-search-empty"><Search size={25} /><strong>No matching numbers</strong><span>Try another search.</span></div>}
             </div>
 
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Protected by Telegram</span><span>2 points on first SMS</span></div>
           </section>
         ) : view === 'profile' ? (
-          <section className="panel-card glass-card profile-panel" aria-label="Telegram profile">
+          <section key="profile" className="panel-card glass-card profile-panel panel-page panel-page-back" aria-label="Telegram profile">
+            <button type="button" className="corner-back-button" onClick={() => setView('dashboard')} title="Back to numbers" aria-label="Back to numbers"><ArrowLeft size={17} /></button>
             <div className="panel-card-heading">
-              <div className="panel-card-title"><UserRound size={17} /><h2>Complete Profile</h2></div>
+              <div className="panel-card-title"><UserRound size={17} /><h2>My Profile</h2></div>
               <span className="profile-connected"><span className="server-live-dot" /> Connected</span>
             </div>
-            <p className="panel-card-description">Telegram account, bot balance, access time and referral status.</p>
-            <div className="profile-panel-user"><div className="profile-panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</div><div><strong>{displayName(user)}</strong><span>{user?.username ? `@${user.username}` : 'Telegram account'}</span></div></div>
-            <div className="profile-panel-detail"><span>Telegram user ID</span><button className="id-copy" onClick={() => void copyUserId()}>{user?.id}<Copy size={13} /></button></div>
-            <div className="profile-panel-detail"><span>Authentication</span><span className="profile-verified"><ShieldCheck size={14} /> Verified</span></div>
+            <p className="panel-card-description">Your Telegram account, balance and referral activity.</p>
+            <div className="profile-panel-user"><div className="profile-panel-avatar">{displayName(user).slice(0, 1).toUpperCase()}</div><div className="profile-user-copy"><span className="profile-user-kicker">TELEGRAM ACCOUNT</span><strong>{displayName(user)}</strong><span>{user?.username ? `@${user.username}` : 'Telegram account'}</span></div><span className="profile-user-verified"><ShieldCheck size={14} /> Verified</span></div>
             <div className="profile-panel-balance"><span><Coins size={15} /> Current balance</span><strong>{formatBalance(balance)} <small>PTS</small></strong><p>Synced from your Krishna Bot account.</p></div>
             <div className="profile-stat-grid">
               <div className="profile-stat"><span><Clock3 size={13} /> Access time</span><strong>{formatAccessRemaining(profile?.accessUntil ?? 0)}</strong></div>
               <div className="profile-stat"><span><UserRound size={13} /> Successful referrals</span><strong>{profile?.referralCount ?? 0}</strong></div>
             </div>
+            <div className="profile-panel-detail"><span>Telegram user ID</span><button className="id-copy" onClick={() => void copyUserId()}>{user?.id}<Copy size={13} /></button></div>
+            <div className="profile-panel-detail"><span>Authentication</span><span className="profile-verified"><ShieldCheck size={14} /> Verified</span></div>
             <div className="profile-panel-detail"><span>Invited by</span><strong>{profile?.referrerId ?? 'Direct / not recorded'}</strong></div>
             <div className="profile-panel-detail"><span>Referral status</span><strong>{profile?.referred ? 'Referred' : 'Not referred'}</strong></div>
 
@@ -834,7 +912,8 @@ export default function App() {
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Secure Telegram-linked access</span><span>Krishna Bot</span></div>
           </section>
         ) : (
-          <section className="panel-card glass-card history-panel" aria-label="OTP number history">
+          <section key="history" className="panel-card glass-card history-panel panel-page panel-page-back" aria-label="OTP number history">
+            <button type="button" className="corner-back-button" onClick={() => setView('profile')} title="Back to profile" aria-label="Back to profile"><ArrowLeft size={17} /></button>
             <div className="panel-card-heading">
               <div className="panel-card-title"><HistoryIcon size={17} /><h2>OTP Number History</h2></div>
               <span className="panel-count">{historyEntries.length} records</span>
@@ -850,7 +929,6 @@ export default function App() {
               </article>)}
             </div>
             {historyEntries.length > historyPageSize && <div className="history-pagination"><button type="button" onClick={() => setHistoryPage((page) => Math.max(0, page - 1))} disabled={historyPage === 0}><ArrowLeft size={13} /> Previous</button><span>{historyPage + 1} / {historyPages}</span><button type="button" onClick={() => setHistoryPage((page) => Math.min(historyPages - 1, page + 1))} disabled={historyPage >= historyPages - 1}>Next <ChevronRight size={13} /></button></div>}
-            <button className="profile-history-button history-back-button" onClick={() => setView('profile')}><ArrowLeft size={15} /> Back to profile</button>
             <div className="panel-card-foot"><span><ShieldCheck size={14} /> Private to your Telegram account</span><span>Latest 1,000 records</span></div>
           </section>
         )}
@@ -858,7 +936,7 @@ export default function App() {
         <footer className="panel-footer"><span className="panel-footer-brand">KRISHNA BOT</span><span>Secure OTP control panel · Telegram linked</span></footer>
       </main>
       {notice && <div className="toast"><Check size={15} /> {notice}</div>}
-      {dialog && <MessageModal dialog={dialog} remainingSeconds={remainingSeconds} cancelConfirm={cancelConfirm} canNextNumber={servers.flatMap((section) => section.numbers).some((number) => number.id !== dialog.deviceId)} onClose={requestCancelSession} onCancelConfirm={() => setCancelConfirm(false)} onConfirmCancel={confirmCancelSession} onCopyOtp={(otp) => void copyOtp(otp)} onCopyNumber={(number) => void copyNumber(number)} onNextNumber={handleNextNumber} />}
+      {dialog && <MessageModal dialog={dialog} remainingSeconds={remainingSeconds} cancelConfirm={cancelConfirm} canNextNumber={servers.flatMap((section) => section.numbers).some((number) => number.id !== dialog.deviceId)} onClose={requestCancelSession} onCancelConfirm={() => setCancelConfirm(false)} onConfirmCancel={confirmCancelSession} onCopyOtp={(otp) => void copyOtp(otp)} onCopyNumber={(number) => void copyNumber(number)} onNextNumber={handleNextNumber} onLoadPreviousSms={() => void handleLoadPreviousSms()} />}
     </div>
   );
 }
@@ -881,11 +959,11 @@ function StatusScreen({ icon, title, detail, action }: { icon: React.ReactNode; 
   return <div className="auth-screen"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><section className="status-card glass-card"><div className="metric-icon blue status-icon">{icon}</div><div className="eyebrow">KRISHNA BOT · OTP PANEL</div><h1>{title}</h1><p>{detail}</p>{action}<div className="status-foot"><ShieldCheck size={14} /> Secure Telegram-linked access</div></section></div>;
 }
 
-function MessageModal({ dialog, remainingSeconds, cancelConfirm, canNextNumber, onClose, onCancelConfirm, onConfirmCancel, onCopyOtp, onCopyNumber, onNextNumber }: { dialog: MessageDialog; remainingSeconds: number; cancelConfirm: boolean; canNextNumber: boolean; onClose: () => void; onCancelConfirm: () => void; onConfirmCancel: () => void; onCopyOtp: (otp: string) => void; onCopyNumber: (number: string) => void; onNextNumber: () => void }) {
+function MessageModal({ dialog, remainingSeconds, cancelConfirm, canNextNumber, onClose, onCancelConfirm, onConfirmCancel, onCopyOtp, onCopyNumber, onNextNumber, onLoadPreviousSms }: { dialog: MessageDialog; remainingSeconds: number; cancelConfirm: boolean; canNextNumber: boolean; onClose: () => void; onCancelConfirm: () => void; onConfirmCancel: () => void; onCopyOtp: (otp: string) => void; onCopyNumber: (number: string) => void; onNextNumber: () => void; onLoadPreviousSms: () => void }) {
   return <div className="modal-backdrop" role="presentation">
     <section className="message-modal glass-card" role="dialog" aria-modal="true" aria-labelledby="message-title">
-      <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><div className="modal-number-line"><h2 id="message-title">{dialog.number}</h2><button type="button" className="modal-copy-number" onClick={() => onCopyNumber(dialog.number)} aria-label={`Copy phone number ${dialog.number}`}><Copy size={12} /> Copy</button></div><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Close message box" onClick={onClose}><X size={18} /></button></header>
-      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live inbox · refreshing every 5s</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className={`charge-chip ${dialog.liveToken && !dialog.charged ? 'charge-waiting' : ''}`}><Coins className={dialog.liveToken && !dialog.charged ? 'coin-spin' : ''} size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
+      <header className="modal-header"><div><div className="eyebrow"><span className="eyebrow-line" /> SMS MESSAGE BOX</div><div className="modal-number-line"><h2 id="message-title">{dialog.number}</h2><button type="button" className="modal-copy-number" onClick={() => onCopyNumber(dialog.number)} aria-label={`Copy phone number ${dialog.number}`}><Copy size={12} /> Copy</button></div><span className="modal-server"><Smartphone size={13} /> {dialog.server}</span></div><button className="icon-button modal-close" aria-label="Back to number list" onClick={onClose}><ArrowLeft size={17} /></button></header>
+      <div className="modal-cost-row"><span>{dialog.state === 'success' ? dialog.liveToken ? <><span className="live-scan-dot" /> Live scan · checking every second</> : <>Live scan ended</> : <><MessageSquareText size={14} /> One-time inbox check</>}</span><span className={`charge-chip ${dialog.liveToken && !dialog.charged ? 'charge-waiting' : ''}`}><Coins className={dialog.liveToken && !dialog.charged ? 'coin-spin' : ''} size={13} /> {dialog.charged ? '2 points charged' : dialog.state === 'error' ? 'No points deducted' : '2 points on first SMS'}</span></div>
       {dialog.state === 'success' && dialog.expiresAt && <div className="session-timer" role="timer" aria-label={`Session time remaining ${formatTimer(remainingSeconds)}`}><span>{dialog.liveToken ? 'SESSION TIME LEFT' : 'SESSION ENDED'}</span><strong>{formatTimer(remainingSeconds)}</strong><small>{dialog.liveToken ? 'This inbox stays open while it scans' : 'The five-minute scan is complete'}</small></div>}
       <div className="message-list">
         {dialog.state === 'loading' && <div className="message-state"><span className="button-spinner" /><strong>Checking inbox…</strong><span>Retrieving messages for this number.</span></div>}
@@ -896,8 +974,10 @@ function MessageModal({ dialog, remainingSeconds, cancelConfirm, canNextNumber, 
           <div className="message-count"><span>{dialog.messages.length} {dialog.messages.length === 1 ? 'message' : 'messages'}</span><span>Updated {dialog.checkedAt ? new Date(dialog.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'just now'}</span></div>
           {dialog.messages.map((message) => <article className="sms-card" key={message.id}><div className="sms-head"><span className="sms-sender">{message.sender || 'Message'}</span><div className="sms-actions"><time>{message.receivedAt ? new Date(message.receivedAt).toLocaleString() : 'Time unavailable'}</time>{message.otp && <button className="copy-otp-button" type="button" onClick={() => onCopyOtp(message.otp!)} aria-label={`Copy OTP code ${message.otp}`}><Copy size={12} /> Copy OTP</button>}</div></div><p>{message.text}</p></article>)}
         </>}
+        {dialog.previousSmsError && <div className="refresh-warning" role="alert">{dialog.previousSmsError}</div>}
+        {dialog.previousSms && <article className="sms-card previous-sms-card"><div className="recent-sms-label"><Clock3 size={12} /> Previous SMS · within 2 minutes</div><div className="sms-head"><span className="sms-sender">{dialog.previousSms.sender || 'Message'}</span><div className="sms-actions"><time>{dialog.previousSms.receivedAt ? new Date(dialog.previousSms.receivedAt).toLocaleString() : 'Time unavailable'}</time>{dialog.previousSms.otp && <button className="copy-otp-button" type="button" onClick={() => onCopyOtp(dialog.previousSms!.otp!)} aria-label={`Copy OTP code ${dialog.previousSms!.otp}`}><Copy size={12} /> Copy OTP</button>}</div></div><p>{dialog.previousSms.text}</p></article>}
       </div>
-      <footer className="modal-footer"><span><ShieldCheck size={13} /> Selected inbox stays open until you cancel or time ends</span><div className="modal-footer-actions">{dialog.liveToken && <button type="button" className="modal-next-number" disabled={!canNextNumber || dialog.state === 'loading'} onClick={onNextNumber}><RefreshCw size={12} /> Next Number</button>}<button className="modal-done" onClick={onClose}>{dialog.liveToken ? 'Cancel session' : 'Close'}</button></div></footer>
+      <footer className="modal-footer"><span><ShieldCheck size={13} /> Selected inbox stays open until you cancel or time ends</span><div className="modal-footer-actions">{dialog.liveToken && dialog.state === 'success' && <button type="button" className="modal-previous-sms" disabled={dialog.previousSmsLoading || dialog.previousSmsLoaded} onClick={onLoadPreviousSms}><Clock3 size={12} /> {dialog.previousSmsLoading ? 'Checking…' : dialog.previousSmsLoaded ? 'Checked' : 'Previous 2 min'}</button>}{dialog.liveToken && <button type="button" className="modal-next-number" disabled={!canNextNumber || dialog.state === 'loading'} onClick={onNextNumber}><RefreshCw size={12} /> Next Number</button>}<button className="modal-done" onClick={onClose}><ArrowLeft size={12} /> Back to number list</button></div></footer>
     </section>
     {cancelConfirm && <div className="cancel-confirm-backdrop" role="presentation"><section className="cancel-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="cancel-session-title"><div className="cancel-confirm-icon"><X size={18} /></div><h3 id="cancel-session-title">Are you sure you want to cancel?</h3><p>The live scan for <strong>{dialog.number}</strong> will stop. You can reopen it from the number list.</p><div className="cancel-confirm-actions"><button type="button" className="cancel-keep" onClick={onCancelConfirm}>Keep scanning</button><button type="button" className="cancel-stop" onClick={onConfirmCancel}>Cancel session</button></div></section></div>}
   </div>;

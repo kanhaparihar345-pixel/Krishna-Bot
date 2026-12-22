@@ -6,10 +6,11 @@ import { createServer as createViteServer } from 'vite';
 import { listApps, readAppRecord, rulesFromApp } from './apps.js';
 import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
 import { listServerSections, resolveDevice } from './catalogue.js';
+import { freshSharedScans, recordSharedScan } from './shared-scan.js';
 import { getBotDatabase } from './db.js';
 import { appendOtpHistory, buildOtpHistoryEntries, normalizeOtpHistory } from './history.js';
 import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims } from './live-check.js';
-import { fetchFirebaseMessages, fingerprintMessageId, messagesForCustomApp, messagesSinceCheckStart } from './messages.js';
+import { fetchFirebaseMessages, fingerprintMessageId, messagesForCustomApp, messagesJustBeforeCheckStart, messagesSinceCheckStart } from './messages.js';
 import { validateDeviceForSelection } from './validation.js';
 import {
   clearSessionCookie,
@@ -205,7 +206,16 @@ app.get('/api/servers', requireLogin, async (_req, res) => {
   const principal = res.locals.principal as PanelSession;
   try {
     const db = await getBotDatabase();
-    return res.json({ servers: await listServerSections(db, principal.id) });
+    const servers = await listServerSections(db, principal.id);
+    const candidateIds = servers.flatMap((section) => section.numbers.map((number) => number.id));
+    const sharedMarks = await freshSharedScans(db, candidateIds);
+    return res.json({ servers: servers.map((section) => ({
+      ...section,
+      numbers: section.numbers.map((number) => {
+        const sharedVerifiedAt = sharedMarks.get(number.id);
+        return sharedVerifiedAt ? { ...number, sharedVerified: true, sharedVerifiedAt } : number;
+      }),
+    })) });
   } catch {
     return apiError(res, 503, 'server_pool_unavailable');
   }
@@ -221,6 +231,7 @@ app.post('/api/verify-number', requireSameSiteJson, requireLogin, async (req, re
     const device = await resolveDevice(db, principal.id, deviceId);
     if (!device) return res.json({ available: false });
     const available = await validateDeviceForSelection(device.url, device.key);
+    if (available) await recordSharedScan(db, device.id);
     return res.json({ available });
   } catch {
     return res.json({ available: false });
@@ -344,6 +355,32 @@ app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res)
     });
   } catch {
     return apiError(res, 502, 'sms_feed_unavailable');
+  }
+});
+
+app.post('/api/recent-sms', requireSameSiteJson, requireLogin, async (req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
+  const liveToken = req.body?.liveToken;
+  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_recent_sms_request');
+  const claims = readLiveCheckClaims(liveToken, token(), principal.id, deviceId);
+  if (!claims) return apiError(res, 410, 'live_check_expired');
+
+  try {
+    const db = await getBotDatabase();
+    const device = await resolveDevice(db, principal.id, deviceId);
+    if (!device) return apiError(res, 404, 'number_unavailable');
+    let previous = messagesJustBeforeCheckStart(await fetchFirebaseMessages(device.url, device.key), claims.startedAtMs);
+    if (claims.appKey) {
+      const appRecord = await readAppRecord(db, claims.appKey);
+      if (appRecord === null) return apiError(res, 410, 'selected_app_unavailable');
+      previous = messagesForCustomApp(previous, rulesFromApp(appRecord));
+    } else {
+      previous = previous.filter((message) => Boolean(message.otp));
+    }
+    return res.json({ message: previous[0] ?? null, windowSeconds: 120, charged: false });
+  } catch {
+    return apiError(res, 502, 'recent_sms_unavailable');
   }
 });
 

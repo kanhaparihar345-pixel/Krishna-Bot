@@ -9061,7 +9061,7 @@ async def ping_command(update: Update,
 
 async def test_command(update: Update,
                        context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Send the owner a regular browser link without Telegram WebApp data."""
+    """Open the test page as a Telegram Web App for the owner."""
     user = update.effective_user
     message = update.effective_message
     if not user or user.id != OWNER_ID or not message:
@@ -9070,9 +9070,9 @@ async def test_command(update: Update,
         await message.reply_text("Use /test in the bot's private chat.")
         return
     await message.reply_text(
-        "Open the test page in your browser:",
+        "Open the test Web App:",
         reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("Open test page", url=TEST_PAGE_URL)
+            InlineKeyboardButton("Open test page", web_app={"url": TEST_PAGE_URL})
         ]]),
     )
 

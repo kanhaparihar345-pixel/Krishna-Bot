@@ -12,6 +12,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
+    "dotenv": "^18.0.10",
     "express": "^5.1.0",
     "lucide-react": "^0.468.0",
     "mongodb": "^6.16.0",

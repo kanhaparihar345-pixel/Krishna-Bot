@@ -4105,11 +4105,21 @@ def mask_otp_value(otp: Any) -> str:
 
 
 def mask_otp_in_text(text: str, otp: Any) -> str:
-    """Replace the extracted OTP everywhere in an SMS body with bullets."""
+    """Replace an OTP in plain, hyphenated, or spaced form with bullets."""
     value = str(otp or "")
     if not value:
         return text
-    return str(text).replace(value, mask_otp_value(value))
+    source = str(text)
+    masked = mask_otp_value(value)
+    # OTP extractors commonly normalize ``542-938`` to ``542938``. Mask
+    # separators too, otherwise the original SMS body can leak the code.
+    digits = re.sub(r"\D", "", value)
+    if digits and len(digits) >= 4:
+        formatted_pattern = r"(?<!\d)" + r"[-\s]*".join(re.escape(d) for d in digits) + r"(?!\d)"
+        source = re.sub(formatted_pattern, masked, source)
+    if value != digits:
+        source = source.replace(value, masked)
+    return source.replace(digits, masked) if digits else source.replace(value, masked)
 
 
 async def create_pending_otp_reveal(

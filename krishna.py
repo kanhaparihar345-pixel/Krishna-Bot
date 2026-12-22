@@ -20190,7 +20190,11 @@ async def button_handler(
             return
         if pending.get("status") == "revealed":
             full_text = pending.get("full_text", "")
-            await query.edit_message_text(text=full_text, parse_mode="HTML")
+            try:
+                await query.edit_message_text(text=full_text, parse_mode="HTML")
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).casefold():
+                    raise
             await safe_query_answer(query, "OTP already unmasked hai.")
             return
         charged, _, charge_status = await deduct_otp_event_once_async(
@@ -20208,7 +20212,11 @@ async def button_handler(
                 {"$set": {"otp_unmasked": True, "otp_unmasked_at": time.time()}})
         if getattr(updated, "matched_count", 0) == 0:
             pending = await col_pending_otp_reveals.find_one({"_id": token, "user_id": int(user_id)})
-        await query.edit_message_text(text=pending.get("full_text", ""), parse_mode="HTML")
+        try:
+            await query.edit_message_text(text=pending.get("full_text", ""), parse_mode="HTML")
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                raise
         schedule_user_dashboard_refresh(context, user_id)
         await safe_query_answer(query, "OTP unmasked ho gaya.")
         return

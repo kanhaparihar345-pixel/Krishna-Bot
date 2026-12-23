@@ -120,28 +120,58 @@ export function ownerId(): string {
   return raw && /^\d{1,20}$/.test(raw) ? raw : '8672932823';
 }
 
+// --- short-lived caches (values change rarely; claim stays safe
+// because the atomic reservation below is the real guard) ---
+const CODE_CACHE_MS = 15_000;
+const SETTINGS_CACHE_MS = 60_000;
+interface CodeCacheEntry { info: GiftInfo; at: number }
+const codeCache = new Map<string, CodeCacheEntry>();
+let settingsCache: { adminIds: Set<string>; exemptIds: Set<string>; at: number } | null = null;
+
+async function cachedSettings(db: Db, nowMs: number) {
+  if (settingsCache && nowMs - settingsCache.at < SETTINGS_CACHE_MS) return settingsCache;
+  const settings = db.collection<BotDocument>('settings');
+  const [adminDoc, settingsDoc] = await Promise.all([
+    settings.findOne({ _id: ADMIN_DOC_ID }, { projection: { data: 1 } }),
+    settings.findOne({ _id: SETTINGS_DOC_ID }, { projection: { data: 1 } }),
+  ]);
+  const adminIds = toIdSet(adminDoc?.data);
+  adminIds.add(ownerId());
+  const settingsData = isRecord(settingsDoc?.data) ? settingsDoc.data : {};
+  settingsCache = {
+    adminIds,
+    exemptIds: toIdSet(settingsData.verification_exempt_user_ids),
+    at: nowMs,
+  };
+  return settingsCache;
+}
+
 /**
- * Claim a gift code for a logged-in panel user.
+ * Claim a gift code for a logged-in panel user — FAST PATH.
  *
- * Concurrency-safe design: the bot stores every code inside one
- * `gift_codes` document and rewrites that whole document on each
- * claim, which loses updates under heavy load. This module instead
- * claims directly on the bot's own documents with small atomic
- * updates, so the bot and the panel always share one truth:
+ * The bot stores every code inside one `gift_codes` document and
+ * rewrites that whole document on each claim, which is what made
+ * bot-side claiming hang under load. This module claims directly on
+ * the bot's own documents with small atomic updates, so the bot and
+ * the panel always share one truth:
  *
- *  1. Reserve the claim with ONE guarded atomic update on the
- *     `gift_codes` document: the user must not already be in
- *     `data.<CODE>.claimed_by` (numeric Telegram id, same as the bot)
- *     and the array size must be below `max_users`. `$addToSet` on
- *     the array is atomic, so two simultaneous claims can never
- *     both pass, and the size guard is re-checked by MongoDB inside
- *     the same update.
- *  2. Credit the wallet with a pipeline update (balance and
+ *  1. ONE targeted read: only this user's record + payment ledger
+ *     (projection) and only this code's subdocument. No full-document
+ *     downloads. The code subdocument is cached for 15s; claimed_by
+ *     from the cache is used only as a fast-path hint — the atomic
+ *     reservation is still the real guard.
+ *  2. Reserve with ONE guarded atomic update on the `gift_codes`
+ *     document: the user must not already be in `claimed_by`
+ *     (numeric Telegram id, same as the bot) and the array size must
+ *     be below `max_users`. `$addToSet` is atomic, so simultaneous
+ *     claims can never both pass.
+ *  3. Credit the wallet with a pipeline update (balance and
  *     gift_balance_total), exactly like the bot. If the credit
  *     fails, the reservation is pulled back so the user can retry.
  *
- * Eligibility (verification, audience) is validated from fresh
- * MongoDB reads before reserving, mirroring the bot's rules.
+ * Audience codes ('all' is the common case) skip the deposit scan
+ * entirely. Deposit/invite audiences read the deposit document but
+ * only until this user's paid entry is found (early exit).
  */
 export async function claimGiftCode(
   db: Db,
@@ -155,18 +185,19 @@ export async function claimGiftCode(
 
   const users = db.collection<BotDocument>('users');
   const giftCodes = db.collection<BotDocument>('gift_codes');
-  const deposits = db.collection<BotDocument>('deposit_requests');
-  const settings = db.collection<BotDocument>('settings');
+  const codePath = `data.${code}`;
+  const claimedPath = `${codePath}.claimed_by`;
 
-  const [userDoc, giftDoc, depositDoc, adminDoc, settingsDoc] = await Promise.all([
+  // --- one targeted read: this user + ledger, this code only ---
+  const cached = codeCache.get(code);
+  const [userDoc, giftDoc] = await Promise.all([
     users.findOne(
       { _id: USERS_DOC_ID },
       { projection: { [`data.users.${userId}`]: 1, 'data.payment_ledger': 1 } },
     ),
-    giftCodes.findOne({ _id: GIFT_DOC_ID }, { projection: { data: 1 } }),
-    deposits.findOne({ _id: DEPOSITS_DOC_ID }, { projection: { data: 1 } }),
-    settings.findOne({ _id: ADMIN_DOC_ID }, { projection: { data: 1 } }),
-    settings.findOne({ _id: SETTINGS_DOC_ID }, { projection: { data: 1 } }),
+    cached && nowMs - cached.at < CODE_CACHE_MS
+      ? Promise.resolve(null)
+      : giftCodes.findOne({ _id: GIFT_DOC_ID }, { projection: { [codePath]: 1 } }),
   ]);
 
   const userData = userDoc?.data as GiftInfo | undefined;
@@ -180,11 +211,33 @@ export async function claimGiftCode(
     extra: Partial<GiftClaimResult> = {},
   ): GiftClaimResult => ({ status, balance: currentBalance, amount: 0, expiresAt: 0, ...extra });
 
-  // --- device verification gate (same rule as the bot) ---
-  const adminIds = toIdSet(adminDoc?.data);
-  adminIds.add(ownerId());
-  const settingsData = isRecord(settingsDoc?.data) ? settingsDoc.data : {};
-  const exemptIds = toIdSet(settingsData.verification_exempt_user_ids);
+  // --- gift code info (cache or fresh targeted read) ---
+  let info: GiftInfo;
+  if (cached && nowMs - cached.at < CODE_CACHE_MS) {
+    info = cached.info;
+  } else {
+    const freshInfo = isRecord(giftDoc?.data) ? (giftDoc.data as GiftInfo)[code] : undefined;
+    if (!isRecord(freshInfo)) return fail('invalid_code');
+    info = freshInfo;
+    codeCache.set(code, { info, at: nowMs });
+  }
+
+  const expiresAt = numeric(info.expires_at);
+  if (expiresAt && nowSeconds >= expiresAt) return fail('expired', { expiresAt });
+
+  const reward = Math.trunc(numeric(info.balance ?? info.points ?? 0));
+  if (reward <= 0) return fail('invalid_reward', { expiresAt });
+
+  // Fast paths from claimed_by (hint only — atomic guard decides races).
+  const claimedBy = Array.isArray(info.claimed_by) ? info.claimed_by : [];
+  if (claimedBy.some((entry) => String(entry) === userId)) {
+    return fail('already_claimed', { expiresAt });
+  }
+  const maxUsers = Math.max(1, Math.trunc(numeric(info.max_users ?? 1)));
+  if (claimedBy.length >= maxUsers) return fail('limit_exceeded', { expiresAt });
+
+  // --- device verification gate (same rule as the bot, cached settings) ---
+  const { adminIds, exemptIds } = await cachedSettings(db, nowMs);
   const isAdmin = adminIds.has(userId);
   const verificationStatus = typeof record.verification_status === 'string'
     ? record.verification_status : '';
@@ -193,64 +246,53 @@ export async function claimGiftCode(
     if (verificationStatus !== 'verified') return fail('not_verified');
   }
 
-  // --- gift code lookup ---
-  const giftData = isRecord(giftDoc?.data) ? giftDoc.data : {};
-  const info = giftData[code];
-  if (!isRecord(info)) return fail('invalid_code');
-
-  const expiresAt = numeric(info.expires_at);
-  if (expiresAt && nowSeconds >= expiresAt) return fail('expired', { expiresAt });
-
-  const reward = Math.trunc(numeric(info.balance ?? info.points ?? 0));
-  if (reward <= 0) return fail('invalid_reward', { expiresAt });
-
-  // Fast paths from the bot's own claimed_by list (the atomic
-  // reservation below is still the real guard against races).
-  const claimedBy = Array.isArray(info.claimed_by) ? info.claimed_by : [];
-  if (claimedBy.some((entry) => String(entry) === userId)) {
-    return fail('already_claimed', { expiresAt });
-  }
-  const maxUsers = Math.max(1, Math.trunc(numeric(info.max_users ?? 1)));
-  if (claimedBy.length >= maxUsers) return fail('limit_exceeded', { expiresAt });
-
   // --- audience eligibility (same rules as the bot) ---
-  const depositRecords = isRecord(depositDoc?.data) ? depositDoc.data : {};
-  const ledger = isRecord(userData?.payment_ledger) ? userData.payment_ledger : {};
-  const { startMs, endMs } = istDayWindowMs(nowMs);
-  let hasDeposit = false;
-  let hasDepositToday = false;
-  const consider = (entry: unknown, requirePaid: boolean) => {
-    if (!isRecord(entry)) return;
-    if (String(entry.user_id ?? '') !== userId) return;
-    if (requirePaid && String(entry.status ?? 'paid').toLowerCase() !== 'paid') return;
-    hasDeposit = true;
-    const paidMs = paymentTimeMs(entry.paid_at ?? entry.payment_time ?? entry.completed_at
-      ?? entry.leaderboard_at ?? entry.created_ms ?? entry.created_at);
-    if (paidMs !== null && paidMs >= startMs && paidMs < endMs) hasDepositToday = true;
-  };
-  let scanned = 0;
-  for (const entry of Object.values(depositRecords)) {
-    consider(entry, true);
-    scanned += 1;
-    if (scanned >= MAX_DEPOSIT_SCAN) break;
+  const audience = String(info.audience ?? 'all').toLowerCase();
+  if (audience !== 'all') {
+    const depositDoc = await db.collection<BotDocument>('deposit_requests')
+      .findOne({ _id: DEPOSITS_DOC_ID }, { projection: { data: 1 } });
+    const depositRecords = isRecord(depositDoc?.data) ? depositDoc.data : {};
+    const ledger = isRecord(userData?.payment_ledger) ? userData.payment_ledger : {};
+    const { startMs, endMs } = istDayWindowMs(nowMs);
+    let hasDeposit = false;
+    let hasDepositToday = false;
+    const consider = (entry: unknown, requirePaid: boolean): boolean => {
+      if (!isRecord(entry)) return false;
+      if (String(entry.user_id ?? '') !== userId) return false;
+      if (requirePaid && String(entry.status ?? 'paid').toLowerCase() !== 'paid') return false;
+      hasDeposit = true;
+      const paidMs = paymentTimeMs(entry.paid_at ?? entry.payment_time ?? entry.completed_at
+        ?? entry.leaderboard_at ?? entry.created_ms ?? entry.created_at);
+      if (paidMs !== null && paidMs >= startMs && paidMs < endMs) hasDepositToday = true;
+      return true;
+    };
+    // Early exit: stop scanning as soon as both facts are known.
+    let scanned = 0;
+    for (const entry of Object.values(depositRecords)) {
+      consider(entry, true);
+      scanned += 1;
+      if (hasDeposit && hasDepositToday) break;
+      if (scanned >= MAX_DEPOSIT_SCAN) break;
+    }
+    if (!hasDeposit || !hasDepositToday) {
+      for (const entry of Object.values(ledger)) {
+        consider(entry, false);
+        if (hasDeposit && hasDepositToday) break;
+      }
+    }
+    const facts: AudienceFacts = {
+      hasDeposit,
+      hasDepositToday,
+      hasInvite: numericBalance(record.refs) > 0,
+    };
+    const rejection = audienceRejection(audience, facts);
+    if (rejection) return fail('not_eligible', { reason: rejection, expiresAt });
   }
-  if (!hasDeposit || !hasDepositToday) {
-    for (const entry of Object.values(ledger)) consider(entry, false);
-  }
-  const facts: AudienceFacts = {
-    hasDeposit,
-    hasDepositToday,
-    hasInvite: numericBalance(record.refs) > 0,
-  };
-  const rejection = audienceRejection(String(info.audience ?? 'all').toLowerCase(), facts);
-  if (rejection) return fail('not_eligible', { reason: rejection, expiresAt });
 
   // --- reserve this user's claim atomically on the bot's document ---
   // Numeric Telegram ids are < 2^53, so Number(userId) matches the
   // bot's int entries in claimed_by exactly.
   const numericUserId = Number(userId);
-  const codePath = `data.${code}`;
-  const claimedPath = `${codePath}.claimed_by`;
   const reserveFilter = {
     _id: GIFT_DOC_ID,
     [codePath]: { $exists: true },
@@ -268,18 +310,23 @@ export async function claimGiftCode(
       $addToSet: { [claimedPath]: numericUserId },
       $set: { [`${codePath}.claimed_at.${userId}`]: nowSeconds },
     },
-    { returnDocument: 'after', projection: { data: 1 } },
+    { returnDocument: 'after', projection: { [codePath]: 1 } },
   );
   const reservedInfo = isRecord((reserved as BotDocument | null)?.data)
     ? ((reserved as BotDocument).data as GiftInfo)[code] : undefined;
   if (!isRecord(reservedInfo)) {
-    // Guard failed: re-read to explain (already claimed / limit / expired).
+    // Guard failed: re-read this code only to explain
+    // (already claimed / limit / expired / deleted).
     const fresh = await giftCodes.findOne(
       { _id: GIFT_DOC_ID },
-      { projection: { [`data.${code}`]: 1 } },
+      { projection: { [codePath]: 1 } },
     );
     const freshInfo = isRecord(fresh?.data) ? (fresh.data as GiftInfo)[code] : undefined;
-    if (!isRecord(freshInfo)) return fail('invalid_code');
+    if (!isRecord(freshInfo)) {
+      codeCache.delete(code);
+      return fail('invalid_code');
+    }
+    codeCache.set(code, { info: freshInfo, at: nowMs });
     const freshExpires = numeric(freshInfo.expires_at);
     if (freshExpires && nowSeconds >= freshExpires) return fail('expired', { expiresAt: freshExpires });
     const freshClaimed = Array.isArray(freshInfo.claimed_by) ? freshInfo.claimed_by : [];
@@ -288,6 +335,8 @@ export async function claimGiftCode(
     }
     return fail('limit_exceeded', { expiresAt: freshExpires });
   }
+  // Keep the cache warm with the post-reservation state.
+  codeCache.set(code, { info: reservedInfo, at: nowMs });
 
   // --- credit the wallet (pipeline update, never a full-doc rewrite) ---
   const userPath = `data.users.${userId}`;
@@ -328,6 +377,7 @@ export async function claimGiftCode(
         $unset: { [`${codePath}.claimed_at.${userId}`]: '' },
       } as never,
     ).catch(() => undefined);
+    codeCache.delete(code);
     return fail('save_failed', { expiresAt });
   }
 

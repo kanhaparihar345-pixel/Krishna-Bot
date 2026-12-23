@@ -205,11 +205,29 @@ export default function App() {
     setClaiming(true);
     setOutcome(null);
     try {
-      const response = await fetch('/api/gift/claim', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: trimmed }),
-      });
+      // 12s timeout + ek auto-retry: spinner kabhi atakega nahi.
+      // Retry safe hai — server ek user ko ek code ek hi baar credit
+      // karta hai, dobara claim pe "pehle hi claim" aayega.
+      const claimOnce = async () => {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 12_000);
+        try {
+          return await fetch('/api/gift/claim', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ code: trimmed }),
+            signal: controller.signal,
+          });
+        } finally {
+          window.clearTimeout(timer);
+        }
+      };
+      let response: Response;
+      try {
+        response = await claimOnce();
+      } catch {
+        response = await claimOnce();
+      }
       const result = await response.json().catch(() => ({})) as {
         status?: string; balance?: number; amount?: number; reason?: string; error?: string;
       };

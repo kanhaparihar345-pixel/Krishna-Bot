@@ -9,9 +9,14 @@ async function connectedClient(): Promise<MongoClient> {
   if (!uri) throw new Error('MongoDB integration is not configured');
   if (!connection) {
     client = new MongoClient(uri, {
-      maxPoolSize: 8,
-      minPoolSize: 0,
-      serverSelectionTimeoutMS: 8_000,
+      // Claim rush mein 8 connections kam padte the — pool bada rakha
+      // hai taaki requests queue na hon. minPoolSize warm connections
+      // rakhta hai taaki pehla claim bhi cold-connect ka wait na kare.
+      maxPoolSize: 32,
+      minPoolSize: 2,
+      maxIdleTimeMS: 120_000,
+      serverSelectionTimeoutMS: 5_000,
+      socketTimeoutMS: 15_000,
       appName: 'krishna-otp-panel',
     });
     connection = client.connect().catch(async (error: unknown) => {

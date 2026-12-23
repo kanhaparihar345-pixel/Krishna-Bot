@@ -3,15 +3,8 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createHttpServer } from 'node:http';
 import { resolve } from 'node:path';
 import { createServer as createViteServer } from 'vite';
-import { listApps, readAppRecord, rulesFromApp } from './apps.js';
-import { chargeCheckOtp, CHECK_OTP_COST, readCheckOtpBalance } from './balance.js';
-import { listServerSections, resolveDevice } from './catalogue.js';
-import { freshSharedScans, recordSharedScan } from './shared-scan.js';
 import { getBotDatabase } from './db.js';
-import { appendOtpHistory, buildOtpHistoryEntries, normalizeOtpHistory } from './history.js';
-import { createLiveCheckToken, LIVE_CHECK_TTL_SECONDS, readLiveCheckClaims } from './live-check.js';
-import { fetchFirebaseMessages, fingerprintMessageId, messagesForCustomApp, messagesJustBeforeCheckStart, messagesSinceCheckStart } from './messages.js';
-import { validateDeviceForSelection } from './validation.js';
+import { claimGiftCode, normalizeGiftCode, type GiftClaimResult } from './gift-claim.js';
 import {
   clearSessionCookie,
   decodeSession,
@@ -61,11 +54,6 @@ function numericBalance(value: unknown): number {
   return Number.isFinite(amount) ? Math.max(0, Math.trunc(amount)) : 0;
 }
 
-function finiteNumber(value: unknown): number {
-  const amount = typeof value === 'number' ? value : Number(value ?? 0);
-  return Number.isFinite(amount) ? amount : 0;
-}
-
 async function telegramUsername(): Promise<string> {
   if (!token()) throw new Error('Telegram integration is not configured');
   if (cachedBotUsername && Date.now() < botUsernameExpiry) return cachedBotUsername;
@@ -83,7 +71,7 @@ async function telegramUsername(): Promise<string> {
   return username;
 }
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'Krishna OTP Panel' }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, app: 'Krishna Gift Panel' }));
 
 app.get('/api/auth/config', async (_req, res) => {
   try {
@@ -122,23 +110,14 @@ app.get('/api/me', requireLogin, async (_req, res) => {
   try {
     const db = await getBotDatabase();
     const users = db.collection<{ _id: string } & Record<string, unknown>>('users');
-    const settings = db.collection<{ _id: string; data?: Record<string, unknown> }>('settings');
-    const [document, settingsDocument] = await Promise.all([
-      users.findOne({ _id: 'referral_data' }, { projection: { [`data.users.${principal.id}`]: 1 } }),
-      settings.findOne({ _id: 'bot_settings' }, { projection: { data: 1 } }),
-    ]);
+    const document = await users.findOne(
+      { _id: 'referral_data' },
+      { projection: { [`data.users.${principal.id}`]: 1 } },
+    );
     const data = document?.data as Record<string, unknown> | undefined;
     const profiles = data?.users as Record<string, unknown> | undefined;
     const record = profiles?.[principal.id] as Record<string, unknown> | undefined;
     if (!record || typeof record !== 'object') return apiError(res, 404, 'bot_account_missing');
-    const settingsData = settingsDocument?.data ?? {};
-    const rawTimeValue = settingsData.ref_bonus_time_minutes !== undefined
-      ? Number(settingsData.ref_bonus_time_minutes)
-      : Number(settingsData.ref_bonus_time_hours ?? 1) * 60;
-    const configuredTimeMinutes = Number.isFinite(rawTimeValue) ? Math.trunc(rawTimeValue) : 60;
-    const referralTimeRewardMinutes = Math.min(43_200, Math.max(1, configuredTimeMinutes));
-    const rawPoints = Number(settingsData.ref_bonus_balance ?? 10);
-    const pointsReferralReward = Number.isFinite(rawPoints) ? Math.max(0, Math.trunc(rawPoints)) : 10;
     return res.json({
       user: {
         id: principal.id,
@@ -147,233 +126,70 @@ app.get('/api/me', requireLogin, async (_req, res) => {
         username: principal.username,
       },
       balance: numericBalance(record.balance),
-      profile: {
-        accessUntil: Math.max(0, finiteNumber(record.referral_access_until)),
-        referralCount: numericBalance(record.refs),
-        referrerId: typeof record.referrer_id === 'string' || typeof record.referrer_id === 'number'
-          ? String(record.referrer_id) : null,
-        referred: record.referred === true,
-        referralRewarded: record.referral_rewarded === true,
-        referralRewardMode: record.referral_reward_mode === 'time' ? 'time'
-          : record.referral_reward_mode === 'points' ? 'points' : null,
-        referralRewardBalance: numericBalance(record.referral_reward_balance),
-        referralRewardDurationMinutes: numericBalance(record.referral_reward_duration_minutes),
-        pointsReferralReward,
-        timeReferralRewardMinutes: referralTimeRewardMinutes,
-        balanceHistory: Array.isArray(record.balance_ledger)
-          ? record.balance_ledger.slice(-8).reverse().flatMap((entry: unknown) => {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
-            const item = entry as Record<string, unknown>;
-            return [{
-              kind: typeof item.kind === 'string' ? item.kind.slice(0, 40) : 'event',
-              amount: finiteNumber(item.amount),
-              balanceAfter: numericBalance(item.balance_after),
-              note: typeof item.note === 'string' ? item.note.slice(0, 120) : '',
-              at: Math.max(0, finiteNumber(item.at)),
-            }];
-          })
-          : [],
-      },
     });
   } catch {
     return apiError(res, 503, 'balance_service_unavailable');
   }
 });
 
-app.get('/api/otp-history', requireLogin, async (_req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  try {
-    const db = await getBotDatabase();
-    const history = await db.collection<{ _id: string; data?: unknown }>('user_number_history')
-      .findOne({ _id: principal.id }, { projection: { data: 1 } });
-    return res.json({ entries: normalizeOtpHistory(history?.data) });
-  } catch {
-    return apiError(res, 503, 'otp_history_unavailable');
-  }
-});
+// --- Gift code claim (website handles it, so the bot never hangs) ---
+// Per-user in-memory rate limit: at most 10 claim attempts per minute.
+const CLAIM_LIMIT = 10;
+const CLAIM_WINDOW_MS = 60_000;
+const claimAttempts = new Map<string, number[]>();
 
-app.get('/api/apps', requireLogin, async (_req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  try {
-    const db = await getBotDatabase();
-    return res.json({ apps: await listApps(db, principal.id) });
-  } catch {
-    return apiError(res, 503, 'app_catalog_unavailable');
-  }
-});
-
-app.get('/api/servers', requireLogin, async (_req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  try {
-    const db = await getBotDatabase();
-    const servers = await listServerSections(db, principal.id);
-    const candidateIds = servers.flatMap((section) => section.numbers.map((number) => number.id));
-    const sharedMarks = await freshSharedScans(db, candidateIds);
-    return res.json({ servers: servers.map((section) => ({
-      ...section,
-      numbers: section.numbers.map((number) => {
-        const sharedVerifiedAt = sharedMarks.get(number.id);
-        return sharedVerifiedAt ? { ...number, sharedVerified: true, sharedVerifiedAt } : number;
-      }),
-    })) });
-  } catch {
-    return apiError(res, 503, 'server_pool_unavailable');
-  }
-});
-
-app.post('/api/verify-number', requireSameSiteJson, requireLogin, async (req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
-  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_number_request');
-
-  try {
-    const db = await getBotDatabase();
-    const device = await resolveDevice(db, principal.id, deviceId);
-    if (!device) return res.json({ available: false });
-    const available = await validateDeviceForSelection(device.url, device.key);
-    if (available) await recordSharedScan(db, device.id);
-    return res.json({ available });
-  } catch {
-    return res.json({ available: false });
-  }
-});
-
-app.post('/api/check-otp', requireSameSiteJson, requireLogin, async (req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
-  const actionId = typeof req.body?.actionId === 'string' ? req.body.actionId : '';
-  const appKey = typeof req.body?.appKey === 'string' ? req.body.appKey : undefined;
-  if (!deviceId || deviceId.length > 64 || !/^[0-9a-f-]{36}$/i.test(actionId)) {
-    return apiError(res, 400, 'invalid_check_request');
-  }
-  if (req.body?.appKey !== undefined && (typeof req.body.appKey !== 'string'
-    || !req.body.appKey.trim() || req.body.appKey.length > 100)) {
-    return apiError(res, 400, 'invalid_app_selection');
-  }
-
-  try {
-    const db = await getBotDatabase();
-    const appRecord = appKey ? await readAppRecord(db, appKey) : null;
-    if (appKey && appRecord === null) return apiError(res, 404, 'app_unavailable');
-    const device = await resolveDevice(db, principal.id, deviceId);
-    if (!device) return apiError(res, 404, 'number_unavailable');
-
-    const users = db.collection<{ _id: string } & Record<string, unknown>>('users');
-    const account = await readCheckOtpBalance(users, principal.id);
-    if (account.status === 'user_missing') return apiError(res, 404, 'bot_account_missing');
-    if (account.balance < CHECK_OTP_COST) {
-      return apiError(res, 402, 'insufficient_balance', { balance: account.balance, cost: CHECK_OTP_COST });
+function claimRateLimited(userId: string, nowMs: number): boolean {
+  const windowStart = nowMs - CLAIM_WINDOW_MS;
+  const recent = (claimAttempts.get(userId) ?? []).filter((at) => at > windowStart);
+  recent.push(nowMs);
+  claimAttempts.set(userId, recent);
+  if (claimAttempts.size > 10_000) {
+    for (const [key, stamps] of claimAttempts) {
+      if (!stamps.some((at) => at > windowStart)) claimAttempts.delete(key);
     }
+  }
+  return recent.length > CLAIM_LIMIT;
+}
 
-    const startedAtMs = Date.now();
-    let baselineMessages;
-    try {
-      baselineMessages = await fetchFirebaseMessages(device.url, device.key);
-    } catch {
-      return apiError(res, 502, 'sms_feed_unavailable', { balance: account.balance, chargeApplied: false });
-    }
+function claimHttpStatus(result: GiftClaimResult): number {
+  switch (result.status) {
+    case 'claimed': return 200;
+    case 'invalid_code': return 404;
+    case 'user_missing': return 404;
+    case 'already_claimed': return 409;
+    case 'limit_exceeded': return 409;
+    case 'expired': return 410;
+    case 'invalid_reward': return 422;
+    case 'not_eligible': return 403;
+    case 'not_verified': return 403;
+    case 'verification_failed': return 403;
+    case 'save_failed': return 503;
+    default: return 500;
+  }
+}
 
-    const session = {
-      actionId,
-      startedAtMs,
-      baselineHashes: baselineMessages.map((message) => fingerprintMessageId(message.id)),
-      ...(appKey ? { appKey } : {}),
-    };
-    return res.json({
-      number: device.number,
-      server: device.server,
-      messages: [],
-      balance: account.balance,
-      charged: false,
-      liveToken: createLiveCheckToken(token(), principal.id, device.id, session),
-      checkedAt: new Date(startedAtMs).toISOString(),
-      expiresAt: startedAtMs + LIVE_CHECK_TTL_SECONDS * 1000,
+app.post('/api/gift/claim', requireSameSiteJson, requireLogin, async (req, res) => {
+  const principal = res.locals.principal as PanelSession;
+  const code = normalizeGiftCode(req.body?.code);
+  if (!code) return apiError(res, 400, 'invalid_gift_code');
+  const nowMs = Date.now();
+  if (claimRateLimited(principal.id, nowMs)) {
+    return apiError(res, 429, 'too_many_attempts', { balance: 0 });
+  }
+  try {
+    const db = await getBotDatabase();
+    const result = await claimGiftCode(db, { userId: principal.id, code, nowMs });
+    return res.status(claimHttpStatus(result)).json({
+      status: result.status,
+      balance: result.balance,
+      amount: result.amount,
+      ...(result.reason ? { reason: result.reason } : {}),
+      expiresAt: result.expiresAt,
     });
-  } catch {
-    return apiError(res, 503, 'check_service_unavailable');
-  }
-});
-
-app.post('/api/refresh-otp', requireSameSiteJson, requireLogin, async (req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
-  const liveToken = req.body?.liveToken;
-  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_refresh_request');
-  const claims = readLiveCheckClaims(liveToken, token(), principal.id, deviceId);
-  if (!claims) return apiError(res, 410, 'live_check_expired');
-
-  try {
-    const db = await getBotDatabase();
-    const device = await resolveDevice(db, principal.id, deviceId);
-    if (!device) return apiError(res, 404, 'number_unavailable');
-    const feed = await fetchFirebaseMessages(device.url, device.key);
-    let messages = messagesSinceCheckStart(feed, claims.baselineHashes, claims.startedAtMs, false);
-    if (claims.appKey) {
-      const appRecord = await readAppRecord(db, claims.appKey);
-      if (appRecord === null) return apiError(res, 410, 'selected_app_unavailable');
-      messages = messagesForCustomApp(messages, rulesFromApp(appRecord));
-    }
-    const otpMessages = messages.filter((message) => Boolean(message.otp));
-
-    let balance: number | undefined;
-    let charged: boolean | undefined;
-    if (otpMessages.length) {
-      const charge = await chargeCheckOtp(db.collection<{ _id: string } & Record<string, unknown>>('users'), {
-        userId: principal.id,
-        actionId: claims.actionId,
-        number: device.number,
-        nowSeconds: Math.floor(Date.now() / 1000),
-      });
-      if (charge.status === 'user_missing') return apiError(res, 404, 'bot_account_missing');
-      if (charge.status === 'insufficient') {
-        return apiError(res, 402, 'insufficient_balance', { balance: charge.balance, cost: CHECK_OTP_COST });
-      }
-      balance = charge.balance;
-      charged = charge.status === 'charged' || charge.status === 'duplicate';
-      try {
-        const entries = buildOtpHistoryEntries(device.number, claims.appKey ?? device.server, claims.actionId, otpMessages);
-        await appendOtpHistory(db, principal.id, entries);
-      } catch (error) {
-        const name = error instanceof Error ? error.name : 'UnknownError';
-        console.error(`OTP history write failed (${name})`);
-      }
-    }
-
-    return res.json({
-      messages,
-      ...(balance !== undefined ? { balance } : {}),
-      ...(charged !== undefined ? { charged } : {}),
-      checkedAt: new Date().toISOString(),
-      expiresAt: claims.expiresAt * 1000,
-    });
-  } catch {
-    return apiError(res, 502, 'sms_feed_unavailable');
-  }
-});
-
-app.post('/api/recent-sms', requireSameSiteJson, requireLogin, async (req, res) => {
-  const principal = res.locals.principal as PanelSession;
-  const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId : '';
-  const liveToken = req.body?.liveToken;
-  if (!deviceId || deviceId.length > 64) return apiError(res, 400, 'invalid_recent_sms_request');
-  const claims = readLiveCheckClaims(liveToken, token(), principal.id, deviceId);
-  if (!claims) return apiError(res, 410, 'live_check_expired');
-
-  try {
-    const db = await getBotDatabase();
-    const device = await resolveDevice(db, principal.id, deviceId);
-    if (!device) return apiError(res, 404, 'number_unavailable');
-    let previous = messagesJustBeforeCheckStart(await fetchFirebaseMessages(device.url, device.key), claims.startedAtMs);
-    if (claims.appKey) {
-      const appRecord = await readAppRecord(db, claims.appKey);
-      if (appRecord === null) return apiError(res, 410, 'selected_app_unavailable');
-      previous = messagesForCustomApp(previous, rulesFromApp(appRecord));
-    } else {
-      previous = previous.filter((message) => Boolean(message.otp));
-    }
-    return res.json({ message: previous[0] ?? null, windowSeconds: 120, charged: false });
-  } catch {
-    return apiError(res, 502, 'recent_sms_unavailable');
+  } catch (error) {
+    const name = error instanceof Error ? error.name : 'UnknownError';
+    console.error(`Gift claim failed (${name})`);
+    return apiError(res, 503, 'claim_service_unavailable');
   }
 });
 
@@ -401,5 +217,5 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 const port = Number(process.env.PORT || 3000);
 httpServer.listen(port, '0.0.0.0', () => {
-  console.log(`Krishna OTP Panel listening on port ${port}`);
+  console.log(`Krishna Gift Panel listening on port ${port}`);
 });

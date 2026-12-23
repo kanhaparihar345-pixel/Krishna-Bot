@@ -237,6 +237,10 @@ VERIFICATION_PORT = _bounded_env_int("VERIFICATION_PORT", _bounded_env_int("PORT
 verification_web_runner = None
 verification_web_site = None
 verification_application = None
+# Krishna Panel (balance + gift claim) HTTPS URL. Jab set ho, Claim
+# button panel kholta hai aur claim website se hota hai (bot hang nahi
+# hota). Khali ho to purana bot-side claim flow hi chalta hai.
+GIFT_PANEL_URL = os.getenv("KRISHNA_PANEL_URL", "").strip().rstrip("/")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 NUMBER_ALERT_CHANNEL_ID = -1004335927455
 
@@ -3171,10 +3175,18 @@ def gift_mode_blocked_text() -> str:
 
 
 def build_gift_mode_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
+    # Panel URL set hai to Claim button website kholta hai (claim site
+    # se, bot free rehta hai); warna purana bot claim flow (fallback).
+    if GIFT_PANEL_URL:
+        claim_button = InlineKeyboardButton(
             btn_fancy(title_case("Claim Gift Code")),
-            callback_data="claim_gift_prompt")],
+            web_app={"url": GIFT_PANEL_URL})
+    else:
+        claim_button = InlineKeyboardButton(
+            btn_fancy(title_case("Claim Gift Code")),
+            callback_data="claim_gift_prompt")
+    return InlineKeyboardMarkup([
+        [claim_button],
         [InlineKeyboardButton(
             btn_fancy(title_case("Get Gift Code")),
             url=GIFT_MODE_GET_CODE_URL)],
@@ -3184,10 +3196,14 @@ def build_gift_mode_keyboard() -> InlineKeyboardMarkup:
 def gift_mode_welcome_text(user_first_name: str = "") -> str:
     name = str(user_first_name or "").strip()
     greeting = f"{fancy('Welcome')}, <b>{html.escape(name)}</b>! 🎁" if name else "🎁"
+    claim_line = (
+        'Gift code hai to Claim Gift Code dabayein, website khulegi — wahan code daalke claim karein, balance turant add ho jayega.'
+        if GIFT_PANEL_URL else
+        'Gift code hai to Claim Gift Code dabakar code bhejein aur balance payein.')
     return (
         f"{greeting}\n\n"
         f"<b>{fancy('Bot abhi Gift Code Mode mein hai!')}</b>\n\n"
-        f"{fancy('Gift code hai to Claim Gift Code dabakar code bhejein aur balance payein.')}\n"
+        f"{fancy(claim_line)}\n"
         f"{fancy('Gift code nahi hai to Get Gift Code dabayein aur code lein.')}\n\n"
         f"<i>{fancy('Baaki sab features gift mode band hone ke baad wapas milenge.')}</i>"
     )

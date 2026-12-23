@@ -16108,6 +16108,8 @@ async def background_sms_checker(
                                     "message_id": delivery_metadata.get("dm_message_id"),
                                     "chat_id": int(user_id),
                                     "usage_id": f"{user_id}:{exact_source_clean_number(active_obj.get('sim', '')) or active_obj.get('sim', '')}",
+                                    "firebase_message_key": str(latest_key),
+                                    "firebase_message_fingerprint": otp_message_fingerprint(latest_val),
                                 }})
                         if not delivered:
                             if new_number_claim:
@@ -24083,10 +24085,37 @@ async def button_handler(
                 show_alert=True)
             return
         msgs = history_result.get("data")
-        all_msgs = ([m for m in msgs.values() if isinstance(m, dict)]
-                    if isinstance(msgs, dict)
-                    else [m for m in msgs if isinstance(m, dict)]
-                    if isinstance(msgs, list) else [])
+        if isinstance(msgs, dict):
+            all_msg_rows = [(str(key), message) for key, message in msgs.items()
+                            if isinstance(message, dict)]
+        elif isinstance(msgs, list):
+            all_msg_rows = [(str(index), message) for index, message in enumerate(msgs)
+                            if isinstance(message, dict)]
+        else:
+            all_msg_rows = []
+
+        # Hide newly delivered OTP messages until the owner presses Unmask OTP.
+        # SMS History reads Firebase directly, so this filter is required even
+        # though the separate user-number history collection is no longer updated.
+        sim_clean_for_pending = (
+            exact_source_clean_number(active_obj.get("sim", "N/A"))
+            or active_obj.get("sim", "N/A"))
+        pending_usage_id = f"{user_id}:{sim_clean_for_pending}"
+        pending_rows = await col_pending_otp_reveals.find(
+            {"user_id": int(user_id), "usage_id": str(pending_usage_id),
+             "status": "pending"},
+            {"firebase_message_key": 1, "firebase_message_fingerprint": 1},
+        ).to_list(length=None)
+        hidden_pending_tokens = {
+            f"{row.get('firebase_message_key')}:{row.get('firebase_message_fingerprint')}"
+            for row in pending_rows if isinstance(row, dict)
+        }
+        all_msg_rows = [
+            (key, message) for key, message in all_msg_rows
+            if f"{key}:{otp_message_fingerprint(message)}" not in hidden_pending_tokens
+        ]
+        all_msgs = [message for _, message in all_msg_rows]
+
         # This is an SMS history view, so show the latest messages even when a
         # provider uses an OTP format the generic OTP parser does not recognize.
         if any(_parse_sms_timestamp_ms(

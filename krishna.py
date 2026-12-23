@@ -4134,7 +4134,7 @@ def mask_otp_in_text(text: str, otp: Any) -> str:
 
 async def create_pending_otp_reveal(
     token: str, user_id: int, full_text: str, masked_text: str,
-    charge_event_key: str,
+    charge_event_key: str, session_key: str = "",
 ) -> bool:
     """Persist the OTP until the owner explicitly presses Unmask OTP."""
     try:
@@ -4145,6 +4145,7 @@ async def create_pending_otp_reveal(
                 "full_text": full_text,
                 "masked_text": masked_text,
                 "charge_event_key": charge_event_key,
+                "session_key": session_key,
                 "status": "pending",
                 "created_at": time.time(),
             }},
@@ -4154,6 +4155,37 @@ async def create_pending_otp_reveal(
     except Exception as exc:
         logger.warning("Could not persist pending OTP reveal (%s)", type(exc).__name__)
         return False
+
+
+def otp_session_unmask_marker(session_key: str) -> str:
+    digest = hashlib.sha256(str(session_key).encode()).hexdigest()
+    return f"otp-session-unmasked:{digest}"
+
+
+async def is_otp_session_unmasked(session_key: str) -> bool:
+    if not session_key:
+        return False
+    try:
+        marker = await col_pending_otp_reveals.find_one(
+            {"_id": otp_session_unmask_marker(session_key),
+             "status": "session_unmasked"},
+            {"_id": 1},
+        )
+        return bool(marker)
+    except Exception as exc:
+        logger.warning("Could not read OTP session unmask state (%s)", type(exc).__name__)
+        return False
+
+
+async def mark_otp_session_unmasked(session_key: str) -> None:
+    if not session_key:
+        return
+    await col_pending_otp_reveals.update_one(
+        {"_id": otp_session_unmask_marker(session_key)},
+        {"$set": {"status": "session_unmasked", "session_key": session_key,
+                   "updated_at": time.time()}},
+        upsert=True,
+    )
 
 
 async def _send_otp_destination(
@@ -16077,9 +16109,13 @@ async def background_sms_checker(
                         # this same session reuse one durable charge key.
                         session_charge_event_key = (
                             f"otp-unmask-session:{claim_session_key}")
+                        session_already_unmasked = await is_otp_session_unmasked(
+                            claim_session_key)
                         full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
+                        if session_already_unmasked:
+                            alert_text_priv = full_alert_text_priv
                         # Private DM: only the owner can reveal the OTP.
-                        btn_markup = InlineKeyboardMarkup([[
+                        btn_markup = None if session_already_unmasked else InlineKeyboardMarkup([[
                             InlineKeyboardButton(
                                 btn_fancy("Unmask OTP"),
                                 callback_data=f"unmask_otp:{reveal_token}"),
@@ -16092,9 +16128,13 @@ async def background_sms_checker(
                         ]])
                         if not await create_pending_otp_reveal(
                                 reveal_token, user_id, full_alert_text_priv, alert_text_priv,
-                                session_charge_event_key):
+                                session_charge_event_key, claim_session_key):
                             logger.warning("OTP reveal state unavailable; holding delivery for user %s", user_id)
                             return
+                        if session_already_unmasked:
+                            await col_pending_otp_reveals.update_one(
+                                {"_id": reveal_token},
+                                {"$set": {"status": "revealed", "revealed_at": time.time()}})
 
                         delivery_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
@@ -20231,18 +20271,36 @@ async def button_handler(
         if charge_status not in {"charged", "already_charged", "exempt_free_mode", "exempt_time_access"}:
             await safe_query_answer(query, "Balance kam hai, OTP unmask nahi kiya gaya.", show_alert=True)
             return
-        updated = await col_pending_otp_reveals.update_one(
-            {"_id": token, "user_id": int(user_id), "status": "pending"},
-            {"$set": {"status": "revealed", "revealed_at": time.time()}})
-        usage_id = pending.get("usage_id")
-        if usage_id:
-            await col_user_otp_number_usage.update_one(
-                {"_id": str(usage_id)},
-                {"$set": {"otp_unmasked": True, "otp_unmasked_at": time.time()}})
-        if getattr(updated, "matched_count", 0) == 0:
-            pending = await col_pending_otp_reveals.find_one({"_id": token, "user_id": int(user_id)})
+        session_key = str(pending.get("session_key") or "")
+        await mark_otp_session_unmasked(session_key)
+        session_rows = await col_pending_otp_reveals.find(
+            {"user_id": int(user_id), "session_key": session_key,
+             "status": {"$in": ["pending", "revealed"]}},
+        ).to_list(length=None)
+        for session_row in session_rows:
+            row_token = str(session_row.get("_id") or "")
+            await col_pending_otp_reveals.update_one(
+                {"_id": row_token, "user_id": int(user_id), "status": "pending"},
+                {"$set": {"status": "revealed", "revealed_at": time.time()}})
+            usage_id = session_row.get("usage_id")
+            if usage_id:
+                await col_user_otp_number_usage.update_one(
+                    {"_id": str(usage_id)},
+                    {"$set": {"otp_unmasked": True, "otp_unmasked_at": time.time()}})
+            message_id = session_row.get("message_id")
+            if message_id and row_token != token:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=int(user_id), message_id=int(message_id),
+                        text=session_row.get("full_text", ""), parse_mode="HTML")
+                except BadRequest as exc:
+                    if "message is not modified" not in str(exc).casefold():
+                        logger.warning("Could not auto-unmask OTP message %s (%s)", message_id, type(exc).__name__)
+                except Exception as exc:
+                    logger.warning("Could not auto-unmask OTP message %s (%s)", message_id, type(exc).__name__)
         try:
-            await query.edit_message_text(text=pending.get("full_text", ""), parse_mode="HTML")
+            await query.edit_message_text(
+                text=pending.get("full_text", ""), parse_mode="HTML")
         except BadRequest as exc:
             if "message is not modified" not in str(exc).casefold():
                 raise

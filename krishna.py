@@ -3204,6 +3204,68 @@ async def send_gift_mode_menu(update: Any, user_first_name: str = "") -> bool:
     return sent is not None
 
 
+async def send_gift_mode_start_screen(
+    update_or_query: Any, context: ContextTypes.DEFAULT_TYPE,
+    user_id: int, user_first_name: str, is_callback: bool = False,
+) -> bool:
+    """Gift Mode /start screen: membership first, gift buttons after join.
+
+    Mirrors the normal show_main_menu membership block (same texts,
+    bounded check and cache) so gift mode keeps the same join gate.
+    """
+    if is_admin(user_id) or full_membership_cache.get(user_id, 0.0) > time.time():
+        if is_callback:
+            await safe_edit_message_html(
+                update_or_query, gift_mode_welcome_text(user_first_name),
+                build_gift_mode_keyboard(), parse_mode="HTML")
+        else:
+            await send_gift_mode_menu(update_or_query, user_first_name)
+        return True
+    try:
+        markup, is_fully_joined = await asyncio.wait_for(
+            get_dynamic_force_join_markup(
+                context.bot, user_id, force_recheck=False),
+            timeout=FORCE_JOIN_BATCH_TIMEOUT_SECONDS + 1.0,
+        )
+    except Exception as exc:
+        logger.warning("Gift mode membership check failed for user %s (%s)",
+                       user_id, type(exc).__name__)
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                btn_fancy(title_case("Check Join Status")),
+                callback_data="check_join_status")]])
+        is_fully_joined = None
+    if is_fully_joined is True:
+        full_membership_cache[user_id] = time.time() + MEMBERSHIP_CACHE_TTL_SECONDS
+        if is_callback:
+            await safe_edit_message_html(
+                update_or_query, gift_mode_welcome_text(user_first_name),
+                build_gift_mode_keyboard(), parse_mode="HTML")
+        else:
+            await send_gift_mode_menu(update_or_query, user_first_name)
+        return True
+    full_membership_cache.pop(user_id, None)
+    if is_fully_joined is None:
+        text_err = (
+            f"⚠️ <b>{fancy('Membership status abhi verify nahi ho saka.')}</b>\n\n"
+            f"{fancy('Agar Join buttons dikh rahe hain to un channels ko join karein; phir Check Join Status dabayein. Agar sab join hain, kuch seconds baad dobara check karein.')}"
+        )
+    else:
+        text_err = (
+            f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Must Join All Channels & Groups !')}</b>\n\n"
+            f"<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>{fancy('Pehle Sabhi Channels Aur Groups Join Karein')} <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
+        )
+    if is_callback:
+        await safe_edit_message_html(update_or_query, text_err, reply_markup=markup)
+        return True
+    message = getattr(update_or_query, "effective_message", None) or getattr(update_or_query, "message", None)
+    if message is None:
+        return False
+    sent = await reply_start_message_with_retry(
+        message, text_err, reply_markup=markup, parse_mode="HTML")
+    return sent is not None
+
+
 def begin_access_time_pause(reason: str) -> None:
     """Start a shared wall-clock pause for access-time countdowns and billing."""
     global access_time_pause_started
@@ -8044,13 +8106,9 @@ async def reconcile_referral_counts() -> None:
 async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYPE, user_id: int,
                          user_first_name: str, is_callback: bool = False, force_recheck: bool = False) -> bool:
     if is_gift_mode_active() and not is_admin(user_id):
-        if is_callback:
-            await safe_edit_message_html(
-                update_or_query, gift_mode_welcome_text(user_first_name),
-                build_gift_mode_keyboard(), parse_mode="HTML")
-        else:
-            await send_gift_mode_menu(update_or_query, user_first_name)
-        return True
+        return await send_gift_mode_start_screen(
+            update_or_query, context, user_id, user_first_name,
+            is_callback=is_callback)
 
     if is_maintenance_active() and not is_admin(user_id):
         m_text = fancy(
@@ -8760,9 +8818,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             asyncio.create_task(persist_user)
 
-    # Gift Mode Only: /start shows just Claim / Get Gift Code buttons.
+    # Gift Mode Only: /start checks membership first, then shows
+    # Claim / Get Gift Code buttons.
     if is_gift_mode_active() and not is_admin(user_id):
-        await send_gift_mode_menu(update, user_first_name)
+        await send_gift_mode_start_screen(
+            update, context, user_id, user_first_name, is_callback=False)
         return
 
     # Retain a referral deep link durably even during maintenance, but defer

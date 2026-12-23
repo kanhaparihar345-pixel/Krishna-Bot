@@ -16131,10 +16131,6 @@ async def background_sms_checker(
                                 session_charge_event_key, claim_session_key):
                             logger.warning("OTP reveal state unavailable; holding delivery for user %s", user_id)
                             return
-                        if session_already_unmasked:
-                            await col_pending_otp_reveals.update_one(
-                                {"_id": reveal_token},
-                                {"$set": {"status": "revealed", "revealed_at": time.time()}})
 
                         delivery_key = (
                             f"{user_id}:{num_key}:{latest_key}:"
@@ -16166,6 +16162,16 @@ async def background_sms_checker(
                                     "firebase_message_key": str(latest_key),
                                     "firebase_message_fingerprint": otp_message_fingerprint(latest_val),
                                 }})
+                            # An already-unmasked session may send this OTP
+                            # without a button, but it is still hidden from SMS
+                            # History until DM + alert delivery is confirmed.
+                            if session_already_unmasked:
+                                await col_pending_otp_reveals.update_one(
+                                    {"_id": reveal_token, "status": "pending"},
+                                    {"$set": {
+                                        "status": "revealed",
+                                        "revealed_at": time.time(),
+                                    }})
                         if not delivered:
                             if new_number_claim:
                                 try:

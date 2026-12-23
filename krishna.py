@@ -1973,8 +1973,8 @@ def get_manual_upi_id(account: Any) -> str:
     if account_id == 1:
         return str(upi_settings.get("manual_upi_1", upi_settings.get(
             "manual_upi_id", upi_settings.get("upi_id", ""))) or "").strip()
-    if account_id == 2:
-        return str(upi_settings.get("manual_upi_2", "") or "").strip()
+    if account_id in (2, 3):
+        return str(upi_settings.get(f"manual_upi_{account_id}", "") or "").strip()
     return ""
 
 
@@ -1984,7 +1984,7 @@ def manual_upi_available(account: Any) -> bool:
 
 def build_manual_upi_keyboard() -> InlineKeyboardMarkup:
     rows = []
-    for account_id in (1, 2):
+    for account_id in (1, 2, 3):
         if manual_upi_available(account_id):
             rows.append([InlineKeyboardButton(
                 deposit_button_label(f"UPI {account_id}"),
@@ -2192,6 +2192,7 @@ async def load_all_from_mongodb():
     upi_settings.setdefault("manual_upi_id", upi_settings.get("upi_id", "merchant@upi"))
     upi_settings.setdefault("manual_upi_1", upi_settings.get("manual_upi_id", upi_settings.get("upi_id", "merchant@upi")))
     upi_settings.setdefault("manual_upi_2", "")
+    upi_settings.setdefault("manual_upi_3", "")
     upi_settings.setdefault("autopay_upi_1", upi_settings.get("upi_id", ""))
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
@@ -8427,6 +8428,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
         f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
         f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
+        f"🧾 <b>{fancy('Manual UPI 3:')}</b> <code>{html.escape(get_manual_upi_id(3) or 'Not set')}</code>\n"
         f"⚡ <b>{fancy('Fast Deposit:')}</b> <code>{fast_deposit_status}</code>\n"
         f"🐢 <b>{fancy('Slow Deposit:')}</b> <code>{slow_deposit_status}</code>\n"
         f"💰 <b>{fancy('Minimum Deposit:')}</b> <code>₹{minimum_deposit:,}</code>\n"
@@ -8459,6 +8461,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi_1")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 3")), callback_data="admin_set_manual_upi_3")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Fast Deposit: {'ON' if is_fast_deposit_enabled() else 'OFF'}")), callback_data="admin_toggle_fast_deposit")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Slow Deposit: {'ON' if is_slow_deposit_enabled() else 'OFF'}")), callback_data="admin_toggle_slow_deposit")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
@@ -13907,13 +13910,13 @@ async def handle_incoming_text_or_file(
             )
             return
 
-        elif state in {"waiting_set_manual_upi", "waiting_set_manual_upi_1", "waiting_set_manual_upi_2"} and update.message.text:
-            manual_account = 2 if state == "waiting_set_manual_upi_2" else 1
+        elif state in {"waiting_set_manual_upi", "waiting_set_manual_upi_1", "waiting_set_manual_upi_2", "waiting_set_manual_upi_3"} and update.message.text:
+            manual_account = 3 if state == "waiting_set_manual_upi_3" else (2 if state == "waiting_set_manual_upi_2" else 1)
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
                 await update.message.reply_text(fancy("❌ Valid Manual UPI ID bhejein, jaise name@upi:"))
                 return
-            setting_key = "manual_upi_1" if manual_account == 1 else "manual_upi_2"
+            setting_key = f"manual_upi_{manual_account}"
             old_value = upi_settings.get(setting_key)
             upi_settings[setting_key] = new_upi
             if manual_account == 1:
@@ -19164,7 +19167,7 @@ async def send_manual_deposit_prompt(
     time_minutes: Optional[int] = None, manual_account: int = 1,
 ) -> bool:
     amount = int(amount)
-    manual_account = int(manual_account) if int(manual_account) in (1, 2) else 1
+    manual_account = int(manual_account) if int(manual_account) in (1, 2, 3) else 1
     topup_type = "time" if topup_type == "time" else "points"
     if topup_type == "time":
         try:
@@ -21568,7 +21571,7 @@ async def button_handler(
         amt_str = data.replace("manual_amt_", "", 1)
         manual_account = context.user_data.get("manual_upi_account", 1)
         parts = amt_str.split("_", 1)
-        if len(parts) == 2 and parts[0] in {"1", "2"}:
+        if len(parts) == 2 and parts[0] in {"1", "2", "3"}:
             manual_account, amt_str = int(parts[0]), parts[1]
         context.user_data["manual_upi_account"] = manual_account
         if amt_str == "other":
@@ -21615,10 +21618,10 @@ async def button_handler(
         await send_deposit_qr_prompt(update, context, amt, provider_account=1)
         return
 
-    elif data in {"admin_set_manual_upi", "admin_set_manual_upi_1", "admin_set_manual_upi_2"}:
+    elif data in {"admin_set_manual_upi", "admin_set_manual_upi_1", "admin_set_manual_upi_2", "admin_set_manual_upi_3"}:
         if not is_admin(user_id):
             return
-        manual_account = 2 if data == "admin_set_manual_upi_2" else 1
+        manual_account = 3 if data == "admin_set_manual_upi_3" else (2 if data == "admin_set_manual_upi_2" else 1)
         user_search_state[user_id] = f"waiting_set_manual_upi_{manual_account}"
         await safe_edit_message_html(
             query,

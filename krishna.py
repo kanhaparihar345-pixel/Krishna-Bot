@@ -1472,6 +1472,7 @@ manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
 verification_lock = asyncio.Lock()
 VERIFICATION_DB_TIMEOUT = 8
+VERIFICATION_REFERRAL_TIMEOUT = 8
 referral_completion_tasks: Dict[int, asyncio.Task] = {}
 wallet_refresh_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
@@ -5817,12 +5818,26 @@ async def verification_api(request):
                 users[str(uid)] = current
                 asyncio.create_task(persist_verification_record(uid, "verified", device_hash, now))
 
-        # Referral lookup/grant can involve several MongoDB operations and
-        # retries. Return verification immediately; the idempotent completion
-        # continues in the background so slow MongoDB cannot hit the web timeout.
-        create_background_task(
+        # Complete the referral before announcing verification success. The
+        # grant is atomic/idempotent, and a shielded bounded wait prevents a
+        # slow MongoDB call from hanging the Mini App indefinitely. If the
+        # bounded wait expires, the same task is deliberately left running so
+        # the reward can still finish without requiring another /start.
+        referral_task = create_background_task(
             request.app, complete_verification_referral_background(
                 uid, user), name=f"verified-referral-{uid}")
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(referral_task),
+                timeout=VERIFICATION_REFERRAL_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Referral completion exceeded %ss for verified user %s; "
+                "continuing in background",
+                VERIFICATION_REFERRAL_TIMEOUT, uid)
+        except Exception:
+            logger.exception("Referral completion failed during verification for user %s", uid)
         asyncio.create_task(send_verification_result_message(uid, True))
         if already_verified:
             return web.json_response({"ok": True, "status": "ALREADY_VERIFIED", "message": "Access verified. Send /start again to continue."})

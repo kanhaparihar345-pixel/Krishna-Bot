@@ -20511,7 +20511,7 @@ async def button_handler(
             pass
         return
 
-    if is_gift_mode_active() and not is_admin(user_id) and data != "claim_gift_prompt":
+    if is_gift_mode_active() and not is_admin(user_id) and data not in {"claim_gift_prompt", "check_join_status"}:
         try:
             await safe_query_answer(query, gift_mode_blocked_text(), show_alert=True)
             await safe_edit_message_html(
@@ -20569,6 +20569,15 @@ async def button_handler(
             full_membership_cache.pop(user_id, None)
 
     if data == "check_join_status":
+        if is_fully_joined and is_gift_mode_active() and not is_admin(user_id):
+            await safe_edit_message_html(
+                query, gift_mode_welcome_text(user_first_name),
+                build_gift_mode_keyboard(), parse_mode="HTML")
+            try:
+                await safe_query_answer(query, fancy(title_case("membership verified successfully!")), show_alert=True)
+            except Exception:
+                pass
+            return
         if is_fully_joined:
             # After joining, always show the device gate before exposing the bot menu.
             if not is_user_verified(user_id) and not is_verification_failed(user_id):
@@ -22090,6 +22099,13 @@ async def button_handler(
             else:
                 pending_text, pending_markup = build_verification_prompt()
                 await safe_edit_message_html(query, pending_text, reply_markup=pending_markup)
+            return
+        if not is_fully_joined:
+            join_text = (
+                f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Must Join All Channels & Groups !')}</b>\n\n"
+                f"<tg-emoji emoji-id=\"6242226535097438968\">➡️</tg-emoji> <b>{fancy('Pehle Sabhi Channels Aur Groups Join Karein')} <tg-emoji emoji-id=\"6242358532327347450\">👇</tg-emoji></b>"
+            )
+            await safe_edit_message_html(query, join_text, reply_markup=membership_markup)
             return
         user_current_screen[user_id] = "other"
         user_search_state[user_id] = "waiting_claim_gift_code"

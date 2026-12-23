@@ -3157,6 +3157,53 @@ def is_maintenance_active() -> bool:
     return active
 
 
+GIFT_MODE_GET_CODE_URL = "https://t.me/krishnaXotp"
+
+
+def is_gift_mode_active() -> bool:
+    """Gift Mode Only: bot serves only gift-code claim/get while ON."""
+    return bool(bot_settings.get("gift_mode_only", False))
+
+
+def gift_mode_blocked_text() -> str:
+    return fancy(title_case(
+        "bot abhi gift code mode mein hai. sirf gift code claim kar sakte hain!"))
+
+
+def build_gift_mode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Claim Gift Code")),
+            callback_data="claim_gift_prompt")],
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Get Gift Code")),
+            url=GIFT_MODE_GET_CODE_URL)],
+    ])
+
+
+def gift_mode_welcome_text(user_first_name: str = "") -> str:
+    name = str(user_first_name or "").strip()
+    greeting = f"{fancy('Welcome')}, <b>{html.escape(name)}</b>! 🎁" if name else "🎁"
+    return (
+        f"{greeting}\n\n"
+        f"<b>{fancy('Bot abhi Gift Code Mode mein hai!')}</b>\n\n"
+        f"{fancy('Gift code hai to Claim Gift Code dabakar code bhejein aur balance payein.')}\n"
+        f"{fancy('Gift code nahi hai to Get Gift Code dabayein aur code lein.')}\n\n"
+        f"<i>{fancy('Baaki sab features gift mode band hone ke baad wapas milenge.')}</i>"
+    )
+
+
+async def send_gift_mode_menu(update: Any, user_first_name: str = "") -> bool:
+    """Send the Gift Mode /start screen (Claim + Get Gift Code buttons)."""
+    message = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if message is None:
+        return False
+    sent = await reply_start_message_with_retry(
+        message, gift_mode_welcome_text(user_first_name),
+        reply_markup=build_gift_mode_keyboard(), parse_mode="HTML")
+    return sent is not None
+
+
 def begin_access_time_pause(reason: str) -> None:
     """Start a shared wall-clock pause for access-time countdowns and billing."""
     global access_time_pause_started
@@ -7996,6 +8043,15 @@ async def reconcile_referral_counts() -> None:
 
 async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYPE, user_id: int,
                          user_first_name: str, is_callback: bool = False, force_recheck: bool = False) -> bool:
+    if is_gift_mode_active() and not is_admin(user_id):
+        if is_callback:
+            await safe_edit_message_html(
+                update_or_query, gift_mode_welcome_text(user_first_name),
+                build_gift_mode_keyboard(), parse_mode="HTML")
+        else:
+            await send_gift_mode_menu(update_or_query, user_first_name)
+        return True
+
     if is_maintenance_active() and not is_admin(user_id):
         m_text = fancy(
             title_case("bot is currently under maintenance. please try again later!"))
@@ -8441,6 +8497,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
         f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
+        f"🎁 <b>{fancy('Gift Mode Only:')}</b> <code>{"🟢 ON (sirf gift claim/get)" if is_gift_mode_active() else "🔴 OFF (normal)"}</code>\n"
         f"🚫 <b>{fancy('Blocked SMS Patterns:')}</b> <code>{len(blocked_sms_patterns)}</code>\n"
         f"🚫 <b>{fancy('Blocked Senders:')}</b> <code>{len(blocked_senders)}</code>\n"
         f"🚫 <b>{fancy('Blocked Users:')}</b> <code>{len(blocked_user_ids)}</code>\n"
@@ -8523,6 +8580,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Reset Gift + Refer Balance (Keep Deposits)")), callback_data="admin_reset_bonus_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Balances")), callback_data="admin_reset_all_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Maintenance Mode")), callback_data="admin_toggle_maintenance")],
+        [InlineKeyboardButton(btn_fancy(title_case(
+            f"Gift Mode Only: {'ON' if is_gift_mode_active() else 'OFF'}")), callback_data="admin_toggle_gift_mode")],
         [InlineKeyboardButton(btn_fancy(title_case("Back To Main Menu")), callback_data="main_menu")],
     ]
     if user_id == OWNER_ID:
@@ -8700,6 +8759,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     user_id)
         else:
             asyncio.create_task(persist_user)
+
+    # Gift Mode Only: /start shows just Claim / Get Gift Code buttons.
+    if is_gift_mode_active() and not is_admin(user_id):
+        await send_gift_mode_menu(update, user_first_name)
+        return
 
     # Retain a referral deep link durably even during maintenance, but defer
     # reward completion until the user can pass the normal menu/join checks.
@@ -15063,6 +15127,16 @@ async def handle_incoming_text_or_file(
                     context.user_data.pop("gift_code_audience", None)
                 return
 
+    if is_gift_mode_active() and not is_admin(user_id) and state != "waiting_claim_gift_code":
+        try:
+            await update.message.reply_text(
+                f"🎁 <b>{gift_mode_blocked_text()}</b>", parse_mode="HTML",
+                reply_markup=build_gift_mode_keyboard())
+        except Exception:
+            pass
+        user_search_state[user_id] = None
+        return
+
     if is_maintenance_active() and not is_admin(user_id):
         try:
             await update.message.reply_text("Bot is currently under maintenance. Please try again later!", parse_mode="Markdown")
@@ -20437,6 +20511,16 @@ async def button_handler(
             pass
         return
 
+    if is_gift_mode_active() and not is_admin(user_id) and data != "claim_gift_prompt":
+        try:
+            await safe_query_answer(query, gift_mode_blocked_text(), show_alert=True)
+            await safe_edit_message_html(
+                query, gift_mode_welcome_text(user_first_name),
+                build_gift_mode_keyboard(), parse_mode="HTML")
+        except Exception:
+            pass
+        return
+
     if is_maintenance_active() and not is_admin(user_id):
         try:
             await safe_query_answer(query, fancy(title_case("bot is under maintenance!")), show_alert=True)
@@ -21984,6 +22068,12 @@ async def button_handler(
                 InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")
             ]]))
 
+    elif data == "gift_mode_home":
+        await safe_edit_message_html(
+            query, gift_mode_welcome_text(user_first_name),
+            build_gift_mode_keyboard(), parse_mode="HTML")
+        return
+
     elif data == "claim_gift_prompt":
         if not is_user_verified(user_id):
             if is_verification_failed(user_id):
@@ -22003,7 +22093,11 @@ async def button_handler(
             return
         user_current_screen[user_id] = "other"
         user_search_state[user_id] = "waiting_claim_gift_code"
-        keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
+        if is_gift_mode_active():
+            keyboard = [[InlineKeyboardButton(
+                btn_fancy(title_case("Back")), callback_data="gift_mode_home")]]
+        else:
+            keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
         gift_code_prompt = (
             '<tg-emoji emoji-id="6262592002999718274">😀</tg-emoji> '
             f'<b>{fancy("Enter Your Gift Code")}</b> '
@@ -23314,6 +23408,20 @@ async def button_handler(
             query,
             fancy("Gift Code details bhejein is format mein:\n\nCODE BALANCE MAX_USERS\n\nExample: KRISHNA50 20 100"),
             InlineKeyboardMarkup(keyboard))
+
+    elif data == "admin_toggle_gift_mode":
+        if not is_admin(user_id):
+            return
+        current_g = bool(bot_settings.get("gift_mode_only", False))
+        bot_settings["gift_mode_only"] = not current_g
+        async with json_lock:
+            await db_save_doc(col_settings, "bot_settings", bot_settings)
+        try:
+            await safe_query_answer(query, f"Gift Mode Only is now {'ON' if bot_settings['gift_mode_only'] else 'OFF'}!", show_alert=True)
+        except Exception:
+            pass
+        await render_admin_panel_ui(query, user_id)
+        return
 
     elif data == "admin_toggle_maintenance":
         if not is_admin(user_id):

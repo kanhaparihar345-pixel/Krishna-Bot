@@ -9727,6 +9727,9 @@ async def perform_deep_firebase_scan() -> str:
         f"• <b>{html.escape(server)}</b>: <code>{count}</code> available"
         for server, count in sorted(available_by_server.items())
     ) or "• No server pool currently available"
+    pool_cache_delta_notice = (
+        f"⚠️ <b>Pool/cache count difference:</b> <code>+{pool_cache_delta}</code> (available exceeds cached; live/cache snapshots differ)\n"
+        if pool_cache_delta > 0 else "")
     return (
         f"📊 <b>Firebase Stats &amp; Number Dashboard</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -9744,7 +9747,7 @@ async def perform_deep_firebase_scan() -> str:
         f"💎 <b>Available to Users:</b> <code>{available_pool}</code>\n"
         f"🟡 <b>Cached but currently filtered:</b> <code>{cached_but_not_available}</code>\n"
         f"📉 <b>Discovered but not in current cache:</b> <code>{discovered_not_cached}</code>\n"
-        f"{'⚠️ <b>Pool/cache count difference:</b> <code>+' + str(pool_cache_delta) + '</code> (available exceeds cached; live/cache snapshots differ)\n' if pool_cache_delta > 0 else ''}"
+        f"{pool_cache_delta_notice}"
         f"<i>Cache and available counts are live pool values; the funnel below is the latest scan snapshot and is not subtracted from cache totals.</i>\n\n"
         f"🧮 <b>Sequential Online → Accepted Funnel</b>\n"
         f"🟢 <b>{'Online in new-device scan batch' if funnel_scope == 'new_devices_only' else 'Online in scan snapshot'}:</b> <code>{funnel_online}</code>\n"

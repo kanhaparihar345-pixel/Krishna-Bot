@@ -1430,11 +1430,70 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
     try:
         result = await col_users.update_one(
             {"_id": "referral_data"},
-            [{"$set": {
-                f"data.users.{user_id}": {
-                    "$mergeObjects": [incoming, protected_fields]
-                }
-            }}],
+            [
+                {"$set": {
+                    f"data.users.{user_id}": {
+                        # Preserve fields written by concurrent requests or
+                        # workers (notably pending referrals and verification
+                        # state) even when this caller holds an older cache.
+                        "$mergeObjects": [
+                            f"{user_path}", incoming, protected_fields,
+                        ]
+                    }
+                }},
+                {"$set": {
+                    # A stale /start snapshot must not resurrect a pending
+                    # referral after another request has already credited it.
+                    f"data.users.{user_id}.pending_referrer_id": {
+                        "$cond": [
+                            {"$or": [
+                                {"$eq": [f"{user_path}.referred", True]},
+                                {"$eq": [f"{user_path}.referral_rewarded", True]},
+                            ]},
+                            "",
+                            {"$ifNull": [
+                                f"{user_path}.pending_referrer_id", ""]
+                            },
+                        ]
+                    },
+                    f"data.users.{user_id}.pending_referral_reward_mode": {
+                        "$cond": [
+                            {"$or": [
+                                {"$eq": [f"{user_path}.referred", True]},
+                                {"$eq": [f"{user_path}.referral_rewarded", True]},
+                            ]},
+                            "",
+                            {"$ifNull": [
+                                f"{user_path}.pending_referral_reward_mode", ""]
+                            },
+                        ]
+                    },
+                    f"data.users.{user_id}.pending_referral_reward_points": {
+                        "$cond": [
+                            {"$or": [
+                                {"$eq": [f"{user_path}.referred", True]},
+                                {"$eq": [f"{user_path}.referral_rewarded", True]},
+                            ]},
+                            "",
+                            {"$ifNull": [
+                                f"{user_path}.pending_referral_reward_points", ""]
+                            },
+                        ]
+                    },
+                    f"data.users.{user_id}.pending_referral_reward_time_minutes": {
+                        "$cond": [
+                            {"$or": [
+                                {"$eq": [f"{user_path}.referred", True]},
+                                {"$eq": [f"{user_path}.referral_rewarded", True]},
+                            ]},
+                            "",
+                            {"$ifNull": [
+                                f"{user_path}.pending_referral_reward_time_minutes", ""]
+                            },
+                        ]
+                    },
+                }},
+            ],
             upsert=True,
         )
         return (
@@ -5871,7 +5930,10 @@ async def schedule_referral_after_verification(
     user_key = str(user_id)
     record = _verification_record(user_id)
     pending_referrer = pending_referrals.get(user_id) or record.get("pending_referrer_id")
-    for attempt in range(4):
+    # The first /start referral write can still be retrying after its short
+    # foreground timeout. Keep looking long enough for that durable write to
+    # land instead of permanently abandoning completion on a transient miss.
+    for attempt in range(16):
         if pending_referrer:
             break
         try:
@@ -5890,8 +5952,8 @@ async def schedule_referral_after_verification(
                 pending_referrer = record.get("pending_referrer_id")
         except Exception as exc:
             logger.warning("Pending referral lookup failed for %s (%s)", user_id, type(exc).__name__)
-        if not pending_referrer and attempt < 3:
-            await asyncio.sleep(0.15 * (attempt + 1))
+        if not pending_referrer and attempt < 15:
+            await asyncio.sleep(min(0.25 * (attempt + 1), 1.0))
     if not pending_referrer:
         logger.info("No pending referral found at verification success for user %s", user_id)
         return

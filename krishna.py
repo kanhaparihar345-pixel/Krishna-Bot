@@ -1481,7 +1481,7 @@ referral_completion_tasks: Dict[int, asyncio.Task] = {}
 wallet_refresh_tasks: Dict[int, asyncio.Task] = {}
 balance_transfer_lock = asyncio.Lock()
 payment_recovery_attempts: Dict[int, float] = {}
-PAYMENT_SESSION_SECONDS = 300
+PAYMENT_SESSION_SECONDS = 600
 GMAIL_TOKEN_FILE = os.getenv("GMAIL_TOKEN_FILE", "/root/fampay_token.json")
 GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 custom_apps_data: Dict[str, Any] = {}
@@ -2087,6 +2087,7 @@ def is_payment_flow_callback(data: str) -> bool:
         "dep_amt_", "manual_amt_", "check_deposit_", "cancel_payment_",
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
+        "auto_deposit_photo_",
         "autopay_select_", "autopay_time_", "autodep_",
         "manual_upi_",
     ))
@@ -6101,6 +6102,7 @@ def build_referral_choice_prompt(user_id: int) -> tuple[str, InlineKeyboardMarku
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("Points Share Link")), url=points_share_url)],
         [InlineKeyboardButton(btn_fancy(title_case("Time Share Link")), url=time_share_url)],
+        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data="main_menu")],
     ])
     return text, keyboard
 
@@ -12863,6 +12865,7 @@ async def handle_incoming_text_or_file(
             "waiting_deposit_custom_amount", "waiting_manual_custom_amount",
             "processing_deposit_custom_amount", "processing_manual_custom_amount",
             "waiting_deposit_utr", "waiting_manual_utr", "waiting_manual_screenshot",
+            "waiting_fast_deposit_screenshot",
             "waiting_leaderboard_payment_reference", "waiting_leaderboard_payment_date",
             "waiting_payment_analytics_date", "waiting_admin_payment_recovery_date",
             "waiting_admin_add_access_time_user", "waiting_admin_add_access_time_duration",
@@ -13818,6 +13821,61 @@ async def handle_incoming_text_or_file(
                     InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")
                 ]]))
             return
+        elif state == "waiting_fast_deposit_screenshot" and update.message.photo:
+            request_id = context.user_data.get("fast_deposit_photo_request_id")
+            info = deposit_requests.get(request_id) if request_id else None
+            if (not info or int(info.get("user_id", 0)) != int(user_id)
+                    or info.get("status") not in {"pending", "expired"}
+                    or info.get("mode") == "manual"):
+                user_search_state[user_id] = None
+                context.user_data.pop("fast_deposit_photo_request_id", None)
+                await update.message.reply_text(fancy("❌ Active fast-deposit request nahi mila. Naya deposit start karein."))
+                return
+            previous_info = dict(info)
+            info.update({
+                "original_mode": info.get("mode", "auto"),
+                "mode": "manual",
+                "fast_deposit_photo_review": True,
+                "screenshot_file_id": update.message.photo[-1].file_id,
+                "screenshot_submitted_at": time.time(),
+                "status": "awaiting_approval",
+            })
+            if not await _persist_deposit_request_patch(request_id, info):
+                info.clear()
+                info.update(previous_info)
+                await update.message.reply_text(fancy("❌ Photo request save nahi hui. Please photo dobara bhejein; admin alert nahi gaya."))
+                return
+            user_search_state[user_id] = None
+            context.user_data.pop("fast_deposit_photo_request_id", None)
+            owner_text = (
+                f"🧾 <b>Fast Deposit Photo Approval Required</b>\n\n"
+                f"👤 User: <a href=\"tg://user?id={user_id}\">{html.escape(update.effective_user.full_name)}</a>\n"
+                f"🆔 User ID: <code>{user_id}</code>\n"
+                f"💰 Amount: <b>₹{info['amount']}</b>\n"
+                f"🔖 UTR: <code>{html.escape(str(info.get('utr') or 'Not provided'))}</code>\n"
+                f"🧾 Request: <code>{request_id}</code>\n"
+                "⚠️ Auto-verification failed; verify receipt before approving."
+            )
+            owner_markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Approve", callback_data=f"manual_approve_{request_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"manual_reject_{request_id}"),
+            ]])
+            async def notify_fast_deposit_photo_owner() -> None:
+                try:
+                    await context.bot.send_photo(
+                        chat_id=OWNER_ID, photo=info["screenshot_file_id"],
+                        caption=owner_text, parse_mode="HTML",
+                        reply_markup=owner_markup)
+                    info["owner_notification_sent"] = True
+                    await _persist_deposit_request_patch(request_id, info)
+                except Exception as exc:
+                    logger.error("Fast-deposit photo owner notification failed: %s", exc)
+            create_background_task(
+                context, notify_fast_deposit_photo_owner(),
+                name=f"fast-deposit-photo-owner-{request_id}")
+            await update.message.reply_text(
+                fancy("✅ Payment photo admin ko bhej di gayi hai. Admin verification ke baad hi balance credit hoga."))
+            return
         elif state == "waiting_manual_screenshot" and update.message.photo:
             request_id = context.user_data.get("manual_deposit_request_id")
             info = deposit_requests.get(request_id) if request_id else None
@@ -13899,6 +13957,7 @@ async def handle_incoming_text_or_file(
                 )
                 return
 
+            info["utr"] = utr
             last_check = float(info.get("last_manual_check", 0))
             if time.time() - last_check < 5:
                 await update.message.reply_text(fancy("⏳ Verification chal rahi hai. Kuch seconds baad dobara try karein."))
@@ -13996,13 +14055,27 @@ async def handle_incoming_text_or_file(
                 elif exc.code == "TRANSACTION_EXPIRED":
                     message = "⌛ Provider ke hisaab se QR expire ho gaya. Naya payment QR generate karein."
                 else:
-                    message = "⚠️ Payment verification abhi complete nahi hui. Balance credit nahi hua. 5-minute session active ho to dobara try karein."
-                await status_message.edit_text(fancy(message))
+                    message = "⚠️ Payment verification abhi complete nahi hui. Balance credit nahi hua. 10-minute session active ho to dobara try karein."
+                await status_message.edit_text(
+                    fancy(message),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            btn_fancy(title_case("Submit Payment Photo")),
+                            callback_data=f"auto_deposit_photo_{request_id}",
+                        )
+                    ]]),
+                )
             except Exception as exc:
                 logger.warning("Payment verification transport failed for request %s (%s)", request_id, type(exc).__name__)
                 await _record_payment_verification_failure(request_id, type(exc).__name__)
                 await status_message.edit_text(
-                    fancy("⚠️ Provider se response nahi mila. Balance credit nahi hua. Session active ho to kuch seconds baad dobara try karein.")
+                    fancy("⚠️ Provider se response nahi mila. Balance credit nahi hua. Session active ho to kuch seconds baad dobara try karein."),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            btn_fancy(title_case("Submit Payment Photo")),
+                            callback_data=f"auto_deposit_photo_{request_id}",
+                        )
+                    ]]),
                 )
             return
 
@@ -19255,7 +19328,7 @@ async def _deposit_countdown_job_impl(context: ContextTypes.DEFAULT_TYPE) -> Non
         await context.bot.edit_message_caption(
             chat_id=int(info["chat_id"]),
             message_id=int(info["message_id"]),
-            caption=template.replace("05:00", timer),
+            caption=template.replace("10:00", timer).replace("05:00", timer),
             parse_mode="HTML",
             reply_markup=keyboard,
         )
@@ -19395,7 +19468,7 @@ async def send_manual_deposit_prompt(
         f'{payment_premium_emoji("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount} ~ {html.escape(reward_caption)}</b>\n'
         f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi_id)}</code>\n'
-        f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
+        f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>10:00</b>\n\n'
         f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
         f'{payment_premium_emoji("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>\n'
         f'<i>Payment ke baad Enter UTR dabayein aur receipt ka screenshot submit karein.</i>')
@@ -19512,7 +19585,7 @@ async def send_deposit_qr_prompt(
         f'{payment_premium_emoji("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount} ~ {html.escape(reward_caption)}</b>\n'
         f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Auto (UPI {provider_account})\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(configured_upi)}</code>\n'
-        f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
+        f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>10:00</b>\n\n'
         f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
         f'{payment_premium_emoji("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐄ɴᴛᴇʀ 𝐔𝐓𝐑 𝐃ᴀʙᴀʏᴇɪɴ.</b>\n'
         f'{payment_premium_emoji("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>'
@@ -21358,6 +21431,7 @@ async def button_handler(
     if data == "cancel_manual_submission":
         user_search_state[user_id] = None
         context.user_data.pop("manual_deposit_request_id", None)
+        context.user_data.pop("fast_deposit_photo_request_id", None)
         await safe_query_answer(query, fancy("Submission cancelled."))
         return
     if data.startswith("manual_utr_"):
@@ -21381,6 +21455,26 @@ async def button_handler(
         context.user_data["manual_deposit_request_id"] = request_id
         await query.message.reply_text(fancy("🧾 Apna UTR/reference number bhejein:"), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")]]))
         return
+    if data.startswith("auto_deposit_photo_"):
+        request_id = data.removeprefix("auto_deposit_photo_")
+        info = deposit_requests.get(request_id)
+        if (not info or info.get("mode") == "manual"
+                or int(info.get("user_id", 0)) != int(user_id)
+                or info.get("status") not in {"pending", "expired"}):
+            await safe_query_answer(query, fancy("Payment session nahi mila ya already process ho chuka hai."), show_alert=True)
+            return
+        user_search_state[user_id] = "waiting_fast_deposit_screenshot"
+        context.user_data["fast_deposit_photo_request_id"] = request_id
+        await safe_query_answer(query, fancy("Payment photo bhejein"))
+        if query.message:
+            await query.message.reply_text(
+                fancy("📸 Apni payment receipt ka clear screenshot/photo bhejein. Admin review ke baad hi payment approve hogi."),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")
+                ]]),
+            )
+        return
+
     if data.startswith("manual_approve_") or data.startswith("manual_reject_"):
         if not is_admin(user_id):
             return
@@ -21433,6 +21527,10 @@ async def button_handler(
                     if current.get("status") not in {"awaiting_approval", "pending"}:
                         return
                     manual_utr = str(current.get("utr", "")).strip().upper()
+                    if not manual_utr and current.get("fast_deposit_photo_review"):
+                        manual_utr = f"PHOTO-{request_id}"
+                        current["utr"] = manual_utr
+                        current["approval_reference_type"] = "admin-approved-photo"
                     if not manual_utr:
                         try:
                             await query.edit_message_caption(

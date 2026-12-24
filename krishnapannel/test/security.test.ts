@@ -33,7 +33,9 @@ describe('Gift code normalization', () => {
     expect(normalizeGiftCode('abc123')).toBe('ABC123');
     expect(normalizeGiftCode(123)).toBe('');
     expect(normalizeGiftCode(undefined)).toBe('');
-    expect(normalizeGiftCode('x'.repeat(100))).toHaveLength(64);
+    expect(normalizeGiftCode('x'.repeat(100))).toBe('');
+    expect(normalizeGiftCode('BAD.CODE')).toBe('');
+    expect(normalizeGiftCode('$where')).toBe('');
   });
 });
 

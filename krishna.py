@@ -3234,31 +3234,41 @@ def gift_mode_blocked_text() -> str:
 
 
 def build_gift_mode_keyboard() -> InlineKeyboardMarkup:
-    # Panel URL set hai to Claim button website kholta hai (claim site
-    # se, bot free rehta hai); warna purana bot claim flow (fallback).
-    if GIFT_PANEL_URL:
-        claim_button = InlineKeyboardButton(
-            btn_fancy(title_case("Claim Gift Code")),
-            web_app={"url": GIFT_PANEL_URL})
-    else:
-        claim_button = InlineKeyboardButton(
-            btn_fancy(title_case("Claim Gift Code")),
-            callback_data="claim_gift_prompt")
+    # The public choice uses the same working preview panel that /test opens;
+    # a configured stable panel URL always takes precedence over the preview.
+    panel_url = GIFT_PANEL_URL or TEST_PAGE_URL
     return InlineKeyboardMarkup([
-        [claim_button],
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Claim on Website")),
+            web_app={"url": panel_url})],
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Claim in Bot")),
+            callback_data="claim_gift_manual")],
         [InlineKeyboardButton(
             btn_fancy(title_case("Get Gift Code")),
             url=GIFT_MODE_GET_CODE_URL)],
     ])
 
 
+def build_gift_claim_method_keyboard(back_callback: str) -> InlineKeyboardMarkup:
+    """Show website and manual claim options after a normal-menu Gift Code click."""
+    panel_url = GIFT_PANEL_URL or TEST_PAGE_URL
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Claim on Website")),
+            web_app={"url": panel_url})],
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Claim in Bot")),
+            callback_data="claim_gift_manual")],
+        [InlineKeyboardButton(
+            btn_fancy(title_case("Back")), callback_data=back_callback)],
+    ])
+
+
 def gift_mode_welcome_text(user_first_name: str = "") -> str:
     name = str(user_first_name or "").strip()
     greeting = f"{fancy('Welcome')}, <b>{html.escape(name)}</b>! 🎁" if name else "🎁"
-    claim_line = (
-        'Gift code hai to Claim Gift Code dabayein, website khulegi — wahan code daalke claim karein, balance turant add ho jayega.'
-        if GIFT_PANEL_URL else
-        'Gift code hai to Claim Gift Code dabakar code bhejein aur balance payein.')
+    claim_line = 'Gift code claim karne ke liye website ya normal bot—dono mein se ek option chunein.'
     return (
         f"{greeting}\n\n"
         f"<b>{fancy('Bot abhi Gift Code Mode mein hai!')}</b>\n\n"
@@ -8534,6 +8544,161 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                     InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")
                 ]]),
             )
+
+
+async def claim_gift_code_atomic(
+    user_id: int, code: str, reward: int, max_users: int,
+    initial_user_record: Optional[Dict[str, Any]] = None,
+) -> tuple[str, int]:
+    """Reserve one code slot and credit the wallet exactly once.
+
+    The user receipt and balance are one atomic update in referral_data. If a
+    Mongo reply is lost, the receipt lets a retry confirm the credit without
+    applying it twice. A code reservation left pending by a crash is resumable.
+    """
+    user_key = str(user_id)
+    code_path = f"data.{code}"
+    claimed_path = f"{code_path}.claimed_by"
+    status_path = f"{code_path}.claim_status.{user_key}"
+    receipt_path = f"data.users.{user_key}.gift_claims.{code}"
+    now_ms = time.time()
+    now_seconds = int(now_ms)
+
+    try:
+        if initial_user_record is None:
+            user_doc = await col_users.find_one(
+                {"_id": "referral_data"},
+                {f"data.users.{user_key}.gift_claims.{code}": 1,
+                 f"data.users.{user_key}.balance": 1},
+            )
+            user_data = user_doc.get("data", {}) if isinstance(user_doc, dict) else {}
+            user_record = user_data.get("users", {}).get(user_key, {}) if isinstance(user_data, dict) else {}
+        else:
+            user_record = initial_user_record
+        old_claims = user_record.get("gift_claims", {}) if isinstance(user_record, dict) else {}
+        old_receipt = old_claims.get(code) if isinstance(old_claims, dict) else None
+        if isinstance(old_receipt, dict) and old_receipt:
+            await col_gift_codes.update_one(
+                {"_id": "gift_codes", code_path: {"$exists": True}},
+                {"$set": {status_path: "credited"}},
+            )
+            balance = max(0, int(old_receipt.get("balance_after", user_record.get("balance", 0)) or 0))
+            return "claimed", balance
+
+        reserve_filter = {
+            "_id": "gift_codes",
+            code_path: {"$exists": True},
+            "$or": [
+                {f"{code_path}.expires_at": {"$exists": False}},
+                {f"{code_path}.expires_at": None},
+                {f"{code_path}.expires_at": {"$lte": 0}},
+                {f"{code_path}.expires_at": {"$gt": now_seconds}},
+            ],
+            "$expr": {"$let": {
+                "vars": {
+                    "claims": {"$ifNull": [f"${claimed_path}", []]},
+                    "claimStatus": {"$ifNull": [f"${status_path}", ""]},
+                },
+                "in": {"$or": [
+                    {"$and": [
+                        {"$eq": ["$$claimStatus", "pending"]},
+                        {"$in": [user_id, "$$claims"]},
+                    ]},
+                    {"$and": [
+                        {"$not": [{"$in": [user_id, "$$claims"]}]},
+                        {"$lt": [{"$size": "$$claims"}, max(1, int(max_users))]},
+                    ]},
+                ]},
+            }},
+        }
+        reserved = await col_gift_codes.find_one_and_update(
+            reserve_filter,
+            {"$addToSet": {claimed_path: user_id},
+             "$set": {status_path: "pending", f"{code_path}.claimed_at.{user_key}": now_seconds}},
+            return_document=ReturnDocument.AFTER,
+            projection={code_path: 1},
+        )
+        reserved_data = reserved.get("data", {}) if isinstance(reserved, dict) else {}
+        reserved_info = reserved_data.get(code) if isinstance(reserved_data, dict) else None
+        if not isinstance(reserved_info, dict):
+            current_doc = await col_gift_codes.find_one(
+                {"_id": "gift_codes"}, {code_path: 1})
+            current_data = current_doc.get("data", {}) if isinstance(current_doc, dict) else {}
+            current_info = current_data.get(code) if isinstance(current_data, dict) else None
+            if not isinstance(current_info, dict):
+                return "invalid_code", 0
+            try:
+                expires_at = float(current_info.get("expires_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                expires_at = 0
+            if expires_at and now_ms >= expires_at:
+                return "expired", 0
+            claimed = current_info.get("claimed_by", [])
+            status = current_info.get("claim_status", {}).get(user_key, "")
+            if user_id in claimed and status != "pending":
+                return "already_claimed", 0
+            return "limit_exceeded", 0
+
+        gift_codes_data[code] = reserved_info
+        user_path = f"data.users.{user_key}"
+        balance_path = f"{user_path}.balance"
+        gift_total_path = f"{user_path}.gift_balance_total"
+        current_balance = {"$convert": {
+            "input": {"$ifNull": [f"${balance_path}", 0]},
+            "to": "long", "onError": 0, "onNull": 0,
+        }}
+        current_gift_total = {"$convert": {
+            "input": {"$ifNull": [f"${gift_total_path}", 0]},
+            "to": "long", "onError": 0, "onNull": 0,
+        }}
+        credited_user = None
+        try:
+            credited = await col_users.find_one_and_update(
+                {"_id": "referral_data", user_path: {"$exists": True},
+                 receipt_path: {"$exists": False}},
+                [{"$set": {
+                    balance_path: {"$add": [current_balance, int(reward)]},
+                    gift_total_path: {"$add": [current_gift_total, int(reward)]},
+                    receipt_path: {
+                        "amount": int(reward),
+                        "balance_after": {"$add": [current_balance, int(reward)]},
+                        "claimed_at": now_seconds,
+                    },
+                }}],
+                return_document=ReturnDocument.AFTER,
+                projection={user_path: 1},
+            )
+            credited_data = credited.get("data", {}) if isinstance(credited, dict) else {}
+            credited_user = credited_data.get("users", {}).get(user_key) if isinstance(credited_data, dict) else None
+        except Exception as exc:
+            logger.warning("Gift wallet update response uncertain for %s (%s)", user_id, type(exc).__name__)
+
+        if not isinstance(credited_user, dict):
+            confirmed = await col_users.find_one(
+                {"_id": "referral_data"},
+                {user_path: 1},
+            )
+            confirmed_data = confirmed.get("data", {}) if isinstance(confirmed, dict) else {}
+            confirmed_user = confirmed_data.get("users", {}).get(user_key, {}) if isinstance(confirmed_data, dict) else {}
+            confirmed_claims = confirmed_user.get("gift_claims", {}) if isinstance(confirmed_user, dict) else {}
+            confirmed_receipt = confirmed_claims.get(code) if isinstance(confirmed_claims, dict) else None
+            if isinstance(confirmed_receipt, dict) and confirmed_receipt:
+                credited_user = confirmed_user
+            else:
+                return "save_failed", 0
+
+        await col_gift_codes.update_one(
+            {"_id": "gift_codes", code_path: {"$exists": True}},
+            {"$set": {status_path: "credited"}},
+        )
+        reserved_info.setdefault("claim_status", {})[user_key] = "credited"
+        user_claims = credited_user.get("gift_claims", {})
+        user_receipt = user_claims.get(code, {}) if isinstance(user_claims, dict) else {}
+        balance = max(0, int(user_receipt.get("balance_after", credited_user.get("balance", 0)) or 0))
+        return "claimed", balance
+    except Exception as exc:
+        logger.error("Gift code claim failed for user %s (%s)", user_id, type(exc).__name__)
+        return "save_failed", 0
 
 
 def gift_code_status(info: Dict[str, Any], now: Optional[float] = None) -> tuple[str, str]:
@@ -14199,8 +14364,42 @@ async def handle_incoming_text_or_file(
             return
 
         elif state == "waiting_claim_gift_code" and update.message.text:
+            code = update.message.text.strip().upper()
+            user_search_state[user_id] = None
+            if not re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
+                await update.message.reply_text(
+                    "❌ Gift code format sahi nahi hai. Code mein sirf letters, numbers, _ aur - use karein.")
+                return
+            # A saved receipt wins over later expiry or eligibility changes:
+            # retries must confirm the earlier credit, never reject or add it twice.
+            user_str = str(user_id)
+            try:
+                user_doc = await col_users.find_one(
+                    {"_id": "referral_data"},
+                    {f"data.users.{user_str}": 1},
+                )
+                user_data = user_doc.get("data", {}) if isinstance(user_doc, dict) else {}
+                initial_user_record = (
+                    user_data.get("users", {}).get(user_str, {})
+                    if isinstance(user_data, dict) else {})
+            except Exception as exc:
+                logger.warning("Gift claim receipt lookup failed for %s (%s)", user_id, type(exc).__name__)
+                await update.message.reply_text(
+                    "⚠️ Gift code service abhi busy hai. Thodi der baad wahi code dobara bhejein.")
+                return
+            old_claims = initial_user_record.get("gift_claims", {}) if isinstance(initial_user_record, dict) else {}
+            old_receipt = old_claims.get(code) if isinstance(old_claims, dict) else None
+            if isinstance(old_receipt, dict) and old_receipt:
+                amount = max(0, int(old_receipt.get("amount", 0) or 0))
+                balance_after = max(0, int(old_receipt.get(
+                    "balance_after", initial_user_record.get("balance", 0)) or 0))
+                referral_data.setdefault("users", {}).setdefault(user_str, {})["balance"] = balance_after
+                await update.message.reply_text(
+                    f"🎁 <b>Success! Gift code pehle hi claim ho chuka hai. +{amount} balance confirm hai.</b>\n"
+                    f"💰 Current balance: <b>{balance_after}</b>", parse_mode="HTML")
+                return
+
             if not is_user_verified(user_id):
-                user_search_state[user_id] = None
                 if is_verification_failed(user_id):
                     await update.message.reply_text(
                         '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
@@ -14212,14 +14411,30 @@ async def handle_incoming_text_or_file(
                     await update.message.reply_text(
                         pending_text, parse_mode="HTML", reply_markup=pending_markup)
                 return
-            code = update.message.text.strip().upper()
-            user_search_state[user_id] = None
 
-            if code not in gift_codes_data:
+            try:
+                current_code_doc = await col_gift_codes.find_one(
+                    {"_id": "gift_codes"}, {f"data.{code}": 1})
+                current_code_data = (
+                    current_code_doc.get("data", {})
+                    if isinstance(current_code_doc, dict) else {})
+                current_code = (
+                    current_code_data.get(code)
+                    if isinstance(current_code_data, dict) else None)
+            except Exception as exc:
+                logger.warning("Gift code lookup failed for %s (%s)", code, type(exc).__name__)
+                await update.message.reply_text(
+                    "⚠️ Gift code service abhi busy hai. Thodi der baad wahi code dobara bhejein.")
+                return
+
+            if not isinstance(current_code, dict):
                 await update.message.reply_text("❌ Invalid gift code! Kripya sahi code daalein.", parse_mode="Markdown")
                 return
 
-            g_info = gift_codes_data[code]
+            # Do not validate or mutate a stale process-wide snapshot: the
+            # panel and bot share this document and can claim concurrently.
+            g_info = current_code
+            gift_codes_data[code] = g_info
             try:
                 expires_at = float(g_info.get("expires_at", 0) or 0)
             except (TypeError, ValueError, OverflowError):
@@ -14258,58 +14473,28 @@ async def handle_incoming_text_or_file(
                 await update.message.reply_text(rejection_reason or "❌ Yeh gift code aapke criteria se match nahi karta.")
                 return
 
-            claimed_list = g_info.get("claimed_by", [])
-
-            if user_id in claimed_list:
-                await update.message.reply_text("⚠️ Aap yeh gift code pehle hi claim kar chuke hain!", parse_mode="Markdown")
-                return
-
-            if len(claimed_list) >= g_info.get("max_users", 1):
-                await update.message.reply_text("❌ Yeh gift code expire ho chuka hai (Limit exceeded)!", parse_mode="Markdown")
-                return
-
             reward_bal = int(g_info.get("balance", g_info.get("points", 10)) or 0)
             if reward_bal <= 0:
                 await update.message.reply_text("❌ Is gift code ka reward invalid hai.")
                 return
-            user_str = str(user_id)
-            balance_path = f"$data.users.{user_str}.balance"
-            gift_total_path = f"$data.users.{user_str}.gift_balance_total"
-            current_balance = {"$convert": {
-                "input": {"$ifNull": [balance_path, 0]},
-                "to": "long", "onError": 0, "onNull": 0,
-            }}
-            current_gift_total = {"$convert": {
-                "input": {"$ifNull": [gift_total_path, 0]},
-                "to": "long", "onError": 0, "onNull": 0,
-            }}
-            async with json_lock:
-                # Update only this user's wallet; never write a stale full
-                # referral document over a concurrent payment credit.
-                wallet_result = await col_users.update_one(
-                    {"_id": "referral_data",
-                     f"data.users.{user_str}": {"$exists": True}},
-                    [{"$set": {
-                        f"data.users.{user_str}.balance": {
-                            "$add": [current_balance, reward_bal]},
-                        f"data.users.{user_str}.gift_balance_total": {
-                            "$add": [current_gift_total, reward_bal]},
-                    }}],
-                )
-                if (getattr(wallet_result, "acknowledged", True) is False
-                        or getattr(wallet_result, "matched_count", 0) <= 0):
-                    await update.message.reply_text("❌ Wallet update nahi ho saka. Gift code claim nahi hua.")
-                    return
-                g_info.setdefault("claimed_by", []).append(user_id)
-                g_info.setdefault("claimed_at", {})[str(user_id)] = time.time()
-                if not await db_save_doc(col_gift_codes, "gift_codes", gift_codes_data):
-                    logger.error("Gift code marker save failed after wallet credit for %s", user_id)
-                latest_user_doc = await col_users.find_one(
-                    {"_id": "referral_data"}, {f"data.users.{user_str}": 1})
-                latest_user = ((latest_user_doc.get("data", {}).get("users", {})
-                                if isinstance(latest_user_doc, dict) else {}).get(user_str, {}))
-                if isinstance(latest_user, dict):
-                    referral_data.setdefault("users", {})[user_str] = latest_user
+            try:
+                max_users = max(1, int(g_info.get("max_users", 1) or 1))
+            except (TypeError, ValueError, OverflowError):
+                max_users = 1
+            claim_status, balance_after = await claim_gift_code_atomic(
+                user_id, code, reward_bal, max_users, initial_user_record)
+            if claim_status != "claimed":
+                message = {
+                    "already_claimed": "⚠️ Aap yeh gift code pehle hi claim kar chuke hain!",
+                    "limit_exceeded": "❌ Is gift code ki claim limit poori ho chuki hai.",
+                    "expired": "❌ Yeh gift code expire ho chuka hai.",
+                    "invalid_code": "❌ Gift code ab available nahi hai.",
+                    "save_failed": "⚠️ Claim abhi confirm nahi ho saka. Aap wahi code dobara bhejein; repeat claim safe rahega.",
+                }.get(claim_status, "⚠️ Claim abhi complete nahi hua. Wahi code dobara bhejein.")
+                await update.message.reply_text(message)
+                return
+            cached_user = referral_data.setdefault("users", {}).setdefault(user_str, {})
+            cached_user["balance"] = balance_after
             expiry_text = (f"Code expiry: {gift_code_time_label(expires_at)}"
                            if expires_at else "This gift code has no expiry limit.")
             success_txt = f"Success! Gift code claimed successfully. You got +{reward_bal} balance! 🎉"
@@ -15268,16 +15453,30 @@ async def handle_incoming_text_or_file(
                         return
                     created_at = time.time()
                     expires_at = created_at + duration_minutes * 60
-                    gift_codes_data[code] = {
+                    new_gift_code = {
                         "balance": int(pending["balance"]), "max_users": int(pending["max_users"]),
                         "claimed_by": [], "claimed_at": {}, "audience": str(pending.get("audience", "all")),
                         "duration_minutes": duration_minutes, "created_at": created_at, "expires_at": expires_at}
-                    async with json_lock:
-                        saved = await db_save_doc(col_gift_codes, "gift_codes", gift_codes_data)
-                    if not saved:
-                        gift_codes_data.pop(code, None)
-                        await update.message.reply_text("❌ Gift code save nahi hua; dobara try karein.")
+                    try:
+                        await col_gift_codes.update_one(
+                            {"_id": "gift_codes"},
+                            {"$setOnInsert": {"data": {}}},
+                            upsert=True,
+                        )
+                        saved = await col_gift_codes.update_one(
+                            {"_id": "gift_codes", f"data.{code}": {"$exists": False}},
+                            {"$set": {f"data.{code}": new_gift_code}},
+                        )
+                    except Exception as exc:
+                        logger.error("Gift code create failed for %s (%s)", code, type(exc).__name__)
+                        await update.message.reply_text("❌ Gift code save nahi hua; thodi der baad dobara try karein.")
                         return
+                    if getattr(saved, "acknowledged", True) is False or getattr(saved, "matched_count", 0) <= 0:
+                        await update.message.reply_text("❌ Yeh gift code pehle se exist karta hai.")
+                        return
+                    # Keep only the new code in memory; never rewrite the
+                    # growing shared gift_codes document from this worker.
+                    gift_codes_data[code] = new_gift_code
                     await update.message.reply_text(
                         f"✅ <b>Gift Code Generated</b>\n\n🔑 Code: <code>{html.escape(code)}</code>\n"
                         f"💰 Amount: <b>+{int(pending['balance'])}</b> balance\n"
@@ -20678,7 +20877,7 @@ async def button_handler(
             pass
         return
 
-    if is_gift_mode_active() and not is_admin(user_id) and data not in {"claim_gift_prompt", "check_join_status"}:
+    if is_gift_mode_active() and not is_admin(user_id) and data not in {"claim_gift_prompt", "claim_gift_manual", "check_join_status"}:
         try:
             await safe_query_answer(query, gift_mode_blocked_text(), show_alert=True)
             await safe_edit_message_html(
@@ -22250,7 +22449,17 @@ async def button_handler(
             build_gift_mode_keyboard(), parse_mode="HTML")
         return
 
-    elif data == "claim_gift_prompt":
+    elif data in {"claim_gift_prompt", "claim_gift_manual"}:
+        manual_claim_selected = data == "claim_gift_manual"
+        if not manual_claim_selected:
+            back_callback = "gift_mode_home" if is_gift_mode_active() else "main_menu"
+            await safe_edit_message_html(
+                query,
+                "🎁 <b>Gift Code Claim</b>\n\nChoose kaise claim karna hai:",
+                build_gift_claim_method_keyboard(back_callback),
+                parse_mode="HTML",
+            )
+            return
         if not is_user_verified(user_id):
             if is_verification_failed(user_id):
                 await safe_edit_message_html(

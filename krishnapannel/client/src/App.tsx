@@ -206,8 +206,8 @@ export default function App() {
     setOutcome(null);
     try {
       // 12s timeout + ek auto-retry: spinner kabhi atakega nahi.
-      // Retry safe hai — server ek user ko ek code ek hi baar credit
-      // karta hai, dobara claim pe "pehle hi claim" aayega.
+      // Retry receipt se resolve hota hai: committed claim par success
+      // replay hota hai, aur balance dobara credit nahi hota.
       const claimOnce = async () => {
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 12_000);

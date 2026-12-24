@@ -42,7 +42,9 @@ export interface GiftClaimResult {
 }
 
 export function normalizeGiftCode(value: unknown): string {
-  return typeof value === 'string' ? value.trim().toUpperCase().slice(0, 64) : '';
+  if (typeof value !== 'string') return '';
+  const code = value.trim().toUpperCase();
+  return /^[A-Z0-9_-]{3,64}$/.test(code) ? code : '';
 }
 
 function numeric(value: unknown): number {
@@ -155,19 +157,19 @@ async function cachedSettings(db: Db, nowMs: number) {
  * the bot's own documents with small atomic updates, so the bot and
  * the panel always share one truth:
  *
- *  1. ONE targeted read: only this user's record + payment ledger
+ *  1. Targeted reads: only this user's record + payment ledger
  *     (projection) and only this code's subdocument. No full-document
  *     downloads. The code subdocument is cached for 15s; claimed_by
- *     from the cache is used only as a fast-path hint — the atomic
- *     reservation is still the real guard.
+ *     from the cache is used only as a hint — atomic reservation is
+ *     still the real guard.
  *  2. Reserve with ONE guarded atomic update on the `gift_codes`
  *     document: the user must not already be in `claimed_by`
  *     (numeric Telegram id, same as the bot) and the array size must
  *     be below `max_users`. `$addToSet` is atomic, so simultaneous
  *     claims can never both pass.
- *  3. Credit the wallet with a pipeline update (balance and
- *     gift_balance_total), exactly like the bot. If the credit
- *     fails, the reservation is pulled back so the user can retry.
+ *  3. Credit the wallet and write a per-code receipt in one pipeline
+ *     update. A pending reservation is resumed safely after interruptions;
+ *     ambiguous outcomes are never reported as success or double-credited.
  *
  * Audience codes ('all' is the common case) skip the deposit scan
  * entirely. Deposit/invite audiences read the deposit document but
@@ -187,6 +189,9 @@ export async function claimGiftCode(
   const giftCodes = db.collection<BotDocument>('gift_codes');
   const codePath = `data.${code}`;
   const claimedPath = `${codePath}.claimed_by`;
+  const statusPath = `${codePath}.claim_status.${userId}`;
+  const receiptPath = `data.users.${userId}.gift_claims.${code}`;
+  const userPath = `data.users.${userId}`;
 
   // --- one targeted read: this user + ledger, this code only ---
   const cached = codeCache.get(code);
@@ -211,6 +216,20 @@ export async function claimGiftCode(
     extra: Partial<GiftClaimResult> = {},
   ): GiftClaimResult => ({ status, balance: currentBalance, amount: 0, expiresAt: 0, ...extra });
 
+  // A committed receipt is authoritative. If the prior HTTP response was
+  // lost, replay success without crediting the wallet a second time.
+  const oldClaims = isRecord(record.gift_claims) ? record.gift_claims : {};
+  const oldReceipt = oldClaims[code];
+  if (isRecord(oldReceipt)) {
+    const receiptAmount = Math.max(0, Math.trunc(numeric(oldReceipt.amount)));
+    const receiptBalance = numericBalance(oldReceipt.balance_after);
+    await giftCodes.updateOne(
+      { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
+      { $set: { [statusPath]: 'credited' } },
+    ).catch(() => undefined);
+    return { status: 'claimed', balance: receiptBalance, amount: receiptAmount, expiresAt: 0 };
+  }
+
   // --- gift code info (cache or fresh targeted read) ---
   let info: GiftInfo;
   if (cached && nowMs - cached.at < CODE_CACHE_MS) {
@@ -228,13 +247,10 @@ export async function claimGiftCode(
   const reward = Math.trunc(numeric(info.balance ?? info.points ?? 0));
   if (reward <= 0) return fail('invalid_reward', { expiresAt });
 
-  // Fast paths from claimed_by (hint only — atomic guard decides races).
-  const claimedBy = Array.isArray(info.claimed_by) ? info.claimed_by : [];
-  if (claimedBy.some((entry) => String(entry) === userId)) {
-    return fail('already_claimed', { expiresAt });
-  }
+  // claimed_by can contain a reservation from a process that stopped between
+  // reserving a slot and crediting the wallet. Do not call that success or
+  // reject it permanently; the guarded update below resumes pending claims.
   const maxUsers = Math.max(1, Math.trunc(numeric(info.max_users ?? 1)));
-  if (claimedBy.length >= maxUsers) return fail('limit_exceeded', { expiresAt });
 
   // --- device verification gate (same rule as the bot, cached settings) ---
   const { adminIds, exemptIds } = await cachedSettings(db, nowMs);
@@ -296,25 +312,71 @@ export async function claimGiftCode(
   const reserveFilter = {
     _id: GIFT_DOC_ID,
     [codePath]: { $exists: true },
-    [`${codePath}.expires_at`]: { $gt: nowSeconds },
+    $or: [
+      { [`${codePath}.expires_at`]: { $exists: false } },
+      { [`${codePath}.expires_at`]: null },
+      { [`${codePath}.expires_at`]: { $lte: 0 } },
+      { [`${codePath}.expires_at`]: { $gt: nowSeconds } },
+    ],
     $expr: {
-      $and: [
-        { $not: [{ $in: [{ $literal: numericUserId }, { $ifNull: [`$${claimedPath}`, []] }] }] },
-        { $lt: [{ $size: { $ifNull: [`$${claimedPath}`, []] } }, maxUsers] },
-      ],
+      $let: {
+        vars: {
+          claims: { $ifNull: [`$${claimedPath}`, []] },
+          claimStatus: { $ifNull: [`$${statusPath}`, ''] },
+        },
+        in: {
+          $or: [
+            { $and: [
+              { $eq: ['$$claimStatus', 'pending'] },
+              { $in: [{ $literal: numericUserId }, '$$claims'] },
+            ] },
+            { $and: [
+              { $not: [{ $in: [{ $literal: numericUserId }, '$$claims'] }] },
+              { $lt: [{ $size: '$$claims' }, maxUsers] },
+            ] },
+          ],
+        },
+      },
     },
   };
   const reserved = await giftCodes.findOneAndUpdate(
     reserveFilter,
     {
       $addToSet: { [claimedPath]: numericUserId },
-      $set: { [`${codePath}.claimed_at.${userId}`]: nowSeconds },
+      $set: {
+        [`${codePath}.claimed_at.${userId}`]: nowSeconds,
+        [statusPath]: 'pending',
+      },
     },
     { returnDocument: 'after', projection: { [codePath]: 1 } },
   );
   const reservedInfo = isRecord((reserved as BotDocument | null)?.data)
     ? ((reserved as BotDocument).data as GiftInfo)[code] : undefined;
   if (!isRecord(reservedInfo)) {
+    // Another request for this same Telegram user may have completed between
+    // our initial read and reservation. Confirm its receipt before returning
+    // "already claimed", so concurrent retries still receive success.
+    const completed = await users.findOne(
+      { _id: USERS_DOC_ID },
+      { projection: { [userPath]: 1 } },
+    ).catch(() => null);
+    const completedUser = ((completed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
+      ?.[userId];
+    const completedReceipt = isRecord(completedUser)
+      && isRecord(completedUser.gift_claims)
+      ? completedUser.gift_claims[code] : undefined;
+    if (isRecord(completedReceipt)) {
+      await giftCodes.updateOne(
+        { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
+        { $set: { [statusPath]: 'credited' } },
+      ).catch(() => undefined);
+      return {
+        status: 'claimed',
+        balance: numericBalance(completedReceipt.balance_after),
+        amount: Math.max(0, Math.trunc(numeric(completedReceipt.amount))),
+        expiresAt,
+      };
+    }
     // Guard failed: re-read this code only to explain
     // (already claimed / limit / expired / deleted).
     const fresh = await giftCodes.findOne(
@@ -330,7 +392,10 @@ export async function claimGiftCode(
     const freshExpires = numeric(freshInfo.expires_at);
     if (freshExpires && nowSeconds >= freshExpires) return fail('expired', { expiresAt: freshExpires });
     const freshClaimed = Array.isArray(freshInfo.claimed_by) ? freshInfo.claimed_by : [];
-    if (freshClaimed.some((entry) => String(entry) === userId)) {
+    const freshStatus = isRecord(freshInfo.claim_status)
+      ? String(freshInfo.claim_status[userId] ?? '') : '';
+    if (freshClaimed.some((entry) => String(entry) === userId)
+        && freshStatus !== 'pending') {
       return fail('already_claimed', { expiresAt: freshExpires });
     }
     return fail('limit_exceeded', { expiresAt: freshExpires });
@@ -339,7 +404,6 @@ export async function claimGiftCode(
   codeCache.set(code, { info: reservedInfo, at: nowMs });
 
   // --- credit the wallet (pipeline update, never a full-doc rewrite) ---
-  const userPath = `data.users.${userId}`;
   const balanceField = `${userPath}.balance`;
   const giftTotalField = `${userPath}.gift_balance_total`;
   const current = {
@@ -349,13 +413,23 @@ export async function claimGiftCode(
     $convert: { input: { $ifNull: [`$${giftTotalField}`, 0] }, to: 'long', onError: 0, onNull: 0 },
   };
   let creditedRecord: Record<string, unknown> | null = null;
+  const receiptAt = nowSeconds;
   try {
     const credited = await users.findOneAndUpdate(
-      { _id: USERS_DOC_ID, [userPath]: { $exists: true } },
+      {
+        _id: USERS_DOC_ID,
+        [userPath]: { $exists: true },
+        [receiptPath]: { $exists: false },
+      },
       [{
         $set: {
           [balanceField]: { $add: [current, reward] },
           [giftTotalField]: { $add: [currentGift, reward] },
+          [receiptPath]: {
+            amount: reward,
+            balance_after: { $add: [current, reward] },
+            claimed_at: receiptAt,
+          },
         },
       }],
       { returnDocument: 'after', projection: { [`data.users.${userId}`]: 1 } },
@@ -365,21 +439,51 @@ export async function claimGiftCode(
     const candidate = creditedUser?.[userId];
     creditedRecord = isRecord(candidate) ? candidate : null;
   } catch {
-    creditedRecord = null;
+    // Mongo may commit and then lose the reply. Confirm the per-user receipt
+    // before deciding whether the credit failed.
+    try {
+      const confirmed = await users.findOne(
+        { _id: USERS_DOC_ID },
+        { projection: { [userPath]: 1 } },
+      );
+      const confirmedUser = ((confirmed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
+        ?.[userId];
+      if (isRecord(confirmedUser) && isRecord((confirmedUser.gift_claims as GiftInfo | undefined)?.[code])) {
+        creditedRecord = confirmedUser;
+      }
+    } catch {
+      creditedRecord = null;
+    }
   }
   if (!creditedRecord) {
-    // Wallet credit failed after reserving: release the reservation
-    // so the user can retry, then report a save failure.
-    await giftCodes.updateOne(
-      { _id: GIFT_DOC_ID },
-      {
-        $pull: { [claimedPath]: numericUserId },
-        $unset: { [`${codePath}.claimed_at.${userId}`]: '' },
-      } as never,
-    ).catch(() => undefined);
-    codeCache.delete(code);
+    const confirmed = await users.findOne(
+      { _id: USERS_DOC_ID },
+      { projection: { [userPath]: 1 } },
+    ).catch(() => null);
+    const confirmedUser = ((confirmed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
+      ?.[userId];
+    if (isRecord(confirmedUser) && isRecord((confirmedUser.gift_claims as GiftInfo | undefined)?.[code])) {
+      creditedRecord = confirmedUser;
+    }
+  }
+  if (!creditedRecord) {
+    // Keep the reservation marked pending. A retry can resume safely; never
+    // release an ambiguous reservation and risk crediting twice.
     return fail('save_failed', { expiresAt });
   }
 
-  return { status: 'claimed', balance: numericBalance(creditedRecord.balance), amount: reward, expiresAt };
+  await giftCodes.updateOne(
+    { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
+    { $set: { [statusPath]: 'credited' } },
+  ).catch(() => undefined);
+  const finalInfo = { ...reservedInfo, claim_status: {
+    ...(isRecord(reservedInfo.claim_status) ? reservedInfo.claim_status : {}),
+    [userId]: 'credited',
+  } };
+  codeCache.set(code, { info: finalInfo, at: nowMs });
+  const receipt = ((creditedRecord.gift_claims as GiftInfo | undefined)?.[code]);
+  const resultAmount = isRecord(receipt) ? Math.max(0, Math.trunc(numeric(receipt.amount))) : reward;
+  const resultBalance = isRecord(receipt)
+    ? numericBalance(receipt.balance_after) : numericBalance(creditedRecord.balance);
+  return { status: 'claimed', balance: resultBalance, amount: resultAmount, expiresAt };
 }

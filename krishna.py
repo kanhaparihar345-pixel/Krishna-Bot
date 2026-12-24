@@ -820,12 +820,22 @@ async def normalize_negative_user_balances() -> int:
     return normalized
 
 async def ensure_performance_indexes() -> None:
-    """Ensure indexes for the hot user-number lookup without blocking startup."""
-    try:
-        await col_user_otp_number_usage.create_index(
-            "user_id", name="user_id_lookup")
-    except Exception as exc:
-        logger.warning("Performance index setup skipped (%s)", type(exc).__name__)
+    """Ensure indexes for hot OTP lookup/update paths without blocking startup."""
+    index_specs = (
+        (col_user_otp_number_usage, "user_id", "user_id_lookup"),
+        (col_pending_otp_reveals,
+         [("user_id", 1), ("session_key", 1), ("status", 1)],
+         "otp_reveal_user_session_status"),
+        (col_pending_otp_reveals,
+         [("user_id", 1), ("usage_id", 1), ("status", 1)],
+         "otp_reveal_user_usage_status"),
+    )
+    for collection, keys, name in index_specs:
+        try:
+            await collection.create_index(keys, name=name)
+        except Exception as exc:
+            logger.warning("Performance index %s setup skipped (%s)",
+                           name, type(exc).__name__)
 
 
 async def get_user_pinned_apps(user_id: int) -> List[str]:
@@ -20759,34 +20769,70 @@ async def button_handler(
         session_rows = await col_pending_otp_reveals.find(
             {"user_id": int(user_id), "session_key": session_key,
              "status": {"$in": ["pending", "revealed"]}},
+            {"_id": 1, "usage_id": 1, "message_id": 1, "full_text": 1},
         ).to_list(length=None)
-        for session_row in session_rows:
-            row_token = str(session_row.get("_id") or "")
-            await col_pending_otp_reveals.update_one(
-                {"_id": row_token, "user_id": int(user_id), "status": "pending"},
-                {"$set": {"status": "revealed", "revealed_at": time.time()}})
-            usage_id = session_row.get("usage_id")
-            if usage_id:
-                await col_user_otp_number_usage.update_one(
-                    {"_id": str(usage_id)},
-                    {"$set": {"otp_unmasked": True, "otp_unmasked_at": time.time()}})
-            message_id = session_row.get("message_id")
-            if message_id and row_token != token:
-                try:
-                    await context.bot.edit_message_text(
-                        chat_id=int(user_id), message_id=int(message_id),
-                        text=session_row.get("full_text", ""), parse_mode="HTML")
-                except BadRequest as exc:
-                    if "message is not modified" not in str(exc).casefold():
-                        logger.warning("Could not auto-unmask OTP message %s (%s)", message_id, type(exc).__name__)
-                except Exception as exc:
-                    logger.warning("Could not auto-unmask OTP message %s (%s)", message_id, type(exc).__name__)
+        revealed_at = time.time()
+        await col_pending_otp_reveals.update_many(
+            {"user_id": int(user_id), "session_key": session_key, "status": "pending"},
+            {"$set": {"status": "revealed", "revealed_at": revealed_at}},
+        )
+        usage_ids = list({
+            str(row.get("usage_id")) for row in session_rows if row.get("usage_id")
+        })
+        if usage_ids:
+            await col_user_otp_number_usage.update_many(
+                {"_id": {"$in": usage_ids}},
+                {"$set": {"otp_unmasked": True, "otp_unmasked_at": revealed_at}},
+            )
+
+        other_messages = [
+            row for row in session_rows
+            if str(row.get("_id") or "") != token and row.get("message_id")
+        ]
+
+        async def auto_unmask_older_messages() -> None:
+            semaphore = asyncio.Semaphore(3)
+
+            async def edit_one(session_row: Dict[str, Any]) -> None:
+                message_id = session_row.get("message_id")
+                async with semaphore:
+                    try:
+                        await context.bot.edit_message_text(
+                            chat_id=int(user_id), message_id=int(message_id),
+                            text=session_row.get("full_text", ""), parse_mode="HTML")
+                    except BadRequest as exc:
+                        if "message is not modified" not in str(exc).casefold():
+                            logger.warning("Could not auto-unmask OTP message %s (%s)",
+                                           message_id, type(exc).__name__)
+                    except RetryAfter as exc:
+                        retry_after = exc.retry_after
+                        if isinstance(retry_after, timedelta):
+                            retry_after = retry_after.total_seconds()
+                        await asyncio.sleep(min(30.0, max(0.2, float(retry_after))))
+                        try:
+                            await context.bot.edit_message_text(
+                                chat_id=int(user_id), message_id=int(message_id),
+                                text=session_row.get("full_text", ""), parse_mode="HTML")
+                        except Exception as retry_exc:
+                            logger.warning("Could not retry auto-unmask for message %s (%s)",
+                                           message_id, type(retry_exc).__name__)
+                    except Exception as exc:
+                        logger.warning("Could not auto-unmask OTP message %s (%s)",
+                                       message_id, type(exc).__name__)
+
+            await asyncio.gather(*(edit_one(row) for row in other_messages))
+
         try:
             await query.edit_message_text(
                 text=pending.get("full_text", ""), parse_mode="HTML")
         except BadRequest as exc:
             if "message is not modified" not in str(exc).casefold():
                 raise
+        if other_messages:
+            create_background_task(
+                context, auto_unmask_older_messages(),
+                name=f"unmask-session-messages-{str(user_id)}",
+            )
         schedule_user_dashboard_refresh(context, user_id)
         await safe_query_answer(query, "OTP unmasked ho gaya.")
         return

@@ -18100,14 +18100,11 @@ def _payment_analytics_message(
                 autopay_counts[account_id] += 1
         total_amount = manual_amount + autopay_amount
         total_count = manual_count + autopay_count
-    report_icon = payment_premium_emoji("stats")
-    report_title = "Today's Statistics" if selected_day is None else "Selected Day Statistics"
-    collection_title = "Today Collection" if selected_day is None else "Day Collection"
     return (
-        f"{report_icon} <b>{fancy(report_title)}</b> · IST\n"
+        f'{payment_premium_emoji("stats")} <b>{fancy("Today's Statistics" if selected_day is None else "Selected Day Statistics")}</b> · IST\n'
         f"🗓 {fancy('Date')}: <b>{report_day.strftime('%d-%m-%Y')}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"💳 <b>{fancy(collection_title)}</b>\n"
+        f"💳 <b>{fancy('Today Collection' if selected_day is None else 'Day Collection')}</b>\n"
         f"🧾 {fancy('Manual')}: <code>₹{manual_amount:,} · "
         f"{manual_count} payments</code>\n"
         f"⚡ {fancy('AutoPay')}: <code>₹{autopay_amount:,} · "

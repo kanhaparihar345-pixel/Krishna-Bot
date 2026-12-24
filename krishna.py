@@ -162,6 +162,12 @@ def _bounded_env_float(name: str, default: float, minimum: float, maximum: float
 MONGO_MAX_POOL_SIZE = _bounded_env_int("MONGO_MAX_POOL_SIZE", 48, 16, 192)
 MONGO_MIN_POOL_SIZE = _bounded_env_int(
     "MONGO_MIN_POOL_SIZE", 4, 0, min(48, MONGO_MAX_POOL_SIZE))
+# Give Atlas primary elections and large-but-valid state reads enough time;
+# these are client wait limits and do not change persisted MongoDB data.
+MONGO_SERVER_SELECTION_TIMEOUT_MS = _bounded_env_int(
+    "MONGO_SERVER_SELECTION_TIMEOUT_MS", 30000, 5000, 120000)
+MONGO_SOCKET_TIMEOUT_MS = _bounded_env_int(
+    "MONGO_SOCKET_TIMEOUT_MS", 120000, 30000, 600000)
 TELEGRAM_BOOTSTRAP_RETRIES = _bounded_env_int(
     "TELEGRAM_BOOTSTRAP_RETRIES", 3, 1, 10)
 TELEGRAM_HTTP_POOL_SIZE = _bounded_env_int(
@@ -181,9 +187,9 @@ mongo_client = AsyncIOMotorClient(
     maxPoolSize=MONGO_MAX_POOL_SIZE,
     minPoolSize=MONGO_MIN_POOL_SIZE,
     maxIdleTimeMS=50000,
-    serverSelectionTimeoutMS=5000,
+    serverSelectionTimeoutMS=MONGO_SERVER_SELECTION_TIMEOUT_MS,
     waitQueueTimeoutMS=12000,
-    socketTimeoutMS=30000,
+    socketTimeoutMS=MONGO_SOCKET_TIMEOUT_MS,
 )
 db = mongo_client["krishna_otp_bot"]
 
@@ -202,9 +208,9 @@ def replace_closed_mongo_client() -> None:
         maxPoolSize=MONGO_MAX_POOL_SIZE,
         minPoolSize=MONGO_MIN_POOL_SIZE,
         maxIdleTimeMS=50000,
-        serverSelectionTimeoutMS=5000,
+        serverSelectionTimeoutMS=MONGO_SERVER_SELECTION_TIMEOUT_MS,
         waitQueueTimeoutMS=12000,
-        socketTimeoutMS=30000,
+        socketTimeoutMS=MONGO_SOCKET_TIMEOUT_MS,
     )
     db = mongo_client["krishna_otp_bot"]
     for name in tuple(globals()):
@@ -731,14 +737,32 @@ dashboard_refresh_pending_users: set[int] = set()
 # ----------------- MongoDB Persistence Helpers -----------------
 
 
-async def db_load_doc(collection, doc_id: str, default_val: Any) -> Any:
+async def db_load_doc(
+    collection, doc_id: str, default_val: Any, *, raise_on_error: bool = True
+) -> Any:
+    """Load a state document without confusing a database outage with absence.
+
+    A confirmed missing document may use ``default_val``. Read failures raise
+    by default so read-modify-write callers cannot persist fallback state over
+    data that was merely unavailable. Explicit ``raise_on_error=False`` is
+    reserved for callers that are strictly read-only and intentionally accept
+    an in-memory fallback.
+    """
     try:
         doc = await collection.find_one({"_id": doc_id})
         if doc and "data" in doc:
             return doc["data"]
     except Exception as e:
         log_error_metric(f"DB Load Error [{doc_id}]: {e}")
+        if raise_on_error:
+            raise
     return default_val
+
+
+async def db_load_doc_strict(collection, doc_id: str, default_val: Any) -> Any:
+    """Startup variant: use defaults only for confirmed missing documents."""
+    return await db_load_doc(
+        collection, doc_id, default_val, raise_on_error=True)
 
 
 async def db_load_required_user_state() -> Any:
@@ -2212,32 +2236,32 @@ async def load_all_from_mongodb():
      blocked_senders, blocked_sms_keywords, ignored_sms_keywords, number_extraction_keywords,
      blocked_firebase_urls, saved_blocked_phone_numbers, saved_blocked_user_ids, saved_pool,
      saved_scan_state) = await asyncio.gather(
-        db_load_doc(col_servers, "servers_config", {"Server 1": []}),
-        db_load_doc(col_settings, "admin_users", [OWNER_ID]),
-        db_load_doc(col_settings, "premium_users", []),
+        db_load_doc_strict(col_servers, "servers_config", {"Server 1": []}),
+        db_load_doc_strict(col_settings, "admin_users", [OWNER_ID]),
+        db_load_doc_strict(col_settings, "premium_users", []),
         db_load_required_user_state(),
-        db_load_doc(col_settings, "bot_settings", {"otp_cost": 3, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "fast_deposit_enabled": True, "slow_deposit_enabled": True, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
-        db_load_doc(col_channels, "required_channels", []),
-        db_load_doc(col_groups, "required_groups", []),
-        db_load_doc(col_join_requests, "join_requests", {}),
-        db_load_doc(col_gift_codes, "gift_codes", {}),
-        db_load_doc(col_blocked_sms, "blocked_sms", []),
-        db_load_doc(col_support, "support_tickets", {}),
-        db_load_doc(col_upi, "upi_settings", {"upi_id": "merchant@upi", "manual_upi_id": "merchant@upi", "name": "Krishna Store"}),
-        db_load_doc(col_deposits, "deposit_requests", {}),
-        db_load_doc(col_custom_apps, "custom_apps", {}),
-        db_load_doc(col_app_requests, "app_requests", {}),
-        db_load_doc(col_otps_count, "otps_count", {}),
-        db_load_doc(col_custom_apps, "official_pinned_apps", []),
-        db_load_doc(col_blocked_senders, "blocked_senders", []),
-        db_load_doc(col_blocked_keywords, "blocked_sms_keywords", []),
-        db_load_doc(col_ignored_sms_keywords, "ignored_sms_keywords", []),
-        db_load_doc(col_settings, "number_extraction_keywords", list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)),
-        db_load_doc(col_settings, "blocked_firebase_urls", []),
-        db_load_doc(col_settings, "blocked_phone_numbers", []),
-        db_load_doc(col_settings, "blocked_user_ids", []),
-        db_load_doc(col_servers, "cached_device_pool", None),
-        db_load_doc(col_servers, FIREBASE_SCAN_STATE_DOC_ID, {}),
+        db_load_doc_strict(col_settings, "bot_settings", {"otp_cost": 3, "search_cost": 1, "free_mode": False, "maintenance_mode": False, "fast_deposit_enabled": True, "slow_deposit_enabled": True, "old_users_skip_enabled": False, "old_users_skip_user_ids": [], "verification_exempt_user_ids": [], "ref_bonus_balance": 10, "ref_bonus_time_hours": 1, "daily_referral_limit": 0, "time_topup_package_hours": 24, "time_topup_package_price": 100, "leaderboard_rewards": {"weekly": [0, 0, 0], "monthly": [0, 0, 0]}, "leaderboard_started_at": None, "minimum_deposit_amount": 50, "deposit_preset_amounts": [50, 100, 500]}),
+        db_load_doc_strict(col_channels, "required_channels", []),
+        db_load_doc_strict(col_groups, "required_groups", []),
+        db_load_doc_strict(col_join_requests, "join_requests", {}),
+        db_load_doc_strict(col_gift_codes, "gift_codes", {}),
+        db_load_doc_strict(col_blocked_sms, "blocked_sms", []),
+        db_load_doc_strict(col_support, "support_tickets", {}),
+        db_load_doc_strict(col_upi, "upi_settings", {"upi_id": "merchant@upi", "manual_upi_id": "merchant@upi", "name": "Krishna Store"}),
+        db_load_doc_strict(col_deposits, "deposit_requests", {}),
+        db_load_doc_strict(col_custom_apps, "custom_apps", {}),
+        db_load_doc_strict(col_app_requests, "app_requests", {}),
+        db_load_doc_strict(col_otps_count, "otps_count", {}),
+        db_load_doc_strict(col_custom_apps, "official_pinned_apps", []),
+        db_load_doc_strict(col_blocked_senders, "blocked_senders", []),
+        db_load_doc_strict(col_blocked_keywords, "blocked_sms_keywords", []),
+        db_load_doc_strict(col_ignored_sms_keywords, "ignored_sms_keywords", []),
+        db_load_doc_strict(col_settings, "number_extraction_keywords", list(DEFAULT_NUMBER_EXTRACTION_KEYWORDS)),
+        db_load_doc_strict(col_settings, "blocked_firebase_urls", []),
+        db_load_doc_strict(col_settings, "blocked_phone_numbers", []),
+        db_load_doc_strict(col_settings, "blocked_user_ids", []),
+        db_load_doc_strict(col_servers, "cached_device_pool", None),
+        db_load_doc_strict(col_servers, FIREBASE_SCAN_STATE_DOC_ID, {}),
     )
     # Apply the requested one-time price migration from the previous default
     # without overwriting a deliberately configured non-default admin price.

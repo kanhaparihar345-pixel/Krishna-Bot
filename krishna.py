@@ -1452,6 +1452,13 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
         "balance_ledger": {"$cond": [
             {"$isArray": f"{user_path}.balance_ledger"},
             f"{user_path}.balance_ledger", []]},
+        # Gift claims are the idempotency receipts for wallet credits. A stale
+        # /start profile snapshot must never replace them after a claim commits.
+        "gift_claims": {"$ifNull": [f"{user_path}.gift_claims", {}]},
+        "gift_balance_total": {"$convert": {
+            "input": {"$ifNull": [f"{user_path}.gift_balance_total", 0]},
+            "to": "long", "onError": 0, "onNull": 0,
+        }},
     }
     incoming = {"$literal": copy.deepcopy(user_data)}
     try:

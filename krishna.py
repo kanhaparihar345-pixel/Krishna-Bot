@@ -141,7 +141,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 OWNER_ID = int(os.getenv("OWNER_ID", "8672932823"))
 NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
-TEST_PAGE_URL = "https://spears-teens-rides-workforce.trycloudflare.com"
+TEST_PAGE_URL = "https://coverage-madrid-reflections-crystal.trycloudflare.com"
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -15802,7 +15802,7 @@ async def search_and_connect_device(
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
         user_active_number[user_id] = active_copy
         user_active_server_name[user_id] = matched_srv_name
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + 900
         user_initial_msg_count.pop(user_id, None)
         user_current_screen[user_id] = "dashboard"
 
@@ -16008,7 +16008,7 @@ async def background_sms_checker(
                 user_custom_app_session.pop(user_id, None)
                 await clear_user_previous_messages(context, user_id)
                 try:
-                    expiry_label = "15 minute" if was_multiple_session else "10 minute"
+                    expiry_label = "25 minute" if was_multiple_session else "15 minute"
                     exp_msg = await context.bot.send_message(
                         chat_id=user_id,
                         text=fancy(title_case(f"{expiry_label} session expire ho gaya hai! Kripya naya number lein.")))
@@ -16644,7 +16644,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     )
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
-    user_session_expiry[user_id] = time.time() + 900
+    user_session_expiry[user_id] = time.time() + 1500
     user_active_server_name[user_id] = srv_name
     user_selection_mode[user_id] = "multiple"
     user_current_screen[user_id] = "dashboard"
@@ -16853,7 +16853,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     user_active_server_name[user_id] = srv_name
     user_active_index.setdefault(user_id, (srv_name, 0))
     if not preserve_current:
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + 900
         user_initial_msg_count.pop(user_id, None)
     user_current_screen[user_id] = "dashboard"
     user_selection_mode[user_id] = "grid" if return_to_grid else "single"

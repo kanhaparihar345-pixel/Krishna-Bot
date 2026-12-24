@@ -128,24 +128,37 @@ const CODE_CACHE_MS = 15_000;
 const SETTINGS_CACHE_MS = 60_000;
 interface CodeCacheEntry { info: GiftInfo; at: number }
 const codeCache = new Map<string, CodeCacheEntry>();
-let settingsCache: { adminIds: Set<string>; exemptIds: Set<string>; at: number } | null = null;
+const codeReadsInFlight = new Map<string, Promise<BotDocument | null>>();
+type SettingsCache = { adminIds: Set<string>; exemptIds: Set<string>; at: number };
+let settingsCache: SettingsCache | null = null;
+let settingsReadInFlight: Promise<SettingsCache> | null = null;
 
 async function cachedSettings(db: Db, nowMs: number) {
   if (settingsCache && nowMs - settingsCache.at < SETTINGS_CACHE_MS) return settingsCache;
+  if (settingsReadInFlight) return settingsReadInFlight;
   const settings = db.collection<BotDocument>('settings');
-  const [adminDoc, settingsDoc] = await Promise.all([
-    settings.findOne({ _id: ADMIN_DOC_ID }, { projection: { data: 1 } }),
-    settings.findOne({ _id: SETTINGS_DOC_ID }, { projection: { data: 1 } }),
-  ]);
-  const adminIds = toIdSet(adminDoc?.data);
-  adminIds.add(ownerId());
-  const settingsData = isRecord(settingsDoc?.data) ? settingsDoc.data : {};
-  settingsCache = {
-    adminIds,
-    exemptIds: toIdSet(settingsData.verification_exempt_user_ids),
-    at: nowMs,
-  };
-  return settingsCache;
+  const pending = (async (): Promise<SettingsCache> => {
+    const [adminDoc, settingsDoc] = await Promise.all([
+      settings.findOne({ _id: ADMIN_DOC_ID }, { projection: { data: 1 } }),
+      settings.findOne({ _id: SETTINGS_DOC_ID }, { projection: { data: 1 } }),
+    ]);
+    const adminIds = toIdSet(adminDoc?.data);
+    adminIds.add(ownerId());
+    const settingsData = isRecord(settingsDoc?.data) ? settingsDoc.data : {};
+    const loaded = {
+      adminIds,
+      exemptIds: toIdSet(settingsData.verification_exempt_user_ids),
+      at: nowMs,
+    };
+    settingsCache = loaded;
+    return loaded;
+  })();
+  settingsReadInFlight = pending;
+  try {
+    return await pending;
+  } finally {
+    if (settingsReadInFlight === pending) settingsReadInFlight = null;
+  }
 }
 
 /**
@@ -195,14 +208,33 @@ export async function claimGiftCode(
 
   // --- one targeted read: this user + ledger, this code only ---
   const cached = codeCache.get(code);
+  let giftRead: Promise<BotDocument | null>;
+  if (cached && nowMs - cached.at < CODE_CACHE_MS) {
+    giftRead = Promise.resolve(null);
+  } else {
+    let pending = codeReadsInFlight.get(code);
+    if (!pending) {
+      pending = giftCodes.findOne(
+        { _id: GIFT_DOC_ID },
+        { projection: { [codePath]: 1 } },
+      ).then((document) => {
+        const data = document?.data as GiftInfo | undefined;
+        const info = data?.[code];
+        if (isRecord(info)) codeCache.set(code, { info, at: Date.now() });
+        return document;
+      }).finally(() => {
+        if (codeReadsInFlight.get(code) === pending) codeReadsInFlight.delete(code);
+      });
+      codeReadsInFlight.set(code, pending);
+    }
+    giftRead = pending;
+  }
   const [userDoc, giftDoc] = await Promise.all([
     users.findOne(
       { _id: USERS_DOC_ID },
       { projection: { [`data.users.${userId}`]: 1, 'data.payment_ledger': 1 } },
     ),
-    cached && nowMs - cached.at < CODE_CACHE_MS
-      ? Promise.resolve(null)
-      : giftCodes.findOne({ _id: GIFT_DOC_ID }, { projection: { [codePath]: 1 } }),
+    giftRead,
   ]);
 
   const userData = userDoc?.data as GiftInfo | undefined;

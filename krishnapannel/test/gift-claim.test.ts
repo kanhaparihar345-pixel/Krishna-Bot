@@ -12,9 +12,13 @@ function mockDb({
   giftInfo: Record<string, unknown>;
 }) {
   const users = {
-    findOne: vi.fn().mockResolvedValue({
+    findOne: vi.fn(async (_filter: unknown, options: { projection?: Record<string, number> }) => {
+      const userPath = Object.keys(options?.projection ?? {}).find((key) => key.startsWith('data.users.'));
+      const requestedUser = userPath?.slice('data.users.'.length).split('.')[0] ?? userId;
+      return {
       _id: 'referral_data',
-      data: { users: { [userId]: userRecord }, payment_ledger: {} },
+      data: { users: { [requestedUser]: userRecord }, payment_ledger: {} },
+      };
     }),
     findOneAndUpdate: vi.fn(),
   };
@@ -24,15 +28,19 @@ function mockDb({
       const code = codePath?.slice('data.'.length) ?? '';
       return { data: { [code]: giftInfo } };
     }),
-    findOneAndUpdate: vi.fn().mockResolvedValue({
-      _id: 'gift_codes',
-      data: {
-        REPLAY_TEST: {
-          ...giftInfo,
-          claimed_by: [Number(userId)],
-          claim_status: { [userId]: 'pending' },
+    findOneAndUpdate: vi.fn(async (_filter: unknown, update: Record<string, unknown>) => {
+      const claimedPath = Object.keys((update.$addToSet ?? {}) as Record<string, unknown>)[0] ?? '';
+      const [, code] = claimedPath.split('.');
+      return {
+        _id: 'gift_codes',
+        data: {
+          [code]: {
+            ...giftInfo,
+            claimed_by: [Number(userId)],
+            claim_status: { [userId]: 'pending' },
+          },
         },
-      },
+      };
     }),
     updateOne: vi.fn().mockResolvedValue({ acknowledged: true, matchedCount: 1 }),
   };
@@ -54,6 +62,23 @@ function mockDb({
 }
 
 describe('Gift claim durability', () => {
+  it('coalesces cold code/settings reads during a simultaneous claim burst', async () => {
+    const code = `BURST_TEST_${Date.now()}`;
+    const { db, giftCodes } = mockDb({
+      userRecord: { verification_status: 'verified', balance: 10 },
+      giftInfo: { balance: 15, max_users: 100, audience: 'all', claimed_by: [] },
+    });
+
+    const burstUsers = Array.from({ length: 300 }, (_, index) => String(1_000_000_000 + index));
+    const results = await Promise.all(burstUsers.map((burstUserId) =>
+      claimGiftCode(db, { userId: burstUserId, code, nowMs: Date.now() })));
+
+    expect(results).toHaveLength(300);
+    expect(giftCodes.findOne).toHaveBeenCalledTimes(1);
+    const settings = db.collection('settings') as unknown as { findOne: ReturnType<typeof vi.fn> };
+    expect(settings.findOne).toHaveBeenCalledTimes(2);
+  });
+
   it('replays a saved receipt as success without crediting a second time', async () => {
     const code = `REPLAY_TEST_${Date.now()}`;
     const receipt = { amount: 20, balance_after: 45, claimed_at: 1_800_000_000 };

@@ -180,7 +180,10 @@ mongo_client = AsyncIOMotorClient(
     MONGO_URI,
     maxPoolSize=MONGO_MAX_POOL_SIZE,
     minPoolSize=MONGO_MIN_POOL_SIZE,
-    maxIdleTimeMS=50000
+    maxIdleTimeMS=50000,
+    serverSelectionTimeoutMS=5000,
+    waitQueueTimeoutMS=12000,
+    socketTimeoutMS=30000,
 )
 db = mongo_client["krishna_otp_bot"]
 
@@ -199,6 +202,9 @@ def replace_closed_mongo_client() -> None:
         maxPoolSize=MONGO_MAX_POOL_SIZE,
         minPoolSize=MONGO_MIN_POOL_SIZE,
         maxIdleTimeMS=50000,
+        serverSelectionTimeoutMS=5000,
+        waitQueueTimeoutMS=12000,
+        socketTimeoutMS=30000,
     )
     db = mongo_client["krishna_otp_bot"]
     for name in tuple(globals()):
@@ -669,6 +675,27 @@ async def wait_for_broadcast_send_slot(message_count: int = 1) -> None:
         delay = send_at - now
     if delay > 0:
         await asyncio.sleep(delay)
+
+
+async def send_gift_claim_reply(message: Any, text: str, **kwargs: Any) -> bool:
+    """Deliver claim outcomes below Telegram's global limit and retry 429s."""
+    for attempt in range(3):
+        await wait_for_broadcast_send_slot()
+        try:
+            await message.reply_text(text, **kwargs)
+            return True
+        except RetryAfter as exc:
+            retry_after = exc.retry_after
+            if isinstance(retry_after, timedelta):
+                retry_after = retry_after.total_seconds()
+            delay = max(0.1, float(retry_after)) + random.uniform(0.05, 0.2)
+            logger.warning("Gift claim reply throttled; retrying after %.2fs", delay)
+            await asyncio.sleep(delay)
+        except Exception as exc:
+            logger.warning("Gift claim reply delivery failed (%s)", type(exc).__name__)
+            return False
+    logger.error("Gift claim reply exhausted Telegram rate-limit retries")
+    return False
 
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
@@ -14367,7 +14394,7 @@ async def handle_incoming_text_or_file(
             code = update.message.text.strip().upper()
             user_search_state[user_id] = None
             if not re.fullmatch(r"[A-Z0-9_-]{3,64}", code):
-                await update.message.reply_text(
+                await send_gift_claim_reply(update.message,
                     "❌ Gift code format sahi nahi hai. Code mein sirf letters, numbers, _ aur - use karein.")
                 return
             # A saved receipt wins over later expiry or eligibility changes:
@@ -14384,7 +14411,7 @@ async def handle_incoming_text_or_file(
                     if isinstance(user_data, dict) else {})
             except Exception as exc:
                 logger.warning("Gift claim receipt lookup failed for %s (%s)", user_id, type(exc).__name__)
-                await update.message.reply_text(
+                await send_gift_claim_reply(update.message,
                     "⚠️ Gift code service abhi busy hai. Thodi der baad wahi code dobara bhejein.")
                 return
             old_claims = initial_user_record.get("gift_claims", {}) if isinstance(initial_user_record, dict) else {}
@@ -14394,21 +14421,21 @@ async def handle_incoming_text_or_file(
                 balance_after = max(0, int(old_receipt.get(
                     "balance_after", initial_user_record.get("balance", 0)) or 0))
                 referral_data.setdefault("users", {}).setdefault(user_str, {})["balance"] = balance_after
-                await update.message.reply_text(
+                await send_gift_claim_reply(update.message,
                     f"🎁 <b>Success! Gift code pehle hi claim ho chuka hai. +{amount} balance confirm hai.</b>\n"
                     f"💰 Current balance: <b>{balance_after}</b>", parse_mode="HTML")
                 return
 
             if not is_user_verified(user_id):
                 if is_verification_failed(user_id):
-                    await update.message.reply_text(
+                    await send_gift_claim_reply(update.message,
                         '<tg-emoji emoji-id="6224185666704511761">❌</tg-emoji> '
                         '<b>You Are Unable To Claim Gift Code</b>\n\n'
                         '<tg-emoji emoji-id="5116151848855667552">🚫</tg-emoji> '
                         '<b>Same Device Detected</b>', parse_mode="HTML")
                 else:
                     pending_text, pending_markup = build_verification_prompt()
-                    await update.message.reply_text(
+                    await send_gift_claim_reply(update.message,
                         pending_text, parse_mode="HTML", reply_markup=pending_markup)
                 return
 
@@ -14423,12 +14450,12 @@ async def handle_incoming_text_or_file(
                     if isinstance(current_code_data, dict) else None)
             except Exception as exc:
                 logger.warning("Gift code lookup failed for %s (%s)", code, type(exc).__name__)
-                await update.message.reply_text(
+                await send_gift_claim_reply(update.message,
                     "⚠️ Gift code service abhi busy hai. Thodi der baad wahi code dobara bhejein.")
                 return
 
             if not isinstance(current_code, dict):
-                await update.message.reply_text("❌ Invalid gift code! Kripya sahi code daalein.", parse_mode="Markdown")
+                await send_gift_claim_reply(update.message, "❌ Invalid gift code! Kripya sahi code daalein.", parse_mode="Markdown")
                 return
 
             # Do not validate or mutate a stale process-wide snapshot: the
@@ -14440,7 +14467,7 @@ async def handle_incoming_text_or_file(
             except (TypeError, ValueError, OverflowError):
                 expires_at = 0.0
             if expires_at and time.time() >= expires_at:
-                await update.message.reply_text(
+                await send_gift_claim_reply(update.message,
                     f"❌ Yeh gift code expire ho chuka hai. Expired at: {gift_code_time_label(expires_at)}",
                     parse_mode="HTML")
                 return
@@ -14470,12 +14497,12 @@ async def handle_incoming_text_or_file(
                 elif not has_deposit:
                     rejection_reason = "❌ Aapने अभी तक कोई successful deposit नहीं किया है, इसलिए यह code claim नहीं हो सकता।"
             if not eligible:
-                await update.message.reply_text(rejection_reason or "❌ Yeh gift code aapke criteria se match nahi karta.")
+                await send_gift_claim_reply(update.message, rejection_reason or "❌ Yeh gift code aapke criteria se match nahi karta.")
                 return
 
             reward_bal = int(g_info.get("balance", g_info.get("points", 10)) or 0)
             if reward_bal <= 0:
-                await update.message.reply_text("❌ Is gift code ka reward invalid hai.")
+                await send_gift_claim_reply(update.message, "❌ Is gift code ka reward invalid hai.")
                 return
             try:
                 max_users = max(1, int(g_info.get("max_users", 1) or 1))
@@ -14491,14 +14518,14 @@ async def handle_incoming_text_or_file(
                     "invalid_code": "❌ Gift code ab available nahi hai.",
                     "save_failed": "⚠️ Claim abhi confirm nahi ho saka. Aap wahi code dobara bhejein; repeat claim safe rahega.",
                 }.get(claim_status, "⚠️ Claim abhi complete nahi hua. Wahi code dobara bhejein.")
-                await update.message.reply_text(message)
+                await send_gift_claim_reply(update.message, message)
                 return
             cached_user = referral_data.setdefault("users", {}).setdefault(user_str, {})
             cached_user["balance"] = balance_after
             expiry_text = (f"Code expiry: {gift_code_time_label(expires_at)}"
                            if expires_at else "This gift code has no expiry limit.")
             success_txt = f"Success! Gift code claimed successfully. You got +{reward_bal} balance! 🎉"
-            await update.message.reply_text(
+            await send_gift_claim_reply(update.message,
                 f"🎁 <b>{success_txt}</b>\n⏳ {html.escape(expiry_text)}", parse_mode="HTML")
             return
 

@@ -205,12 +205,12 @@ export default function App() {
     setClaiming(true);
     setOutcome(null);
     try {
-      // 12s timeout + ek auto-retry: spinner kabhi atakega nahi.
+      // Burst ke waqt queued claim ko 30s do, phir ek receipt-safe retry.
       // Retry receipt se resolve hota hai: committed claim par success
       // replay hota hai, aur balance dobara credit nahi hota.
       const claimOnce = async () => {
         const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 12_000);
+        const timer = window.setTimeout(() => controller.abort(), 30_000);
         try {
           return await fetch('/api/gift/claim', {
             method: 'POST',

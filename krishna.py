@@ -25,6 +25,7 @@ import uuid
 import html
 import unicodedata
 import itertools
+from functools import lru_cache
 from io import BytesIO
 import qrcode
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -3818,11 +3819,20 @@ def message_has_otp_code(message: Any) -> bool:
 
 def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
     raw = str(value or "").strip()
-    # Firebase feeds commonly use `date | time`; dateutil handles this
-    # inconsistently, so normalize it before the explicit format checks.
-    raw = re.sub(r"\s*\|\s*", " ", raw)
+    # Most feed timestamps do not contain a pipe; skip regex work on that hot
+    # path. Keep the legacy normalization for Firebase's `date | time` form.
+    if "|" in raw:
+        raw = re.sub(r"\s*\|\s*", " ", raw)
     if not raw or raw.casefold() in {"n/a", "today", "unknown", "none"}:
         return None
+    # Yearless SMS formats are interpreted relative to today's date. Including
+    # the local day in the cache key prevents stale year/date results at rollover.
+    return _parse_sms_timestamp_ms_cached(raw, datetime.now().date().toordinal())
+
+
+@lru_cache(maxsize=65536)
+def _parse_sms_timestamp_ms_cached(raw: str, _local_day: int) -> Optional[float]:
+    """Parse one normalized timestamp, reusing results across SMS poll cycles."""
     try:
         return _parse_firebase_ping_ms(float(raw))
     except (ValueError, TypeError):

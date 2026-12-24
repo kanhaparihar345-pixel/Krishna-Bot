@@ -8544,7 +8544,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
     pending_count = len([t for t, info in support_tickets.items() if info.get("status") == "pending"])
     fast_deposit_status = "🟢 ON" if is_fast_deposit_enabled() else "🔴 OFF"
     slow_deposit_status = "🟢 ON" if is_slow_deposit_enabled() else "🔴 OFF"
-    gift_mode_status = "🟢 ON (sirf gift claim/get)" if is_gift_mode_active() else "🔴 OFF (normal)"
 
     admin_text = (
         f"⚡ <b>{fancy('Krishna Sentinel Admin Center')}</b> ⚡\n"
@@ -8572,7 +8571,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
         f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
         f"🎁 <b>{fancy('Active Gift Codes:')}</b> <code>{len(gift_codes_data)}</code>\n"
-        f"🎁 <b>{fancy('Gift Mode Only:')}</b> <code>{gift_mode_status}</code>\n"
+        f"🎁 <b>{fancy('Gift Mode Only:')}</b> <code>{"🟢 ON (sirf gift claim/get)" if is_gift_mode_active() else "🔴 OFF (normal)"}</code>\n"
         f"🚫 <b>{fancy('Blocked SMS Patterns:')}</b> <code>{len(blocked_sms_patterns)}</code>\n"
         f"🚫 <b>{fancy('Blocked Senders:')}</b> <code>{len(blocked_senders)}</code>\n"
         f"🚫 <b>{fancy('Blocked Users:')}</b> <code>{len(blocked_user_ids)}</code>\n"

@@ -3593,6 +3593,34 @@ def firebase_message_text(message: Any) -> str:
     return ""
 
 
+def clean_sms_notification_body(body: Any) -> str:
+    """Remove a forwarded Live SMS header while preserving the actual SMS."""
+    text = str(body or "")
+    lines = text.splitlines()
+    reverse_small_map = str.maketrans(FANCY_SMALLS, ASCII_LOWER)
+
+    def normalized_line(line: str) -> str:
+        plain = line.translate(reverse_small_map).casefold()
+        return re.sub(r"[^a-z0-9]+", " ", plain).strip()
+
+    header_index = next(
+        (index for index, line in enumerate(lines)
+         if re.search(r"\blive\s+sms\s+received\b", normalized_line(line))),
+        None,
+    )
+    if header_index is None:
+        return text
+
+    body_index = header_index + 1
+    while body_index < len(lines):
+        line = normalized_line(lines[body_index])
+        if (not line or line.startswith("from ") or line.startswith("time ")):
+            body_index += 1
+            continue
+        break
+    return "\n".join(lines[body_index:]).strip()
+
+
 def is_sender_blocked(sender: Any) -> bool:
     sender_clean = re.sub(r"[^a-z0-9]", "", str(sender or "").casefold())
     if not sender_clean:
@@ -4461,7 +4489,7 @@ async def deliver_session_sms_notification(
     safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
     safe_sender = html.escape(sender, quote=False)
     safe_time = html.escape(str(time_value), quote=False)
-    safe_body = html.escape(body, quote=False)
+    safe_body = html.escape(clean_sms_notification_body(body), quote=False)
     safe_service = html.escape(str(service_name or "General"), quote=False)
     premium_prefix = f"{get_rand_emoji()} " if premium else ""
     service_line_private = (
@@ -16172,7 +16200,8 @@ async def background_sms_checker(
                         safe_group_sim = html.escape(str(mask_number(raw_sim)), quote=False)
                         safe_sender = html.escape(sender, quote=False)
                         safe_time = html.escape(str(time_str), quote=False)
-                        safe_body = html.escape(str(text_body), quote=False)
+                        safe_body = html.escape(
+                            clean_sms_notification_body(text_body), quote=False)
                         safe_service_name = html.escape(str(service_name), quote=False)
                         balance_line = (
                             f"<b>{fancy('Points:')}</b> "

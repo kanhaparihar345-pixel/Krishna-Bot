@@ -2007,6 +2007,10 @@ payment_lock = asyncio.Lock()
 active_payment_poll_requests: set[str] = set()
 manual_payment_processing: set[str] = set()
 referral_lock = asyncio.Lock()
+# Keep verification-triggered referral grants off the maintenance lock: startup
+# OTP reconciliation and admin resets can hold referral_lock across many Mongo
+# calls, which must not delay a just-verified user's reward.
+referral_completion_lock = asyncio.Lock()
 verification_lock = asyncio.Lock()
 VERIFICATION_DB_TIMEOUT = 8
 VERIFICATION_REFERRAL_TIMEOUT = 8
@@ -8434,7 +8438,7 @@ async def process_successful_referral(
     reward_mode = "points"
     bonus_bal = get_referral_point_reward()
     bonus_time_minutes = get_referral_time_reward_minutes()
-    async with referral_lock:
+    async with referral_completion_lock:
         try:
             await col_users.update_one(
                 {"_id": "referral_data"},

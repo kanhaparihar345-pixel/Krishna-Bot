@@ -149,6 +149,27 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertIn('data.startswith("fast_receipt_upload_")', source)
         self.assertIn('data == "cancel_fast_receipt_submission"', source)
 
+    def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
+        grant = next(node for node in TREE.body
+                     if isinstance(node, ast.AsyncFunctionDef)
+                     and node.name == "process_successful_referral")
+        lock_names = {
+            node.id
+            for node in ast.walk(grant)
+            if isinstance(node, ast.Name) and node.id.endswith("lock")
+        }
+        self.assertIn("referral_completion_lock", lock_names)
+        self.assertNotIn("referral_lock", lock_names)
+        reconciliation = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "reconcile_historical_otp_number_charges")
+        reconciliation_locks = {
+            node.id for node in ast.walk(reconciliation)
+            if isinstance(node, ast.Name) and node.id.endswith("lock")
+        }
+        self.assertIn("referral_lock", reconciliation_locks)
+
 
 if __name__ == "__main__":
     unittest.main()

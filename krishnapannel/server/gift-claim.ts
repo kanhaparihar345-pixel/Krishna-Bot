@@ -68,6 +68,30 @@ function toIdSet(value: unknown): Set<string> {
   return ids;
 }
 
+const GIFT_CLAIM_LEDGER_REF_PREFIX = 'gift_claim';
+
+function giftClaimRef(code: string): string {
+  return `${GIFT_CLAIM_LEDGER_REF_PREFIX}:${code}`;
+}
+
+/** Legacy receipts had no status; they were only written after a credit. */
+function normalizeReceipt(value: unknown): GiftInfo | null {
+  if (!isRecord(value) || Object.keys(value).length === 0) return null;
+  return { status: 'credited', ...value };
+}
+
+function ledgerClaimBalance(record: unknown, ref: string): number | null {
+  if (!isRecord(record) || !Array.isArray(record.balance_ledger)) return null;
+  const ledger = record.balance_ledger as unknown[];
+  for (let index = ledger.length - 1; index >= 0; index -= 1) {
+    const entry = ledger[index];
+    if (isRecord(entry) && entry.gift_ref === ref) {
+      return numericBalance(entry.balance_after);
+    }
+  }
+  return null;
+}
+
 /** IST calendar-day window [startMs, endMs) for a timestamp in ms. */
 export function istDayWindowMs(nowMs: number): { startMs: number; endMs: number } {
   const istNow = nowMs + IST_OFFSET_MS;
@@ -180,8 +204,9 @@ async function cachedSettings(db: Db, nowMs: number) {
  *     (numeric Telegram id, same as the bot) and the array size must
  *     be below `max_users`. `$addToSet` is atomic, so simultaneous
  *     claims can never both pass.
- *  3. Credit the wallet and write a per-code receipt in one pipeline
- *     update. A pending reservation is resumed safely after interruptions;
+ *  3. Write a pending receipt in the `gift_claims` collection, credit the
+ *     wallet with a ledger reference guard, then mark the receipt credited.
+ *     A pending reservation is resumed safely after interruptions;
  *     ambiguous outcomes are never reported as success or double-credited.
  *
  * Audience codes ('all' is the common case) skip the deposit scan
@@ -200,11 +225,17 @@ export async function claimGiftCode(
 
   const users = db.collection<BotDocument>('users');
   const giftCodes = db.collection<BotDocument>('gift_codes');
+  // Gift-claim receipts live in their own collection; `users` only keeps
+  // wallet/profile data.
+  const giftClaims = db.collection<BotDocument>('gift_claims');
   const codePath = `data.${code}`;
   const claimedPath = `${codePath}.claimed_by`;
   const statusPath = `${codePath}.claim_status.${userId}`;
-  const receiptPath = `data.users.${userId}.gift_claims.${code}`;
+  const receiptPath = `claims.${code}`;
   const userPath = `data.users.${userId}`;
+  const balanceField = `${userPath}.balance`;
+  const ledgerField = `${userPath}.balance_ledger`;
+  const claimRef = giftClaimRef(code);
 
   // --- one targeted read: this user + ledger, this code only ---
   const cached = codeCache.get(code);
@@ -229,12 +260,16 @@ export async function claimGiftCode(
     }
     giftRead = pending;
   }
-  const [userDoc, giftDoc] = await Promise.all([
+  const [userDoc, giftDoc, receiptDoc] = await Promise.all([
     users.findOne(
       { _id: USERS_DOC_ID },
       { projection: { [`data.users.${userId}`]: 1, 'data.payment_ledger': 1 } },
     ),
     giftRead,
+    giftClaims.findOne(
+      { _id: userId },
+      { projection: { [receiptPath]: 1 } },
+    ).catch(() => null),
   ]);
 
   const userData = userDoc?.data as GiftInfo | undefined;
@@ -250,11 +285,11 @@ export async function claimGiftCode(
 
   // A committed receipt is authoritative. If the prior HTTP response was
   // lost, replay success without crediting the wallet a second time.
-  const oldClaims = isRecord(record.gift_claims) ? record.gift_claims : {};
-  const oldReceipt = oldClaims[code];
-  if (isRecord(oldReceipt)) {
+  const receiptClaims = (receiptDoc as BotDocument | null)?.claims;
+  const oldReceipt = normalizeReceipt(isRecord(receiptClaims) ? receiptClaims[code] : undefined);
+  if (oldReceipt && oldReceipt.status === 'credited') {
     const receiptAmount = Math.max(0, Math.trunc(numeric(oldReceipt.amount)));
-    const receiptBalance = numericBalance(oldReceipt.balance_after);
+    const receiptBalance = numericBalance(oldReceipt.balance_after ?? record.balance);
     await giftCodes.updateOne(
       { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
       { $set: { [statusPath]: 'credited' } },
@@ -388,16 +423,14 @@ export async function claimGiftCode(
     // Another request for this same Telegram user may have completed between
     // our initial read and reservation. Confirm its receipt before returning
     // "already claimed", so concurrent retries still receive success.
-    const completed = await users.findOne(
-      { _id: USERS_DOC_ID },
-      { projection: { [userPath]: 1 } },
+    const completed = await giftClaims.findOne(
+      { _id: userId },
+      { projection: { [receiptPath]: 1 } },
     ).catch(() => null);
-    const completedUser = ((completed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
-      ?.[userId];
-    const completedReceipt = isRecord(completedUser)
-      && isRecord(completedUser.gift_claims)
-      ? completedUser.gift_claims[code] : undefined;
-    if (isRecord(completedReceipt)) {
+    const completedClaims = (completed as BotDocument | null)?.claims;
+    const completedReceipt = normalizeReceipt(
+      isRecord(completedClaims) ? completedClaims[code] : undefined);
+    if (completedReceipt && completedReceipt.status === 'credited') {
       await giftCodes.updateOne(
         { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
         { $set: { [statusPath]: 'credited' } },
@@ -435,74 +468,116 @@ export async function claimGiftCode(
   // Keep the cache warm with the post-reservation state.
   codeCache.set(code, { info: reservedInfo, at: nowMs });
 
-  // --- credit the wallet (pipeline update, never a full-doc rewrite) ---
-  const balanceField = `${userPath}.balance`;
-  const giftTotalField = `${userPath}.gift_balance_total`;
+  // --- pending receipt first, then the guarded wallet credit ---
+  // A pending receipt lets a retry resume safely; the wallet credit itself is
+  // guarded by a claim reference in the balance ledger, so a lost reply or an
+  // interrupted retry never credits the same reward twice.
+  const receiptAt = nowSeconds;
+  const pendingReceipt = {
+    $set: {
+      [receiptPath]: { status: 'pending', amount: reward, reserved_at: receiptAt },
+      updated_at: nowMs,
+    },
+    $setOnInsert: { created_at: nowMs },
+  };
+  try {
+    await giftClaims.updateOne(
+      { _id: userId, [receiptPath]: { $exists: false } },
+      pendingReceipt,
+      { upsert: true },
+    );
+  } catch (error) {
+    // A concurrent request may have inserted the document between the filter
+    // check and the upsert. Retry once against the existing document.
+    if ((error as { code?: number } | null)?.code === 11000) {
+      await giftClaims.updateOne(
+        { _id: userId, [receiptPath]: { $exists: false } }, pendingReceipt);
+    } else {
+      return fail('save_failed', { expiresAt });
+    }
+  }
+
   const current = {
     $convert: { input: { $ifNull: [`$${balanceField}`, 0] }, to: 'long', onError: 0, onNull: 0 },
   };
-  const currentGift = {
-    $convert: { input: { $ifNull: [`$${giftTotalField}`, 0] }, to: 'long', onError: 0, onNull: 0 },
+  const creditEvent = {
+    kind: 'gift_code_claim',
+    amount: reward,
+    balance_after: { $add: [current, reward] },
+    actor_id: null,
+    code,
+    gift_ref: claimRef,
+    note: 'Gift code claimed',
+    at: receiptAt,
   };
-  let creditedRecord: Record<string, unknown> | null = null;
-  const receiptAt = nowSeconds;
+  const creditFilter = {
+    _id: USERS_DOC_ID,
+    [userPath]: { $exists: true },
+    [ledgerField]: { $not: { $elemMatch: { gift_ref: claimRef } } },
+  };
+  const creditPipeline = [{
+    $set: {
+      [balanceField]: { $add: [current, reward] },
+      [ledgerField]: {
+        $slice: [{
+          $concatArrays: [
+            { $cond: [{ $isArray: `$${ledgerField}` }, `$${ledgerField}`, []] },
+            [creditEvent],
+          ],
+        }, -100],
+      },
+    },
+  }];
+
+  const extractUser = (document: BotDocument | null): GiftInfo | null => {
+    const data = (document?.data as GiftInfo | undefined);
+    const candidate = (data?.users as GiftInfo | undefined)?.[userId];
+    return isRecord(candidate) ? candidate : null;
+  };
+
+  let creditedBalance: number | null = null;
   try {
     const credited = await users.findOneAndUpdate(
-      {
-        _id: USERS_DOC_ID,
-        [userPath]: { $exists: true },
-        [receiptPath]: { $exists: false },
-      },
-      [{
-        $set: {
-          [balanceField]: { $add: [current, reward] },
-          [giftTotalField]: { $add: [currentGift, reward] },
-          [receiptPath]: {
-            amount: reward,
-            balance_after: { $add: [current, reward] },
-            claimed_at: receiptAt,
-          },
-        },
-      }],
-      { returnDocument: 'after', projection: { [`data.users.${userId}`]: 1 } },
-    );
-    const creditedUser = ((credited as BotDocument | null)?.data as GiftInfo | undefined)
-      ?.users as GiftInfo | undefined;
-    const candidate = creditedUser?.[userId];
-    creditedRecord = isRecord(candidate) ? candidate : null;
-  } catch {
-    // Mongo may commit and then lose the reply. Confirm the per-user receipt
-    // before deciding whether the credit failed.
-    try {
-      const confirmed = await users.findOne(
-        { _id: USERS_DOC_ID },
-        { projection: { [userPath]: 1 } },
-      );
-      const confirmedUser = ((confirmed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
-        ?.[userId];
-      if (isRecord(confirmedUser) && isRecord((confirmedUser.gift_claims as GiftInfo | undefined)?.[code])) {
-        creditedRecord = confirmedUser;
-      }
-    } catch {
-      creditedRecord = null;
+      creditFilter, creditPipeline,
+      { returnDocument: 'after', projection: { [userPath]: 1 } },
+    ) as BotDocument | null;
+    const creditedUser = extractUser(credited);
+    if (creditedUser) {
+      creditedBalance = ledgerClaimBalance(creditedUser, claimRef)
+        ?? numericBalance(creditedUser.balance);
     }
+  } catch {
+    // Mongo may commit and then lose the reply; confirm below.
+    creditedBalance = null;
   }
-  if (!creditedRecord) {
+  if (creditedBalance === null) {
     const confirmed = await users.findOne(
       { _id: USERS_DOC_ID },
       { projection: { [userPath]: 1 } },
     ).catch(() => null);
-    const confirmedUser = ((confirmed?.data as GiftInfo | undefined)?.users as GiftInfo | undefined)
-      ?.[userId];
-    if (isRecord(confirmedUser) && isRecord((confirmedUser.gift_claims as GiftInfo | undefined)?.[code])) {
-      creditedRecord = confirmedUser;
+    const confirmedUser = extractUser(confirmed as BotDocument | null);
+    creditedBalance = ledgerClaimBalance(confirmedUser, claimRef);
+    if (creditedBalance === null) {
+      // Keep the pending receipt and reservation. A retry can resume safely;
+      // never release an ambiguous reservation and risk crediting twice.
+      return fail('save_failed', { expiresAt });
     }
   }
-  if (!creditedRecord) {
-    // Keep the reservation marked pending. A retry can resume safely; never
-    // release an ambiguous reservation and risk crediting twice.
-    return fail('save_failed', { expiresAt });
-  }
+
+  await giftClaims.updateOne(
+    { _id: userId },
+    {
+      $set: {
+        [receiptPath]: {
+          status: 'credited', amount: reward,
+          balance_after: creditedBalance, claimed_at: receiptAt,
+        },
+        updated_at: nowMs,
+      },
+      $setOnInsert: { created_at: nowMs },
+    },
+    { upsert: true },
+  ).catch(() => undefined);
 
   await giftCodes.updateOne(
     { _id: GIFT_DOC_ID, [codePath]: { $exists: true } },
@@ -513,9 +588,5 @@ export async function claimGiftCode(
     [userId]: 'credited',
   } };
   codeCache.set(code, { info: finalInfo, at: nowMs });
-  const receipt = ((creditedRecord.gift_claims as GiftInfo | undefined)?.[code]);
-  const resultAmount = isRecord(receipt) ? Math.max(0, Math.trunc(numeric(receipt.amount))) : reward;
-  const resultBalance = isRecord(receipt)
-    ? numericBalance(receipt.balance_after) : numericBalance(creditedRecord.balance);
-  return { status: 'claimed', balance: resultBalance, amount: resultAmount, expiresAt };
+  return { status: 'claimed', balance: creditedBalance, amount: reward, expiresAt };
 }

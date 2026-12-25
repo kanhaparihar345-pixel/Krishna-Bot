@@ -7,9 +7,11 @@ const userId = '987654321';
 function mockDb({
   userRecord,
   giftInfo,
+  claims,
 }: {
   userRecord: Record<string, unknown>;
   giftInfo: Record<string, unknown>;
+  claims?: Record<string, unknown>;
 }) {
   const users = {
     findOne: vi.fn(async (_filter: unknown, options: { projection?: Record<string, number> }) => {
@@ -44,6 +46,11 @@ function mockDb({
     }),
     updateOne: vi.fn().mockResolvedValue({ acknowledged: true, matchedCount: 1 }),
   };
+  const giftClaims = {
+    findOne: vi.fn(async ({ _id }: { _id: string }) =>
+      (claims ? { _id, claims } : null)),
+    updateOne: vi.fn().mockResolvedValue({ acknowledged: true, matchedCount: 1, upsertedId: null }),
+  };
   const settings = {
     findOne: vi.fn(async ({ _id }: { _id: string }) =>
       _id === 'admin_users'
@@ -54,11 +61,12 @@ function mockDb({
     collection: vi.fn((name: string) => {
       if (name === 'users') return users;
       if (name === 'gift_codes') return giftCodes;
+      if (name === 'gift_claims') return giftClaims;
       if (name === 'settings') return settings;
       throw new Error(`Unexpected collection ${name}`);
     }),
   } as unknown as Db;
-  return { db, users, giftCodes };
+  return { db, users, giftCodes, giftClaims };
 }
 
 describe('Gift claim durability', () => {
@@ -81,13 +89,14 @@ describe('Gift claim durability', () => {
 
   it('replays a saved receipt as success without crediting a second time', async () => {
     const code = `REPLAY_TEST_${Date.now()}`;
+    // Legacy receipts without a status were written only after the credit.
     const receipt = { amount: 20, balance_after: 45, claimed_at: 1_800_000_000 };
-    const { db, users, giftCodes } = mockDb({
+    const { db, users, giftCodes, giftClaims } = mockDb({
       userRecord: {
         verification_status: 'verified',
         balance: 45,
-        gift_claims: { [code]: receipt },
       },
+      claims: { [code]: receipt },
       giftInfo: {
         balance: 20,
         max_users: 5,
@@ -104,28 +113,29 @@ describe('Gift claim durability', () => {
     });
     expect(users.findOneAndUpdate).not.toHaveBeenCalled();
     expect(giftCodes.findOneAndUpdate).not.toHaveBeenCalled();
+    expect(giftClaims.updateOne).not.toHaveBeenCalled();
     expect(giftCodes.updateOne).toHaveBeenCalledWith(
       { _id: 'gift_codes', [`data.${code}`]: { $exists: true } },
       { $set: { [`data.${code}.claim_status.${userId}`]: 'credited' } },
     );
   });
 
-  it('stores the credit receipt atomically with the balance and resumes non-expiring codes', async () => {
+  it('keeps the receipt in gift_claims and credits the wallet once with a ledger guard', async () => {
     const code = `REPLAY_TEST_${Date.now()}_NEW`;
     const claimTime = 1_800_000_000_000;
     const info = { balance: 15, max_users: 5, audience: 'all', claimed_by: [] };
-    const { db, users, giftCodes } = mockDb({
+    const { db, users, giftCodes, giftClaims } = mockDb({
       userRecord: { verification_status: 'verified', balance: 10 },
       giftInfo: info,
     });
+    const claimRef = `gift_claim:${code}`;
     users.findOneAndUpdate.mockResolvedValue({
       _id: 'referral_data',
       data: {
         users: {
           [userId]: {
-            verification_status: 'verified',
             balance: 25,
-            gift_claims: { [code]: { amount: 15, balance_after: 25, claimed_at: 1_800_000_000 } },
+            balance_ledger: [{ kind: 'gift_code_claim', gift_ref: claimRef, balance_after: 25 }],
           },
         },
       },
@@ -144,11 +154,23 @@ describe('Gift claim durability', () => {
     const result = await claimGiftCode(db, { userId, code, nowMs: claimTime });
 
     expect(result).toEqual({ status: 'claimed', balance: 25, amount: 15, expiresAt: 0 });
-    const [filter, update] = users.findOneAndUpdate.mock.calls[0] as unknown as [
+    const [filter, pipeline] = users.findOneAndUpdate.mock.calls[0] as unknown as [
       Record<string, unknown>, Array<Record<string, unknown>>,
     ];
-    expect(filter[`data.users.${userId}.gift_claims.${code}`]).toEqual({ $exists: false });
-    expect(update[0]?.$set).toHaveProperty(`data.users.${userId}.gift_claims.${code}`);
+    expect(filter[`data.users.${userId}.balance_ledger`]).toEqual({
+      $not: { $elemMatch: { gift_ref: claimRef } },
+    });
+    const setStage = pipeline[0].$set as Record<string, unknown>;
+    expect(setStage).toHaveProperty(`data.users.${userId}.balance`);
+    expect(setStage).toHaveProperty(`data.users.${userId}.balance_ledger`);
+    expect(Object.keys(setStage).some((key) => key.includes('gift_claims'))).toBe(false);
+    // Pending receipt first, then the credited receipt — never in `users`.
+    const receiptUpdates = giftClaims.updateOne.mock.calls as unknown as Array<[Record<string, unknown>, Record<string, unknown>]>;
+    expect(receiptUpdates[0]?.[0]).toEqual({ _id: userId, [`claims.${code}`]: { $exists: false } });
+    expect((receiptUpdates[0]?.[1].$set as Record<string, unknown>)[`claims.${code}`])
+      .toMatchObject({ status: 'pending', amount: 15 });
+    const finalReceipt = (receiptUpdates.at(-1)?.[1].$set as Record<string, unknown>)[`claims.${code}`];
+    expect(finalReceipt).toMatchObject({ status: 'credited', amount: 15, balance_after: 25 });
     const reserveFilter = giftCodes.findOneAndUpdate.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(reserveFilter.$or).toEqual(expect.arrayContaining([
       { [`data.${code}.expires_at`]: { $exists: false } },

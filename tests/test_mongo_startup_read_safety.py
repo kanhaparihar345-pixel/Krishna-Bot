@@ -79,14 +79,27 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef)
             and node.name == "db_load_required_user_state"
         )
+        helpers = [
+            node for node in self.tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "strip_split_user_fields"
+        ]
+        self.assertEqual(len(helpers), 1)
         namespace = {
             "Any": Any,
             "Dict": dict,
+            "List": list,
             "Optional": __import__("typing").Optional,
             "col_users": collection,
+            "copy": __import__("copy"),
+            "LEGACY_SPLIT_USER_FIELDS": (
+                "otp_charge_event_keys", "otp_manual_charge_keys",
+                "otp_charged_number_count", "otp_historical_number_count",
+                "otp_number_charge_v1", "watch_number_charged_count",
+                "gift_claims", "gift_balance_total", "gift_balance_reset_total",
+            ),
         }
         exec(
-            compile(ast.Module(body=[function], type_ignores=[]),
+            compile(ast.Module(body=helpers + [function], type_ignores=[]),
                     str(SOURCE_PATH), "exec"),
             namespace,
         )
@@ -204,6 +217,28 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
         self.assertEqual(collection.batch_size, 64)
         self.assertEqual(collection.pipeline[0], {"$match": {"_id": "referral_data"}})
         self.assertTrue(collection.cursor.closed)
+
+    def test_required_user_state_drops_legacy_split_fields_from_cache(self):
+        saved_metadata = {"payment_ledger": {"ledger-1": {"amount": 25}}}
+        legacy_user = {
+            "balance": 9,
+            "gift_claims": {"CODE": {"amount": 5, "balance_after": 9}},
+            "otp_charge_event_keys": ["hash"],
+            "otp_charged_number_count": 4,
+        }
+        collection = FakeAggregateCollection([
+            {
+                "data_type": "object", "users_type": "object",
+                "entry_index": 0, "metadata": saved_metadata,
+                "user_key": "303", "user_value": legacy_user,
+            },
+        ])
+
+        result = self._load_required_user_state(collection)
+
+        self.assertEqual(result["users"]["303"], {"balance": 9})
+        # The streamed row is not mutated in place.
+        self.assertEqual(legacy_user["otp_charged_number_count"], 4)
 
     def test_required_user_state_rejects_invalid_shape_and_missing_document(self):
         invalid = FakeAggregateCollection([{

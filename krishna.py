@@ -247,6 +247,11 @@ col_user_number_history = db["user_number_history"]
 col_user_otp_number_usage = db["user_otp_number_usage"]
 col_user_pinned_apps = db["user_pinned_apps"]
 col_pending_otp_reveals = db["pending_otp_reveals"]
+# Per-user OTP billing/history state and gift-claim receipts live in their
+# own collections so the shared `users.referral_data` document only keeps
+# wallet/profile data and stays far below MongoDB's 16 MiB limit.
+col_user_data = db["user_data"]
+col_gift_claims = db["gift_claims"]
 
 ALERT_GROUP_USERNAME = os.getenv("ALERT_GROUP_USERNAME", "@KrishnaaAlerts")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KrishnnnaaOtpBot")
@@ -262,6 +267,31 @@ verification_application = None
 GIFT_PANEL_URL = os.getenv("KRISHNA_PANEL_URL", "").strip().rstrip("/")
 OTP_RECONCILIATION_VERSION = "otp_number_charge_v1"
 NUMBER_ALERT_CHANNEL_ID = -1004335927455
+
+# --- Split user storage -----------------------------------------------------
+# `users.referral_data.data.users.<id>` must only contain wallet/profile data
+# (balance, deposits, referral state, profile names). Everything that grows
+# with OTP usage (charge keys, number counts) is stored in the `user_data`
+# collection and gift-code claim receipts are stored in `gift_claims`.
+USER_DATA_COLLECTION = "user_data"
+GIFT_CLAIMS_COLLECTION = "gift_claims"
+USER_DATA_OTP_KEY_LIMIT = 1000
+USER_DATA_MANUAL_KEY_LIMIT = 5000
+LEGACY_OTP_USER_FIELDS = (
+    "otp_charge_event_keys",
+    "otp_manual_charge_keys",
+    "otp_charged_number_count",
+    "otp_historical_number_count",
+    OTP_RECONCILIATION_VERSION,
+    "watch_number_charged_count",
+)
+LEGACY_GIFT_USER_FIELDS = (
+    "gift_claims",
+    "gift_balance_total",
+    "gift_balance_reset_total",
+)
+LEGACY_SPLIT_USER_FIELDS = LEGACY_OTP_USER_FIELDS + LEGACY_GIFT_USER_FIELDS
+GIFT_CLAIM_LEDGER_REF_PREFIX = "gift_claim"
 
 # Keep discovery traffic in its own connector so scan requests do not consume
 # live OTP-poller HTTP slots.
@@ -848,7 +878,10 @@ async def db_load_required_user_state() -> Any:
         raise RuntimeError(
             "MongoDB is reachable, but users.referral_data is missing or invalid; "
             "check the configured MongoDB database before starting the bot")
-    data["users"] = users
+    # OTP billing keys and gift receipts now live in `user_data` and
+    # `gift_claims`. Keep only wallet/profile fields in the shared cache.
+    data["users"] = {key: strip_split_user_fields(value)
+                     for key, value in users.items()}
     return data
 
 
@@ -876,6 +909,252 @@ async def db_load_authoritative_doc(collection, doc_id: str,
     if not isinstance(doc, dict) or "data" not in doc:
         raise RuntimeError(f"MongoDB document {doc_id!r} is missing")
     return copy.deepcopy(doc["data"])
+
+
+# ---------------------------------------------------------------------------
+# Split user storage helpers
+#
+# `users.referral_data.data.users.<id>` keeps wallet/profile data only.
+# OTP billing/history state lives in `user_data` and gift-code claim
+# receipts live in `gift_claims` (one document per Telegram user id).
+# ---------------------------------------------------------------------------
+
+def _split_doc_id(user_id: Any) -> str:
+    try:
+        return str(int(user_id))
+    except (TypeError, ValueError, OverflowError):
+        return str(user_id)
+
+
+def strip_split_user_fields(record: Any) -> Any:
+    """Return a user-record copy without fields that now live elsewhere."""
+    if not isinstance(record, dict):
+        return record
+    cleaned = copy.deepcopy(record)
+    for field in LEGACY_SPLIT_USER_FIELDS:
+        cleaned.pop(field, None)
+    return cleaned
+
+
+def _legacy_split_unset_stage(user_id: str) -> Dict[str, List[str]]:
+    return {"$unset": [f"data.users.{user_id}.{field}"
+                       for field in LEGACY_SPLIT_USER_FIELDS]}
+
+
+async def user_data_add_otp_key(user_id: Any, field: str, key: str,
+                                limit: int) -> str:
+    """Atomically append an idempotency key to the user's `user_data` doc.
+
+    Returns ``added`` when this caller appended the key, ``exists`` when the
+    key was already stored (the operation must not run again) and raises on
+    a real database error so callers can fail closed.
+    """
+    doc_id = _split_doc_id(user_id)
+    query = {"_id": doc_id, field: {"$ne": key}}
+    update = {
+        "$push": {field: {"$each": [key], "$slice": -max(1, int(limit))}},
+        "$set": {"updated_at": time.time()},
+    }
+    for attempt in range(2):
+        try:
+            result = await col_user_data.update_one(query, update, upsert=True)
+            if (getattr(result, "matched_count", 0)
+                    or getattr(result, "upserted_id", None) is not None):
+                return "added"
+            return "exists"
+        except Exception as exc:
+            # A concurrent request can insert the document between the filter
+            # check and the upsert. Retry once against the existing document.
+            if getattr(exc, "code", None) == 11000 and attempt == 0:
+                continue
+            raise
+    return "exists"
+
+
+async def user_data_remove_otp_key(user_id: Any, field: str, key: str) -> None:
+    """Undo `user_data_add_otp_key` when the guarded wallet write did not run."""
+    try:
+        await col_user_data.update_one(
+            {"_id": _split_doc_id(user_id)}, {"$pull": {field: key}})
+    except Exception as exc:
+        logger.warning("Could not release OTP key for user %s (%s)",
+                       user_id, type(exc).__name__)
+
+
+async def user_data_inc(user_id: Any, field: str, amount: int) -> None:
+    """Adjust a numeric counter in `user_data` (best effort, logged)."""
+    try:
+        await col_user_data.update_one(
+            {"_id": _split_doc_id(user_id)},
+            {"$inc": {field: int(amount)}, "$set": {"updated_at": time.time()}},
+            upsert=True,
+        )
+    except Exception as exc:
+        logger.warning("Could not update user_data counter %s for user %s (%s)",
+                       field, user_id, type(exc).__name__)
+
+
+async def load_user_data_doc(user_id: Any) -> Dict[str, Any]:
+    doc = await col_user_data.find_one({"_id": _split_doc_id(user_id)})
+    return doc if isinstance(doc, dict) else {}
+
+
+def _normalize_legacy_gift_receipt(receipt: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(receipt, dict) or not receipt:
+        return None
+    normalized = copy.deepcopy(receipt)
+    if not normalized.get("status"):
+        # Legacy receipts were only written together with the wallet credit.
+        normalized["status"] = "credited"
+    return normalized
+
+
+def _legacy_gift_receipt_amounts(claims: Any) -> int:
+    total = 0
+    if not isinstance(claims, dict):
+        return 0
+    for receipt in claims.values():
+        if not isinstance(receipt, dict):
+            continue
+        try:
+            total += max(0, int(receipt.get("amount", 0) or 0))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return total
+
+
+def gift_claim_history_total(state: Any) -> int:
+    """Total gift reward credited to a user (receipts or stored counter)."""
+    if not isinstance(state, dict):
+        return 0
+    claims = state.get("claims")
+    credited = {
+        code: receipt for code, receipt in (claims.items()
+                                            if isinstance(claims, dict) else [])
+        if isinstance(receipt, dict)
+        and str(receipt.get("status", "credited")) == "credited"
+    }
+    total = _legacy_gift_receipt_amounts(credited)
+    try:
+        stored = max(0, int(state.get("gift_balance_total", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        stored = 0
+    return max(total, stored)
+
+
+async def _unset_legacy_split_fields(user_keys: List[str]) -> None:
+    paths = {}
+    for user_key in user_keys:
+        for field in LEGACY_SPLIT_USER_FIELDS:
+            paths[f"data.users.{user_key}.{field}"] = ""
+    if paths:
+        await col_users.update_one({"_id": "referral_data"}, {"$unset": paths})
+
+
+async def migrate_split_user_fields_from_mongo() -> Dict[str, int]:
+    """Move legacy OTP keys/counters and gift receipts out of ``users``.
+
+    Streams only user records that still contain one of the legacy fields,
+    copies them into ``user_data`` / ``gift_claims`` and then removes them
+    from the shared ``referral_data`` document. Every write is idempotent, so
+    an interrupted run is completed on the next startup. This keeps the
+    standalone ``migrate_split_user_data.py`` script optional.
+    """
+    stats = {"users_migrated": 0, "otp_fields": 0, "gift_fields": 0}
+    if application_stopping:
+        return stats
+    pipeline = [
+        {"$match": {"_id": "referral_data"}},
+        {"$project": {
+            "entries": {"$objectToArray": {"$ifNull": ["$data.users", {}]}},
+        }},
+        {"$unwind": "$entries"},
+        {"$match": {
+            "entries.v": {"$type": "object"},
+            "$or": [{f"entries.v.{field}": {"$exists": True}}
+                    for field in LEGACY_SPLIT_USER_FIELDS],
+        }},
+        {"$project": {"user_key": "$entries.k", "user_value": "$entries.v"}},
+    ]
+    cursor = col_users.aggregate(pipeline, batchSize=32)
+    pending_unset: List[str] = []
+    try:
+        async for row in cursor:
+            if application_stopping:
+                break
+            user_key = str(row.get("user_key", "") or "")
+            record = row.get("user_value")
+            if not user_key or not isinstance(record, dict):
+                continue
+            now = time.time()
+            otp_fields = {field: record[field] for field in LEGACY_OTP_USER_FIELDS
+                          if field in record}
+            gift_fields = {field: record[field] for field in LEGACY_GIFT_USER_FIELDS
+                           if field in record}
+            if otp_fields:
+                await col_user_data.update_one(
+                    {"_id": user_key},
+                    {"$setOnInsert": {**otp_fields, "created_at": now},
+                     "$set": {"updated_at": now}},
+                    upsert=True,
+                )
+                stats["otp_fields"] += len(otp_fields)
+            if gift_fields:
+                operations = [UpdateOne(
+                    {"_id": user_key},
+                    {"$setOnInsert": {"created_at": now}, "$set": {"updated_at": now}},
+                    upsert=True,
+                )]
+                legacy_claims = gift_fields.pop("gift_claims", None)
+                if isinstance(legacy_claims, dict):
+                    for code, receipt in legacy_claims.items():
+                        normalized = _normalize_legacy_gift_receipt(receipt)
+                        if not normalized:
+                            continue
+                        operations.append(UpdateOne(
+                            {"_id": user_key, f"claims.{code}": {"$exists": False}},
+                            {"$set": {f"claims.{code}": normalized}},
+                        ))
+                legacy_total = gift_fields.pop("gift_balance_total", 0)
+                try:
+                    legacy_total = int(legacy_total or 0)
+                except (TypeError, ValueError, OverflowError):
+                    legacy_total = 0
+                total = max(legacy_total, _legacy_gift_receipt_amounts(legacy_claims))
+                if total > 0:
+                    operations.append(UpdateOne(
+                        {"_id": user_key, "gift_balance_total": {"$exists": False}},
+                        {"$set": {"gift_balance_total": total}},
+                    ))
+                legacy_reset = gift_fields.pop("gift_balance_reset_total", 0)
+                try:
+                    legacy_reset = int(legacy_reset or 0)
+                except (TypeError, ValueError, OverflowError):
+                    legacy_reset = 0
+                if legacy_reset > 0:
+                    operations.append(UpdateOne(
+                        {"_id": user_key,
+                         "gift_balance_reset_total": {"$exists": False}},
+                        {"$set": {"gift_balance_reset_total": legacy_reset}},
+                    ))
+                await col_gift_claims.bulk_write(operations, ordered=False)
+                stats["gift_fields"] += 1
+            stats["users_migrated"] += 1
+            pending_unset.append(user_key)
+            if len(pending_unset) >= 25:
+                await _unset_legacy_split_fields(pending_unset)
+                pending_unset = []
+    finally:
+        await cursor.close()
+    if pending_unset:
+        await _unset_legacy_split_fields(pending_unset)
+    if stats["users_migrated"]:
+        logger.info(
+            "Moved OTP/gift state for %s user records out of users into "
+            "user_data/gift_claims", stats["users_migrated"])
+    return stats
+
+
 async def normalize_negative_user_balances() -> int:
     """Clamp cached legacy negatives and persist them in one atomic DB pipeline."""
     users = referral_data.get("users", {})
@@ -1146,6 +1425,18 @@ async def reconcile_historical_otp_number_charges() -> None:
                 user_key = str(uid)
                 otp_cost = get_otp_cost()
                 total_charge = number_count * otp_cost
+                # The per-user reconciliation marker lives in `user_data`;
+                # skip users that were already charged in an earlier run.
+                try:
+                    state = await col_user_data.find_one(
+                        {"_id": user_key}, {OTP_RECONCILIATION_VERSION: 1})
+                except Exception as exc:
+                    logger.warning(
+                        "Historical OTP state lookup failed for %s (%s)",
+                        uid, type(exc).__name__)
+                    state = None
+                if isinstance(state, dict) and state.get(OTP_RECONCILIATION_VERSION):
+                    continue
                 balance_path = f"$data.users.{user_key}.balance"
                 current_balance = {"$convert": {
                     "input": {"$ifNull": [balance_path, 0]},
@@ -1159,26 +1450,36 @@ async def reconcile_historical_otp_number_charges() -> None:
                     "otp_number_count": number_count,
                     "cost_per_number": otp_cost,
                     "actor_id": None,
+                    "reconcile_ref": OTP_RECONCILIATION_VERSION,
                     "note": "One-time charge for previously delivered OTP numbers",
                     "at": time.time(),
                 }
+                # Balance and ledger live in the wallet document; the ledger
+                # event carries a reference so a restart between the charge
+                # and the marker write can never charge the same numbers twice.
                 result = await col_users.update_one(
                     {"_id": "referral_data",
                      f"data.users.{user_key}": {"$exists": True},
-                     f"data.users.{user_key}.{OTP_RECONCILIATION_VERSION}": {"$ne": True}},
+                     f"data.users.{user_key}.balance_ledger": {"$not": {"$elemMatch": {
+                         "reconcile_ref": OTP_RECONCILIATION_VERSION}}}},
                     [{"$set": {
                         f"data.users.{user_key}.balance": {
                             "$subtract": [current_balance, total_charge]},
                         f"data.users.{user_key}.balance_ledger": {"$slice": [
                             {"$concatArrays": [ledger_expr, [event]]}, -100]},
-                        f"data.users.{user_key}.otp_historical_number_count": number_count,
-                        f"data.users.{user_key}.{OTP_RECONCILIATION_VERSION}": True,
                     }}],
                 )
                 if getattr(result, "matched_count", 0):
                     logger.info(
                         "Historical OTP reconciliation charged user %s: %s numbers x %s = -%s points",
                         uid, number_count, otp_cost, total_charge)
+                await col_user_data.update_one(
+                    {"_id": user_key},
+                    {"$set": {OTP_RECONCILIATION_VERSION: True,
+                              "otp_historical_number_count": number_count,
+                              "updated_at": time.time()}},
+                    upsert=True,
+                )
             latest_doc = await col_users.find_one({"_id": "referral_data"})
             latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
             if isinstance(latest_data, dict):
@@ -1279,39 +1580,58 @@ async def reconcile_otp_charges_from_time(
                 skipped_live += 1
             else:
                 user_key = str(uid)
-                balance_path = f"$data.users.{user_key}.balance"
-                current_expr = {"$convert": {
-                    "input": {"$ifNull": [balance_path, 0]},
-                    "to": "long", "onError": 0, "onNull": 0,
-                }}
-                new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
-                ledger_path = f"$data.users.{user_key}.balance_ledger"
-                ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
-                marker_path = f"$data.users.{user_key}.otp_manual_charge_keys"
-                marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
-                event = {
-                    "kind": "otp_period_reconciliation",
-                    "amount": -otp_cost,
-                    "balance_after": copy.deepcopy(new_balance_expr),
-                    "actor_id": int(actor_id),
-                    "usage_id": usage_id,
-                    "note": "Admin OTP period reconciliation",
-                    "at": time.time(),
-                }
+                # The idempotency key lives in `user_data` now. Claim it before
+                # the wallet write; a failed wallet write releases it again so
+                # the row can be retried. A crash between the two steps can
+                # skip a charge but never charge the same row twice.
                 try:
-                    result = await col_users.update_one(
-                        {"_id": "referral_data",
-                         f"data.users.{user_key}": {"$exists": True},
-                         f"data.users.{user_key}.otp_manual_charge_keys": {"$ne": key}},
-                        [{"$set": {
-                            f"data.users.{user_key}.balance": new_balance_expr,
-                            f"data.users.{user_key}.balance_ledger": {"$slice": [
-                                {"$concatArrays": [ledger_expr, [event]]}, -100]},
-                            f"data.users.{user_key}.otp_manual_charge_keys": {
-                                "$concatArrays": [marker_expr, [key]]},
-                        }}],
-                    )
-                    if getattr(result, "matched_count", 0):
+                    key_status = await user_data_add_otp_key(
+                        uid, "otp_manual_charge_keys", key,
+                        USER_DATA_MANUAL_KEY_LIMIT)
+                except Exception as exc:
+                    logger.error("Manual OTP marker write failed for %s (%s)",
+                                 usage_id, type(exc).__name__)
+                    key_status = "error"
+                if key_status == "exists":
+                    status = "ALREADY_CHARGED_PERIOD"
+                    amount = 0
+                    skipped_duplicate += 1
+                elif key_status == "added":
+                    balance_path = f"$data.users.{user_key}.balance"
+                    current_expr = {"$convert": {
+                        "input": {"$ifNull": [balance_path, 0]},
+                        "to": "long", "onError": 0, "onNull": 0,
+                    }}
+                    new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
+                    ledger_path = f"$data.users.{user_key}.balance_ledger"
+                    ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+                    event = {
+                        "kind": "otp_period_reconciliation",
+                        "amount": -otp_cost,
+                        "balance_after": copy.deepcopy(new_balance_expr),
+                        "actor_id": int(actor_id),
+                        "usage_id": usage_id,
+                        "note": "Admin OTP period reconciliation",
+                        "at": time.time(),
+                    }
+                    try:
+                        result = await col_users.update_one(
+                            {"_id": "referral_data",
+                             f"data.users.{user_key}": {"$exists": True}},
+                            [{"$set": {
+                                f"data.users.{user_key}.balance": new_balance_expr,
+                                f"data.users.{user_key}.balance_ledger": {"$slice": [
+                                    {"$concatArrays": [ledger_expr, [event]]}, -100]},
+                            }}],
+                        )
+                        matched = getattr(result, "matched_count", 0)
+                    except Exception as exc:
+                        # Outcome uncertain: keep the key so a retry can never
+                        # charge the same row twice.
+                        logger.error("Manual OTP reconciliation failed for %s (%s)",
+                                     usage_id, type(exc).__name__)
+                        matched = None
+                    if matched:
                         charged += 1
                         try:
                             await col_user_otp_number_usage.update_one(
@@ -1321,13 +1641,18 @@ async def reconcile_otp_charges_from_time(
                             )
                         except Exception:
                             logger.warning("Manual charge marker write failed for %s", usage_id)
-                    else:
-                        status = "ALREADY_CHARGED_PERIOD"
+                    elif matched is not None:
+                        # The wallet record does not exist; release the key.
+                        await user_data_remove_otp_key(
+                            uid, "otp_manual_charge_keys", key)
+                        status = "FAILED"
                         amount = 0
-                        skipped_duplicate += 1
-                except Exception as exc:
-                    logger.error("Manual OTP reconciliation failed for %s (%s)",
-                                 usage_id, type(exc).__name__)
+                        failed += 1
+                    else:
+                        status = "FAILED"
+                        amount = 0
+                        failed += 1
+                else:
                     status = "FAILED"
                     amount = 0
                     failed += 1
@@ -1531,6 +1856,10 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
     write arriving afterward must not restore the old balance or remove the
     reward markers, otherwise the success notification can be correct while
     the user's visible balance is lost.
+
+    OTP billing state and gift-claim receipts are stored in their own
+    collections now, so any such field from a caller snapshot is dropped and
+    any legacy copy still present in the user record is removed.
     """
     if not isinstance(user_data, dict):
         return False
@@ -1561,15 +1890,8 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
         "balance_ledger": {"$cond": [
             {"$isArray": f"{user_path}.balance_ledger"},
             f"{user_path}.balance_ledger", []]},
-        # Gift claims are the idempotency receipts for wallet credits. A stale
-        # /start profile snapshot must never replace them after a claim commits.
-        "gift_claims": {"$ifNull": [f"{user_path}.gift_claims", {}]},
-        "gift_balance_total": {"$convert": {
-            "input": {"$ifNull": [f"{user_path}.gift_balance_total", 0]},
-            "to": "long", "onError": 0, "onNull": 0,
-        }},
     }
-    incoming = {"$literal": copy.deepcopy(user_data)}
+    incoming = {"$literal": strip_split_user_fields(user_data)}
     try:
         result = await col_users.update_one(
             {"_id": "referral_data"},
@@ -1636,6 +1958,7 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
                         ]
                     },
                 }},
+                _legacy_split_unset_stage(user_id),
             ],
             upsert=True,
         )
@@ -1690,6 +2013,8 @@ custom_apps_data: Dict[str, Any] = {}
 app_requests_data: Dict[str, Any] = {}
 user_otps_count: Dict[int, int] = {}
 user_pinned_apps: Dict[int, List[str]] = {}
+# Admin tracking view of per-user OTP counters (loaded from `user_data`).
+user_otp_state_cache: Dict[str, Dict[str, Any]] = {}
 official_pinned_apps: List[str] = []
 bot_settings: Dict[str, Any] = {
     "otp_cost": 2, "search_cost": 1, "free_mode": False, "maintenance_mode": False,
@@ -1765,8 +2090,7 @@ async def charge_watch_number_async(user_id: int) -> tuple[bool, int]:
         updated = await col_users.find_one_and_update(
             {"_id": "referral_data",
              f"data.users.{user_key}.balance": {"$gte": WATCH_NUMBER_COST}},
-            {"$inc": {f"data.users.{user_key}.balance": -WATCH_NUMBER_COST,
-                      f"data.users.{user_key}.watch_number_charged_count": 1},
+            {"$inc": {f"data.users.{user_key}.balance": -WATCH_NUMBER_COST},
              "$push": {f"data.users.{user_key}.balance_ledger": {
                  "$each": [{
                      "kind": "watch_number_charge",
@@ -1794,6 +2118,7 @@ async def charge_watch_number_async(user_id: int) -> tuple[bool, int]:
         cached["balance"] = balance
         if isinstance(ledger, list):
             cached["balance_ledger"] = ledger
+        await user_data_inc(user_id, "watch_number_charged_count", 1)
         return True, balance
     except Exception as exc:
         logger.error("Watch number charge failed for user %s (%s)", user_id, type(exc).__name__)
@@ -1805,13 +2130,13 @@ async def refund_watch_number_async(user_id: int) -> None:
     try:
         await col_users.update_one(
             {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
-            {"$inc": {f"data.users.{user_key}.balance": WATCH_NUMBER_COST,
-                      f"data.users.{user_key}.watch_number_charged_count": -1},
+            {"$inc": {f"data.users.{user_key}.balance": WATCH_NUMBER_COST},
              "$push": {f"data.users.{user_key}.balance_ledger": {
                  "$each": [{"kind": "watch_number_charge_refund", "amount": WATCH_NUMBER_COST,
                             "actor_id": None, "note": "Watch request persistence failed", "at": time.time()}],
                  "$slice": -100}}})
         referral_data.setdefault("users", {}).setdefault(user_key, {})["balance"] = get_user_balance(user_id) + WATCH_NUMBER_COST
+        await user_data_inc(user_id, "watch_number_charged_count", -1)
     except Exception as exc:
         logger.error("Watch number charge refund failed for user %s (%s)", user_id, type(exc).__name__)
 
@@ -2566,6 +2891,12 @@ async def load_all_from_mongodb():
             saved_run_time = saved_scan_state.get("last_run_time")
             if isinstance(saved_run_time, (int, float)):
                 scan_telemetry_status["last_run_time"] = float(saved_run_time)
+    # Finish moving any OTP billing keys / gift receipts still embedded in
+    # legacy user records into `user_data` and `gift_claims` before any
+    # handler can read or rewrite user records. Fail closed on real errors so
+    # the bot never runs half-migrated (the run is idempotent).
+    await migrate_split_user_fields_from_mongo()
+
 cached_servers_pool: Dict[str, List[Dict[str, Any]]] = {}
 recent_pool_cache: Dict[str, tuple] = {}
 RECENT_POOL_CACHE_SECONDS = 0.75
@@ -6535,7 +6866,8 @@ async def reset_bonus_balances_preserve_deposits(actor_id: int) -> Dict[str, int
 
     Payment credits remain in ``payment_ledger`` and are never edited. Running
     this action again only removes newly issued bonus points because cumulative
-    reset totals are stored on each user record.
+    reset totals are stored per user (referral reset total in ``users``, gift
+    reset total in the ``gift_claims`` collection).
     """
     global referral_data
     removed_total = 0
@@ -6575,15 +6907,28 @@ async def reset_bonus_balances_preserve_deposits(actor_id: int) -> Dict[str, int
             for claimed_id in gift.get("claimed_by", []) or []:
                 gift_totals[str(claimed_id)] = gift_totals.get(str(claimed_id), 0) + reward
 
+        # Gift totals and previous gift resets now live in `gift_claims`.
+        # A read failure must abort before any balance changes.
+        gift_state: Dict[str, Dict[str, Any]] = {}
+        async for gift_doc in col_gift_claims.find(
+                {}, {"claims": 1, "gift_balance_total": 1,
+                     "gift_balance_reset_total": 1}):
+            if isinstance(gift_doc, dict) and gift_doc.get("_id") is not None:
+                gift_state[str(gift_doc["_id"])] = gift_doc
+
         for user_key, record in users.items():
             if not isinstance(record, dict):
                 continue
+            user_gift_state = gift_state.get(str(user_key), {})
             try:
-                historical_gift = int(record.get("gift_balance_total", gift_totals.get(str(user_key), 0)) or 0)
+                historical_gift = max(
+                    gift_claim_history_total(user_gift_state),
+                    gift_totals.get(str(user_key), 0))
                 historical_referral = int(record.get("referral_reward_balance", 0) or 0)
                 if not historical_referral and record.get("referral_rewarded") and record.get("referral_reward_mode", "points") == "points":
                     historical_referral = int(bot_settings.get("ref_bonus_balance", 10) or 0)
-                previous_gift_reset = int(record.get("gift_balance_reset_total", 0) or 0)
+                previous_gift_reset = int(
+                    user_gift_state.get("gift_balance_reset_total", 0) or 0)
                 previous_referral_reset = int(record.get("referral_balance_reset_total", 0) or 0)
             except (TypeError, ValueError, OverflowError):
                 continue
@@ -6625,12 +6970,19 @@ async def reset_bonus_balances_preserve_deposits(actor_id: int) -> Dict[str, int
                 {"_id": "referral_data", f"{user_path}": {"$exists": True}},
                 [{"$set": {
                     f"{user_path}.balance": new_balance_expr,
-                    f"{user_path}.gift_balance_reset_total": historical_gift,
                     f"{user_path}.referral_balance_reset_total": historical_referral,
                     f"{user_path}.balance_ledger": {"$slice": [
                         {"$concatArrays": [ledger_expr, [event]]}, -100]},
                 }}],
             )
+            if historical_gift:
+                await col_gift_claims.update_one(
+                    {"_id": str(user_key)},
+                    {"$set": {"gift_balance_reset_total": historical_gift,
+                              "updated_at": time.time()},
+                     "$setOnInsert": {"created_at": time.time()}},
+                    upsert=True,
+                )
         latest_doc = await col_users.find_one({"_id": "referral_data"})
         latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
         if isinstance(latest_data, dict):
@@ -6817,7 +7169,15 @@ async def refresh_admin_tracking_user(target_id: int) -> bool:
     if not isinstance(latest_record, dict):
         return False
     cached_users = referral_data.setdefault("users", {})
-    cached_users[user_key] = copy.deepcopy(latest_record)
+    cached_users[user_key] = strip_split_user_fields(latest_record)
+    try:
+        state = await col_user_data.find_one(
+            {"_id": user_key},
+            {"otp_historical_number_count": 1, "otp_charged_number_count": 1})
+        user_otp_state_cache[user_key] = state if isinstance(state, dict) else {}
+    except Exception as exc:
+        logger.warning("Track-user OTP state read failed for %s (%s)",
+                       target_id, type(exc).__name__)
     if isinstance(latest_data.get("payment_ledger"), dict):
         referral_data["payment_ledger"] = copy.deepcopy(latest_data["payment_ledger"])
     return True
@@ -6907,8 +7267,17 @@ def build_admin_user_tracking_report(target_id: int) -> str:
     if not source_lines:
         source_lines.append("• Referral source: <b>Direct / unknown</b>")
     total_otp_taken = int(user_otps_count.get(target_id, 0) or 0)
-    historical_number_count = int(record.get("otp_historical_number_count", 0) or 0)
-    future_charged_number_count = int(record.get("otp_charged_number_count", 0) or 0)
+    otp_state = user_otp_state_cache.get(user_str, {})
+    if not isinstance(otp_state, dict):
+        otp_state = {}
+    try:
+        historical_number_count = int(otp_state.get("otp_historical_number_count", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        historical_number_count = 0
+    try:
+        future_charged_number_count = int(otp_state.get("otp_charged_number_count", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        future_charged_number_count = 0
     charged_number_count = historical_number_count + future_charged_number_count
     otp_charge_lines = (
         f"• OTPs taken (tracked): <b>{total_otp_taken}</b>\n"
@@ -7095,6 +7464,22 @@ async def deduct_user_balance_async(
     if cost <= 0:
         return False
     user_key = str(int(user_id))
+    # Idempotency keys moved to `user_data`. Claim the key first so a crash can
+    # only ever skip a charge, never charge the same event twice. A failed
+    # wallet write releases the key again so a retry can charge normally.
+    charge_hash = None
+    if charge_event_key:
+        charge_hash = hashlib.sha256(str(charge_event_key).encode("utf-8")).hexdigest()
+        try:
+            marker_status = await user_data_add_otp_key(
+                user_id, "otp_charge_event_keys", charge_hash,
+                USER_DATA_OTP_KEY_LIMIT)
+        except Exception as exc:
+            logger.error("OTP charge key write failed for user %s (%s)",
+                         user_id, type(exc).__name__)
+            return False
+        if marker_status == "exists":
+            return False
     try:
         # MongoDB's balance document is verified during startup, and users
         # are persisted before they can start an OTP session. Avoid an extra
@@ -7114,40 +7499,29 @@ async def deduct_user_balance_async(
             "note": "Per-number OTP charge",
             "at": time.time(),
         }
-        marker_path = f"$data.users.{user_key}.otp_charge_event_keys"
-        marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
         charge_filter = {
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
         }
         if require_sufficient_balance:
             charge_filter["$expr"] = {"$gte": [current_expr, cost]}
-        charge_hash = None
-        if charge_event_key:
-            charge_hash = hashlib.sha256(str(charge_event_key).encode("utf-8")).hexdigest()
-            charge_filter[f"data.users.{user_key}.otp_charge_event_keys"] = {
-                "$ne": charge_hash}
         result = await col_users.update_one(
             charge_filter,
             [{"$set": {
                 f"data.users.{user_key}.balance": new_balance_expr,
                 f"data.users.{user_key}.balance_ledger": {"$slice": [
                     {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
-                f"data.users.{user_key}.otp_charged_number_count": {
-                    "$add": [{"$convert": {
-                        "input": {"$ifNull": [f"$data.users.{user_key}.otp_charged_number_count", 0]},
-                        "to": "long", "onError": 0, "onNull": 0,
-                    }}, 1]},
-                **({
-                    f"data.users.{user_key}.otp_charge_event_keys": {"$slice": [
-                        {"$concatArrays": [marker_expr, [charge_hash]]}, -1000]},
-                } if charge_hash else {}),
             }}],
         )
         if getattr(result, "acknowledged", True) is False or getattr(result, "matched_count", 0) == 0:
+            if charge_hash:
+                # A definite non-match means the wallet was not charged.
+                await user_data_remove_otp_key(
+                    user_id, "otp_charge_event_keys", charge_hash)
             return False
         # The atomic update above is the correctness boundary. The read-back is
         # only for the in-memory UI cache and must not hold the SMS notification.
+        await user_data_inc(user_id, "otp_charged_number_count", 1)
         asyncio.create_task(_refresh_referral_data_after_otp_charge())
         return True
     except Exception as exc:
@@ -7155,14 +7529,52 @@ async def deduct_user_balance_async(
         return False
 
 
+async def _latest_user_balance_async(user_id: int) -> tuple[Dict[str, Any], int]:
+    """Read this user's wallet record from Mongo (never the in-memory cache)."""
+    user_key = str(int(user_id))
+    latest_record: Dict[str, Any] = {}
+    try:
+        latest_doc = await col_users.find_one(
+            {"_id": "referral_data"},
+            {f"data.users.{user_key}": 1},
+        )
+        latest_users = (latest_doc.get("data", {}).get("users", {})
+                        if isinstance(latest_doc, dict) else {})
+        record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
+        if isinstance(record, dict):
+            latest_record = record
+    except Exception as read_exc:
+        logger.warning("OTP charge readback failed for user %s (%s)",
+                       user_id, type(read_exc).__name__)
+    try:
+        balance = max(0, int(latest_record.get("balance", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        balance = 0
+    return latest_record, balance
+
+
+def _apply_wallet_snapshot_to_cache(user_id: int, snapshot: Dict[str, Any]) -> int:
+    cached_record = _ensure_user_record(referral_data, user_id)
+    if isinstance(snapshot, dict) and snapshot:
+        cached_record.update(strip_split_user_fields(snapshot))
+    try:
+        balance_after = max(0, int(cached_record.get("balance", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        balance_after = 0
+    cached_record["balance"] = balance_after
+    return balance_after
+
+
 async def deduct_otp_event_once_async(
     user_id: int, event_key: str) -> tuple[bool, int, str]:
     """Deduct the configured OTP cost once for an idempotency key.
 
-    The event marker and balance mutation share one atomic MongoDB update, so
-    retries or overlapping poll workers cannot charge the same session twice.
-    Return the exact post-update balance so OTP UI does not wait for a read-back.
-    Users with free mode or active time access remain uncharged by design.
+    The per-event marker now lives in the `user_data` collection while the
+    balance stays in the `users` wallet document. The marker is claimed in one
+    atomic update before the wallet write, so overlapping poll workers can
+    never charge the same session twice; a failed wallet write releases the
+    marker again. Return the exact post-update balance so OTP UI does not wait
+    for a read-back. Users with free mode or active time access stay uncharged.
     """
     if is_free_mode_active():
         return False, get_user_balance(user_id), "exempt_free_mode"
@@ -7177,17 +7589,23 @@ async def deduct_otp_event_once_async(
             if not await persist_referral_user_entry(
                     user_key, _ensure_user_record({"users": {}}, user_id)):
                 return False, get_user_balance(user_id), "user_record_persist_failed"
+        marker_status = await user_data_add_otp_key(
+            user_id, "otp_charge_event_keys", charge_key, USER_DATA_OTP_KEY_LIMIT)
+        if marker_status == "exists":
+            # Retry of an already charged session: the first charge may have
+            # reduced a 2-point wallet to zero while later OTPs in the same
+            # session remain intentionally free.
+            _record, latest_balance = await _latest_user_balance_async(user_id)
+            return False, latest_balance, "already_charged"
+        otp_cost = get_otp_cost()
         balance_path = f"$data.users.{user_key}.balance"
         current_expr = {"$convert": {
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        otp_cost = get_otp_cost()
         new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
-        marker_path = f"$data.users.{user_key}.otp_charge_event_keys"
-        marker_expr = {"$cond": [{"$isArray": marker_path}, marker_path, []]}
         ledger_event = {
             "kind": "otp_event_charge",
             "amount": -otp_cost,
@@ -7203,7 +7621,6 @@ async def deduct_otp_event_once_async(
         charge_filter = {
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
-            f"data.users.{user_key}.otp_charge_event_keys": {"$ne": charge_key},
             "$expr": {"$gte": [current_expr, otp_cost]},
         }
         charge_result = None
@@ -7214,12 +7631,6 @@ async def deduct_otp_event_once_async(
                     f"data.users.{user_key}.balance": new_balance_expr,
                     f"data.users.{user_key}.balance_ledger": {"$slice": [
                         {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
-                    f"data.users.{user_key}.otp_charge_event_keys": {"$slice": [
-                        {"$concatArrays": [marker_expr, [charge_key]]}, -1000]},
-                    f"data.users.{user_key}.otp_charged_number_count": {"$add": [
-                        {"$convert": {"input": {"$ifNull": [
-                            f"$data.users.{user_key}.otp_charged_number_count", 0]},
-                            "to": "long", "onError": 0, "onNull": 0}}, 1]},
                 }}],
             )
             if (getattr(charge_result, "acknowledged", True)
@@ -7229,48 +7640,24 @@ async def deduct_otp_event_once_async(
                 await asyncio.sleep(0.08)
         if not (charge_result and getattr(charge_result, "matched_count", 0) > 0):
             logger.info(
-                "OTP session charge not applied for user %s (already charged or balance record missing)",
+                "OTP session charge not applied for user %s (balance record missing or insufficient)",
                 user_id)
-            # A matching marker means this is a retry of an already charged
-            # session. Check it before balance: the first charge may have
-            # reduced a 2-point wallet to zero, while later OTPs in the same
-            # session remain intentionally free.
-            # Do not classify from the in-memory cache. A charge can race a
-            # profile refresh, and the cache may not contain the durable marker.
-            latest_record = {}
-            try:
-                latest_doc = await col_users.find_one(
-                    {"_id": "referral_data"},
-                    {f"data.users.{user_key}": 1},
-                )
-                latest_users = (latest_doc.get("data", {}).get("users", {})
-                                if isinstance(latest_doc, dict) else {})
-                latest_record = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
-            except Exception as read_exc:
-                logger.warning("OTP charge readback failed for user %s (%s)",
-                               user_id, type(read_exc).__name__)
-            markers = latest_record.get("otp_charge_event_keys", []) if isinstance(latest_record, dict) else []
-            if charge_key in markers:
-                return False, max(0, int(latest_record.get("balance", 0) or 0)), "already_charged"
-            try:
-                latest_balance = max(0, int(latest_record.get("balance", 0) or 0))
-            except (TypeError, ValueError, OverflowError):
-                latest_balance = 0
-            cached_record = _ensure_user_record(referral_data, user_id)
-            cached_record["balance"] = latest_balance
-            if latest_record:
-                if isinstance(latest_record.get("balance_ledger"), list):
-                    cached_record["balance_ledger"] = copy.deepcopy(latest_record["balance_ledger"])
-            otp_cost = get_otp_cost()
+            # Definite non-match: release our marker so a later retry can
+            # charge once the wallet is funded.
+            await user_data_remove_otp_key(
+                user_id, "otp_charge_event_keys", charge_key)
+            latest_record, latest_balance = await _latest_user_balance_async(user_id)
+            _apply_wallet_snapshot_to_cache(user_id, latest_record)
             if latest_balance < otp_cost:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
                                user_id, latest_balance, otp_cost)
                 return False, latest_balance, "insufficient_balance"
             logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
+            # The marker is already claimed, so the fallback must not take one.
             fallback_charged = await deduct_user_balance_async(
                 user_id, get_otp_cost(), require_sufficient_balance=True,
-                charge_event_key=event_key,
+                charge_event_key=None,
                 allow_paused_active_session=True)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
@@ -7278,27 +7665,9 @@ async def deduct_otp_event_once_async(
                               else max(0, latest_balance - get_otp_cost())), "charged"
             return False, latest_balance, "balance_update_conflict"
 
-        latest_doc = await col_users.find_one(
-            {"_id": "referral_data"},
-            {f"data.users.{user_key}": 1},
-        )
-        latest_users = (latest_doc.get("data", {}).get("users", {})
-                        if isinstance(latest_doc, dict) else {})
-        snapshot = latest_users.get(user_key, {}) if isinstance(latest_users, dict) else {}
-        cached_users = referral_data.setdefault("users", {})
-        if not isinstance(cached_users, dict):
-            cached_users = {}
-            referral_data["users"] = cached_users
-        cached_record = cached_users.setdefault(user_key, {})
-        if not isinstance(cached_record, dict):
-            cached_record = {}
-            cached_users[user_key] = cached_record
-        cached_record.update(snapshot)
-        try:
-            balance_after = max(0, int(cached_record.get("balance", 0) or 0))
-        except (TypeError, ValueError, OverflowError):
-            balance_after = 0
-        cached_record["balance"] = balance_after
+        await user_data_inc(user_id, "otp_charged_number_count", 1)
+        snapshot, _balance = await _latest_user_balance_async(user_id)
+        balance_after = _apply_wallet_snapshot_to_cache(user_id, snapshot)
         return True, balance_after, "charged"
     except Exception as charge_exc:
         logger.exception("OTP session charge failed for user %s (%s)",
@@ -8689,43 +9058,202 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
             )
 
 
+def gift_claim_ref(code: str) -> str:
+    return f"{GIFT_CLAIM_LEDGER_REF_PREFIX}:{code}"
+
+
+async def load_gift_claim_receipt(user_id: int, code: str) -> Optional[Dict[str, Any]]:
+    """Read one gift-claim receipt from the `gift_claims` collection."""
+    doc = await col_gift_claims.find_one(
+        {"_id": str(int(user_id))}, {f"claims.{code}": 1})
+    claims = doc.get("claims") if isinstance(doc, dict) else None
+    if not isinstance(claims, dict):
+        return None
+    return _normalize_legacy_gift_receipt(claims.get(code))
+
+
+async def reserve_gift_claim_receipt(user_id: int, code: str, amount: int) -> str:
+    """Store a pending receipt before the wallet credit.
+
+    Returns ``reserved`` when this caller created the pending receipt,
+    ``exists`` when another writer already owns it and raises on real errors.
+    """
+    doc_id = str(int(user_id))
+    path = f"claims.{code}"
+    now = time.time()
+    update = {
+        "$set": {path: {"status": "pending", "amount": int(amount), "reserved_at": now},
+                 "updated_at": now},
+        "$setOnInsert": {"created_at": now},
+    }
+    for attempt in range(2):
+        try:
+            result = await col_gift_claims.update_one(
+                {"_id": doc_id, path: {"$exists": False}}, update, upsert=True)
+            if (getattr(result, "matched_count", 0)
+                    or getattr(result, "upserted_id", None) is not None):
+                return "reserved"
+            return "exists"
+        except Exception as exc:
+            if getattr(exc, "code", None) == 11000 and attempt == 0:
+                continue
+            raise
+    return "exists"
+
+
+def _ledger_gift_claim_balance(record: Any, ref: str) -> Optional[int]:
+    ledger = record.get("balance_ledger") if isinstance(record, dict) else None
+    if not isinstance(ledger, list):
+        return None
+    for entry in reversed(ledger):
+        if isinstance(entry, dict) and entry.get("gift_ref") == ref:
+            try:
+                return max(0, int(entry.get("balance_after", 0) or 0))
+            except (TypeError, ValueError, OverflowError):
+                return None
+    return None
+
+
+async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[bool, int]:
+    """Credit a gift reward to the wallet at most once per claim reference.
+
+    The credit and a ledger event carrying the claim reference are written in
+    one atomic pipeline update on the wallet document. A retry after a lost
+    reply finds the reference in the ledger and reports the earlier credit
+    instead of adding the reward a second time.
+    """
+    reward = int(reward)
+    user_key = str(int(user_id))
+    # Filters/projections use plain paths; pipeline expressions carry exactly
+    # one leading "$" ("$$name" is a MongoDB variable reference and invalid).
+    user_field = f"data.users.{user_key}"
+    balance_path = f"$data.users.{user_key}.balance"
+    ledger_path = f"$data.users.{user_key}.balance_ledger"
+    ref = gift_claim_ref(code)
+    current_balance = {"$convert": {
+        "input": {"$ifNull": [balance_path, 0]},
+        "to": "long", "onError": 0, "onNull": 0,
+    }}
+    new_balance = {"$add": [current_balance, reward]}
+    ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+    event = {
+        "kind": "gift_code_claim",
+        "amount": reward,
+        "balance_after": copy.deepcopy(new_balance),
+        "actor_id": None,
+        "code": code,
+        "gift_ref": ref,
+        "note": "Gift code claimed",
+        "at": time.time(),
+    }
+    try:
+        credited = await col_users.find_one_and_update(
+            {"_id": "referral_data",
+             user_field: {"$exists": True},
+             f"{user_field}.balance_ledger": {"$not": {"$elemMatch": {"gift_ref": ref}}}},
+            [{"$set": {
+                f"{user_field}.balance": new_balance,
+                f"{user_field}.balance_ledger": {"$slice": [
+                    {"$concatArrays": [ledger_expr, [event]]}, -100]},
+            }}],
+            return_document=ReturnDocument.AFTER,
+            projection={user_field: 1},
+        )
+        if isinstance(credited, dict):
+            credited_data = credited.get("data", {}) if isinstance(credited.get("data"), dict) else {}
+            credited_user = credited_data.get("users", {}).get(user_key) if isinstance(credited_data.get("users"), dict) else None
+            if isinstance(credited_user, dict):
+                balance = _ledger_gift_claim_balance(credited_user, ref)
+                if balance is None:
+                    try:
+                        balance = max(0, int(credited_user.get("balance", 0) or 0))
+                    except (TypeError, ValueError, OverflowError):
+                        balance = 0
+                cached_record = _ensure_user_record(referral_data, user_id)
+                cached_record["balance"] = balance
+                return True, balance
+    except Exception as exc:
+        logger.warning("Gift wallet update response uncertain for %s (%s)", user_id, type(exc).__name__)
+    # Confirm the durable outcome: an earlier (or just committed) credit leaves
+    # its reference in the ledger, otherwise the wallet was not changed.
+    try:
+        confirmed = await col_users.find_one(
+            {"_id": "referral_data"}, {user_field: 1})
+    except Exception as exc:
+        logger.warning("Gift claim confirmation failed for %s (%s)", user_id, type(exc).__name__)
+        return False, 0
+    confirmed_data = confirmed.get("data", {}) if isinstance(confirmed, dict) else {}
+    confirmed_users = confirmed_data.get("users") if isinstance(confirmed_data, dict) else None
+    confirmed_user = confirmed_users.get(user_key) if isinstance(confirmed_users, dict) else None
+    if not isinstance(confirmed_user, dict):
+        return False, 0
+    ledger_balance = _ledger_gift_claim_balance(confirmed_user, ref)
+    if ledger_balance is not None:
+        _ensure_user_record(referral_data, user_id)["balance"] = ledger_balance
+        return True, ledger_balance
+    return False, 0
+
+
+async def finalize_gift_claim_receipt(user_id: int, code: str, balance_after: int,
+                                      amount: int) -> bool:
+    """Mark a receipt credited after the wallet credit is durable."""
+    doc_id = str(int(user_id))
+    path = f"claims.{code}"
+    now = time.time()
+    try:
+        result = await col_gift_claims.update_one(
+            {"_id": doc_id},
+            {"$set": {path: {"status": "credited", "amount": int(amount),
+                             "balance_after": int(balance_after), "claimed_at": now},
+                      "updated_at": now},
+             "$setOnInsert": {"created_at": now}},
+            upsert=True,
+        )
+        return (getattr(result, "acknowledged", True) is not False
+                and (getattr(result, "matched_count", 0) > 0
+                     or getattr(result, "upserted_id", None) is not None))
+    except Exception as exc:
+        logger.warning("Gift claim receipt finalize failed for %s/%s (%s)",
+                       user_id, code, type(exc).__name__)
+        return False
+
+
 async def claim_gift_code_atomic(
     user_id: int, code: str, reward: int, max_users: int,
-    initial_user_record: Optional[Dict[str, Any]] = None,
+    initial_receipt: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, int]:
     """Reserve one code slot and credit the wallet exactly once.
 
-    The user receipt and balance are one atomic update in referral_data. If a
-    Mongo reply is lost, the receipt lets a retry confirm the credit without
-    applying it twice. A code reservation left pending by a crash is resumable.
+    The gift-code slot reservation stays on the `gift_codes` document. The
+    per-user receipt now lives in the `gift_claims` collection: a pending
+    receipt is written before the credit and marked credited afterwards. The
+    wallet credit itself is guarded by a claim reference in the balance
+    ledger, so a lost Mongo reply or an interrupted retry never credits twice.
+    A code reservation left pending by a crash is resumable.
     """
     user_key = str(user_id)
     code_path = f"data.{code}"
     claimed_path = f"{code_path}.claimed_by"
     status_path = f"{code_path}.claim_status.{user_key}"
-    receipt_path = f"data.users.{user_key}.gift_claims.{code}"
     now_ms = time.time()
     now_seconds = int(now_ms)
 
     try:
-        if initial_user_record is None:
-            user_doc = await col_users.find_one(
-                {"_id": "referral_data"},
-                {f"data.users.{user_key}.gift_claims.{code}": 1,
-                 f"data.users.{user_key}.balance": 1},
-            )
-            user_data = user_doc.get("data", {}) if isinstance(user_doc, dict) else {}
-            user_record = user_data.get("users", {}).get(user_key, {}) if isinstance(user_data, dict) else {}
+        if initial_receipt is None:
+            existing_receipt = await load_gift_claim_receipt(user_id, code)
         else:
-            user_record = initial_user_record
-        old_claims = user_record.get("gift_claims", {}) if isinstance(user_record, dict) else {}
-        old_receipt = old_claims.get(code) if isinstance(old_claims, dict) else None
-        if isinstance(old_receipt, dict) and old_receipt:
+            existing_receipt = _normalize_legacy_gift_receipt(initial_receipt)
+        if (isinstance(existing_receipt, dict)
+                and existing_receipt.get("status") == "credited"):
             await col_gift_codes.update_one(
                 {"_id": "gift_codes", code_path: {"$exists": True}},
                 {"$set": {status_path: "credited"}},
             )
-            balance = max(0, int(old_receipt.get("balance_after", user_record.get("balance", 0)) or 0))
+            try:
+                balance = max(0, int(existing_receipt.get(
+                    "balance_after", get_user_balance(user_id)) or 0))
+            except (TypeError, ValueError, OverflowError):
+                balance = get_user_balance(user_id)
             return "claimed", balance
 
         reserve_filter = {
@@ -8783,62 +9311,36 @@ async def claim_gift_code_atomic(
             return "limit_exceeded", 0
 
         gift_codes_data[code] = reserved_info
-        user_path = f"data.users.{user_key}"
-        balance_path = f"{user_path}.balance"
-        gift_total_path = f"{user_path}.gift_balance_total"
-        current_balance = {"$convert": {
-            "input": {"$ifNull": [f"${balance_path}", 0]},
-            "to": "long", "onError": 0, "onNull": 0,
-        }}
-        current_gift_total = {"$convert": {
-            "input": {"$ifNull": [f"${gift_total_path}", 0]},
-            "to": "long", "onError": 0, "onNull": 0,
-        }}
-        credited_user = None
-        try:
-            credited = await col_users.find_one_and_update(
-                {"_id": "referral_data", user_path: {"$exists": True},
-                 receipt_path: {"$exists": False}},
-                [{"$set": {
-                    balance_path: {"$add": [current_balance, int(reward)]},
-                    gift_total_path: {"$add": [current_gift_total, int(reward)]},
-                    receipt_path: {
-                        "amount": int(reward),
-                        "balance_after": {"$add": [current_balance, int(reward)]},
-                        "claimed_at": now_seconds,
-                    },
-                }}],
-                return_document=ReturnDocument.AFTER,
-                projection={user_path: 1},
-            )
-            credited_data = credited.get("data", {}) if isinstance(credited, dict) else {}
-            credited_user = credited_data.get("users", {}).get(user_key) if isinstance(credited_data, dict) else None
-        except Exception as exc:
-            logger.warning("Gift wallet update response uncertain for %s (%s)", user_id, type(exc).__name__)
+        reserve_status = await reserve_gift_claim_receipt(user_id, code, reward)
+        if reserve_status == "exists":
+            # Another writer owns the receipt (a concurrent retry). Replay a
+            # committed receipt; otherwise resume its pending credit.
+            receipt = await load_gift_claim_receipt(user_id, code)
+            if (isinstance(receipt, dict) and receipt.get("status") == "credited"):
+                await col_gift_codes.update_one(
+                    {"_id": "gift_codes", code_path: {"$exists": True}},
+                    {"$set": {status_path: "credited"}},
+                )
+                reserved_info.setdefault("claim_status", {})[user_key] = "credited"
+                try:
+                    balance = max(0, int(receipt.get(
+                        "balance_after", get_user_balance(user_id)) or 0))
+                except (TypeError, ValueError, OverflowError):
+                    balance = get_user_balance(user_id)
+                return "claimed", balance
 
-        if not isinstance(credited_user, dict):
-            confirmed = await col_users.find_one(
-                {"_id": "referral_data"},
-                {user_path: 1},
-            )
-            confirmed_data = confirmed.get("data", {}) if isinstance(confirmed, dict) else {}
-            confirmed_user = confirmed_data.get("users", {}).get(user_key, {}) if isinstance(confirmed_data, dict) else {}
-            confirmed_claims = confirmed_user.get("gift_claims", {}) if isinstance(confirmed_user, dict) else {}
-            confirmed_receipt = confirmed_claims.get(code) if isinstance(confirmed_claims, dict) else None
-            if isinstance(confirmed_receipt, dict) and confirmed_receipt:
-                credited_user = confirmed_user
-            else:
-                return "save_failed", 0
-
+        credited_ok, balance_after = await credit_gift_claim_once(user_id, code, reward)
+        if not credited_ok:
+            # Keep the pending receipt and code reservation; a retry resumes
+            # safely and never credits twice.
+            return "save_failed", 0
+        await finalize_gift_claim_receipt(user_id, code, balance_after, reward)
         await col_gift_codes.update_one(
             {"_id": "gift_codes", code_path: {"$exists": True}},
             {"$set": {status_path: "credited"}},
         )
         reserved_info.setdefault("claim_status", {})[user_key] = "credited"
-        user_claims = credited_user.get("gift_claims", {})
-        user_receipt = user_claims.get(code, {}) if isinstance(user_claims, dict) else {}
-        balance = max(0, int(user_receipt.get("balance_after", credited_user.get("balance", 0)) or 0))
-        return "claimed", balance
+        return "claimed", balance_after
     except Exception as exc:
         logger.error("Gift code claim failed for user %s (%s)", user_id, type(exc).__name__)
         return "save_failed", 0
@@ -14515,27 +15017,20 @@ async def handle_incoming_text_or_file(
                 return
             # A saved receipt wins over later expiry or eligibility changes:
             # retries must confirm the earlier credit, never reject or add it twice.
+            # Receipts are stored in the `gift_claims` collection.
             user_str = str(user_id)
             try:
-                user_doc = await col_users.find_one(
-                    {"_id": "referral_data"},
-                    {f"data.users.{user_str}": 1},
-                )
-                user_data = user_doc.get("data", {}) if isinstance(user_doc, dict) else {}
-                initial_user_record = (
-                    user_data.get("users", {}).get(user_str, {})
-                    if isinstance(user_data, dict) else {})
+                initial_receipt = await load_gift_claim_receipt(user_id, code)
             except Exception as exc:
                 logger.warning("Gift claim receipt lookup failed for %s (%s)", user_id, type(exc).__name__)
                 await send_gift_claim_reply(update.message,
                     "⚠️ Gift code service abhi busy hai. Thodi der baad wahi code dobara bhejein.")
                 return
-            old_claims = initial_user_record.get("gift_claims", {}) if isinstance(initial_user_record, dict) else {}
-            old_receipt = old_claims.get(code) if isinstance(old_claims, dict) else None
-            if isinstance(old_receipt, dict) and old_receipt:
-                amount = max(0, int(old_receipt.get("amount", 0) or 0))
-                balance_after = max(0, int(old_receipt.get(
-                    "balance_after", initial_user_record.get("balance", 0)) or 0))
+            if (isinstance(initial_receipt, dict)
+                    and initial_receipt.get("status") == "credited"):
+                amount = max(0, int(initial_receipt.get("amount", 0) or 0))
+                balance_after = max(0, int(initial_receipt.get(
+                    "balance_after", get_user_balance(user_id)) or 0))
                 referral_data.setdefault("users", {}).setdefault(user_str, {})["balance"] = balance_after
                 await send_gift_claim_reply(update.message,
                     f"🎁 <b>Success! Gift code pehle hi claim ho chuka hai. +{amount} balance confirm hai.</b>\n"
@@ -14625,7 +15120,7 @@ async def handle_incoming_text_or_file(
             except (TypeError, ValueError, OverflowError):
                 max_users = 1
             claim_status, balance_after = await claim_gift_code_atomic(
-                user_id, code, reward_bal, max_users, initial_user_record)
+                user_id, code, reward_bal, max_users, initial_receipt)
             if claim_status != "claimed":
                 message = {
                     "already_claimed": "⚠️ Aap yeh gift code pehle hi claim kar chuke hain!",

@@ -1,3 +1,5 @@
+"""Profile writes must never move OTP keys / gift receipts back into `users`."""
+
 import ast
 import asyncio
 import copy
@@ -5,7 +7,7 @@ import logging
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 
 class CaptureUsersCollection:
@@ -17,62 +19,92 @@ class CaptureUsersCollection:
         return SimpleNamespace(acknowledged=True, matched_count=1, upserted_id=None)
 
 
-class GiftClaimReceiptPreservationTest(unittest.TestCase):
-    def test_stale_profile_write_uses_receipt_from_current_mongo_record(self):
+LEGACY_OTP_USER_FIELDS = (
+    "otp_charge_event_keys",
+    "otp_manual_charge_keys",
+    "otp_charged_number_count",
+    "otp_historical_number_count",
+    "otp_number_charge_v1",
+    "watch_number_charged_count",
+)
+LEGACY_GIFT_USER_FIELDS = (
+    "gift_claims",
+    "gift_balance_total",
+    "gift_balance_reset_total",
+)
+LEGACY_SPLIT_USER_FIELDS = LEGACY_OTP_USER_FIELDS + LEGACY_GIFT_USER_FIELDS
+
+
+class SplitUserStoragePersistenceTest(unittest.TestCase):
+    def _load_persist(self, users):
         source_path = Path(__file__).resolve().parents[1] / "krishna.py"
         module = ast.parse(source_path.read_text(encoding="utf-8"))
-        function = next(
+        functions = [
+            node for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "strip_split_user_fields"
+        ] + [
+            node for node in module.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_legacy_split_unset_stage"
+        ] + [
             node for node in module.body
             if isinstance(node, ast.AsyncFunctionDef)
             and node.name == "persist_referral_user_entry"
-        )
-
-        users = CaptureUsersCollection()
+        ]
+        self.assertEqual(len(functions), 3)
         namespace = {
             "Any": Any,
             "Dict": Dict,
+            "List": List,
             "copy": copy,
             "col_users": users,
-            "logger": logging.getLogger("gift-claim-receipt-test"),
+            "logger": logging.getLogger("split-user-persist-test"),
+            "LEGACY_SPLIT_USER_FIELDS": LEGACY_SPLIT_USER_FIELDS,
         }
-        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source_path), "exec"), namespace)
+        exec(compile(ast.Module(body=functions, type_ignores=[]),
+                     str(source_path), "exec"), namespace)
+        return namespace["persist_referral_user_entry"]
 
+    def test_profile_writes_strip_split_fields_and_unset_legacy_copies(self):
+        users = CaptureUsersCollection()
+        persist = self._load_persist(users)
         stale_snapshot = {
             "balance": 100,
             "profile_name": "stale cache",
-            # Receipt absent in this stale snapshot; it must not erase Mongo's receipt.
+            # Fields that now live in `user_data` / `gift_claims` must never be
+            # written back into the shared users document.
+            "gift_claims": {"OLD": {"amount": 5}},
+            "otp_charge_event_keys": ["abc"],
+            "otp_charged_number_count": 3,
+            "watch_number_charged_count": 2,
         }
-        saved = asyncio.run(namespace["persist_referral_user_entry"]("987654321", stale_snapshot))
+        saved = asyncio.run(persist("987654321", stale_snapshot))
 
         self.assertTrue(saved)
         self.assertIsNotNone(users.update)
-        merge = users.update[0]["$set"]["data.users.987654321"]["$mergeObjects"]
+        stages = users.update
+        merge = stages[0]["$set"]["data.users.987654321"]["$mergeObjects"]
         protected = merge[2]
-        receipt_path = "$data.users.987654321.gift_claims"
-        total_path = "$data.users.987654321.gift_balance_total"
+        self.assertNotIn("gift_claims", protected)
+        self.assertNotIn("gift_balance_total", protected)
+        self.assertIn("balance", protected)
+        self.assertEqual(merge[1]["$literal"],
+                         {"balance": 100, "profile_name": "stale cache"})
 
-        # These expressions are evaluated by Mongo against the latest persisted
-        # record (not against the stale `incoming` snapshot) and are merged last.
-        self.assertEqual(protected["gift_claims"], {"$ifNull": [receipt_path, {}]})
-        self.assertEqual(protected["gift_balance_total"], {
-            "$convert": {
-                "input": {"$ifNull": [total_path, 0]},
-                "to": "long",
-                "onError": 0,
-                "onNull": 0,
-            }
-        })
-        self.assertEqual(merge[1], {"$literal": stale_snapshot})
+        unset_paths = stages[-1]["$unset"]
+        for field in LEGACY_SPLIT_USER_FIELDS:
+            self.assertIn(f"data.users.987654321.{field}", unset_paths)
+        # The caller's snapshot itself must not be mutated.
+        self.assertIn("gift_claims", stale_snapshot)
 
-        persisted_receipt = {"amount": 25, "balance_after": 125, "claimed_at": 1}
-        resolved_protected_receipt = persisted_receipt  # $ifNull(current Mongo value, {})
-        final_record = {
-            **{"gift_claims": persisted_receipt, "gift_balance_total": 25},
-            **stale_snapshot,
-            "gift_claims": resolved_protected_receipt,
-        }
-        self.assertEqual(final_record["gift_claims"], persisted_receipt)
-        self.assertEqual(final_record["gift_balance_total"], 25)
+    def test_wallet_protection_fields_remain(self):
+        users = CaptureUsersCollection()
+        persist = self._load_persist(users)
+        asyncio.run(persist("42", {"balance": 1}))
+        protected = users.update[0]["$set"]["data.users.42"]["$mergeObjects"][2]
+        for field in ("balance", "refs", "referred", "referrer_id",
+                      "referral_rewarded", "referral_access_until",
+                      "balance_ledger"):
+            self.assertIn(field, protected)
 
 
 if __name__ == "__main__":

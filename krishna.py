@@ -141,7 +141,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 OWNER_ID = int(os.getenv("OWNER_ID", "8672932823"))
 NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
-TEST_PAGE_URL = "https://coverage-madrid-reflections-crystal.trycloudflare.com"
+TEST_PAGE_URL = "https://peas-composed-handed-francis.trycloudflare.com"
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -3177,16 +3177,11 @@ def gift_mode_blocked_text() -> str:
 
 
 def build_gift_mode_keyboard() -> InlineKeyboardMarkup:
-    # Panel URL set hai to Claim button website kholta hai (claim site
-    # se, bot free rehta hai); warna purana bot claim flow (fallback).
-    if GIFT_PANEL_URL:
-        claim_button = InlineKeyboardButton(
-            btn_fancy(title_case("Claim Gift Code")),
-            web_app={"url": GIFT_PANEL_URL})
-    else:
-        claim_button = InlineKeyboardButton(
-            btn_fancy(title_case("Claim Gift Code")),
-            callback_data="claim_gift_prompt")
+    # Claim button default website kholta hai (claim site se, bot free
+    # rehta hai); KRISHNA_PANEL_URL set ho to wahi use hota hai.
+    claim_button = InlineKeyboardButton(
+        btn_fancy(title_case("Claim Gift Code")),
+        web_app={"url": GIFT_PANEL_URL or TEST_PAGE_URL})
     return InlineKeyboardMarkup([
         [claim_button],
         [InlineKeyboardButton(
@@ -3200,7 +3195,7 @@ def gift_mode_welcome_text(user_first_name: str = "") -> str:
     greeting = f"{fancy('Welcome')}, <b>{html.escape(name)}</b>! 🎁" if name else "🎁"
     claim_line = (
         'Gift code hai to Claim Gift Code dabayein, website khulegi — wahan code daalke claim karein, balance turant add ho jayega.'
-        if GIFT_PANEL_URL else
+        if (GIFT_PANEL_URL or TEST_PAGE_URL) else
         'Gift code hai to Claim Gift Code dabakar code bhejein aur balance payein.')
     return (
         f"{greeting}\n\n"

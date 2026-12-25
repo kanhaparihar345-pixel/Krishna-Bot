@@ -936,6 +936,18 @@ def strip_split_user_fields(record: Any) -> Any:
     return cleaned
 
 
+async def _user_data_update_one_with_retry(query: Dict[str, Any], update: Dict[str, Any],
+                                           upsert: bool = True):
+    """Retry an upsert once when a concurrent writer wins the _id insert race."""
+    for attempt in range(2):
+        try:
+            return await col_user_data.update_one(query, update, upsert=upsert)
+        except Exception as exc:
+            if attempt == 0 and getattr(exc, "code", None) == 11000:
+                continue
+            raise
+
+
 def _legacy_split_unset_stage(user_id: str) -> Dict[str, List[str]]:
     return {"$unset": [f"data.users.{user_id}.{field}"
                        for field in LEGACY_SPLIT_USER_FIELDS]}
@@ -955,19 +967,10 @@ async def user_data_add_otp_key(user_id: Any, field: str, key: str,
         "$push": {field: {"$each": [key], "$slice": -max(1, int(limit))}},
         "$set": {"updated_at": time.time()},
     }
-    for attempt in range(2):
-        try:
-            result = await col_user_data.update_one(query, update, upsert=True)
-            if (getattr(result, "matched_count", 0)
-                    or getattr(result, "upserted_id", None) is not None):
-                return "added"
-            return "exists"
-        except Exception as exc:
-            # A concurrent request can insert the document between the filter
-            # check and the upsert. Retry once against the existing document.
-            if getattr(exc, "code", None) == 11000 and attempt == 0:
-                continue
-            raise
+    result = await _user_data_update_one_with_retry(query, update, upsert=True)
+    if (getattr(result, "matched_count", 0)
+            or getattr(result, "upserted_id", None) is not None):
+        return "added"
     return "exists"
 
 
@@ -984,7 +987,7 @@ async def user_data_remove_otp_key(user_id: Any, field: str, key: str) -> None:
 async def user_data_inc(user_id: Any, field: str, amount: int) -> None:
     """Adjust a numeric counter in `user_data` (best effort, logged)."""
     try:
-        await col_user_data.update_one(
+        await _user_data_update_one_with_retry(
             {"_id": _split_doc_id(user_id)},
             {"$inc": {field: int(amount)}, "$set": {"updated_at": time.time()}},
             upsert=True,
@@ -1092,12 +1095,17 @@ async def migrate_split_user_fields_from_mongo() -> Dict[str, int]:
             gift_fields = {field: record[field] for field in LEGACY_GIFT_USER_FIELDS
                            if field in record}
             if otp_fields:
-                await col_user_data.update_one(
+                await _user_data_update_one_with_retry(
                     {"_id": user_key},
-                    {"$setOnInsert": {**otp_fields, "created_at": now},
+                    {"$setOnInsert": {"created_at": now},
                      "$set": {"updated_at": now}},
                     upsert=True,
                 )
+                for field, value in otp_fields.items():
+                    await col_user_data.update_one(
+                        {"_id": user_key, field: {"$exists": False}},
+                        {"$set": {field: value}},
+                    )
                 stats["otp_fields"] += len(otp_fields)
             if gift_fields:
                 operations = [UpdateOne(
@@ -1473,7 +1481,7 @@ async def reconcile_historical_otp_number_charges() -> None:
                     logger.info(
                         "Historical OTP reconciliation charged user %s: %s numbers x %s = -%s points",
                         uid, number_count, otp_cost, total_charge)
-                await col_user_data.update_one(
+                await _user_data_update_one_with_retry(
                     {"_id": user_key},
                     {"$set": {OTP_RECONCILIATION_VERSION: True,
                               "otp_historical_number_count": number_count,

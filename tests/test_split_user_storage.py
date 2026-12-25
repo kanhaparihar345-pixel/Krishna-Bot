@@ -56,7 +56,8 @@ def load_functions(function_names, constant_names, namespace):
 
 
 SPLIT_FUNCTIONS = (
-    "_split_doc_id", "strip_split_user_fields", "_legacy_split_unset_stage",
+    "_split_doc_id", "strip_split_user_fields",
+    "_user_data_update_one_with_retry", "_legacy_split_unset_stage",
     "user_data_add_otp_key", "user_data_remove_otp_key", "user_data_inc",
     "_normalize_legacy_gift_receipt", "_legacy_gift_receipt_amounts",
     "gift_claim_history_total", "_unset_legacy_split_fields",
@@ -408,6 +409,13 @@ class SplitUserStorageTest(unittest.TestCase):
         self.assertEqual(status, "added")
         self.assertEqual(self.user_data.docs["8"]["otp_charge_event_keys"], ["hash-x"])
 
+    def test_user_data_counter_survives_concurrent_upsert(self):
+        self.user_data.duplicate_once = True
+        increment = self.ns["user_data_inc"]
+        asyncio.run(increment(18, "otp_charged_number_count", 1))
+        self.assertEqual(self.user_data.docs["18"]["otp_charged_number_count"], 1)
+        self.assertEqual(len(self.user_data.calls), 2)
+
     def test_otp_key_list_is_bounded(self):
         add_key = self.ns["user_data_add_otp_key"]
         for index in range(5):
@@ -437,6 +445,20 @@ class SplitUserStorageTest(unittest.TestCase):
         self.assertEqual(self.gift_claims.docs["1"]["gift_balance_total"], 20)
         # A user without legacy fields is untouched.
         self.assertEqual(users.doc["data"]["users"]["2"], {"balance": 5})
+
+    def test_migration_retries_user_data_upsert_duplicate_key(self):
+        users = FakeUsersAggregateCollection({
+            "18": {"balance": 1, "otp_charged_number_count": 4},
+        })
+        self.ns["col_users"] = users
+        self.user_data.duplicate_once = True
+        stats = asyncio.run(self.ns["migrate_split_user_fields_from_mongo"]())
+        self.assertEqual(stats["users_migrated"], 1)
+        self.assertEqual(self.user_data.docs["18"]["otp_charged_number_count"], 4)
+        self.assertEqual(len(self.user_data.calls), 3)
+        self.assertTrue(self.user_data.calls[0][3])
+        self.assertTrue(self.user_data.calls[1][3])
+        self.assertFalse(self.user_data.calls[2][3])
 
     def test_migration_is_idempotent(self):
         users = FakeUsersAggregateCollection({"1": {"balance": 1, "gift_claims": {

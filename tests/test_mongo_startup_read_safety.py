@@ -118,6 +118,15 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
             self.source,
         )
 
+    def test_both_mongo_clients_enable_zlib_wire_compression(self):
+        self.assertIn('MONGO_COMPRESSORS = "zlib"', self.source)
+        self.assertIn("MONGO_ZLIB_COMPRESSION_LEVEL = 1", self.source)
+        self.assertEqual(
+            self.source.count("compressors=MONGO_COMPRESSORS,"), 2)
+        self.assertEqual(
+            self.source.count(
+                "zlibCompressionLevel=MONGO_ZLIB_COMPRESSION_LEVEL,"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

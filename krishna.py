@@ -182,8 +182,13 @@ TELEGRAM_HTTP_READ_TIMEOUT = _bounded_env_float(
 MONGO_URI = os.getenv("MONGO_URI", "").strip()
 if not MONGO_URI:
     raise RuntimeError("MONGO_URI environment variable is required")
+# Compress large state reads on the wire; this does not change stored BSON.
+MONGO_COMPRESSORS = "zlib"
+MONGO_ZLIB_COMPRESSION_LEVEL = 1
 mongo_client = AsyncIOMotorClient(
     MONGO_URI,
+    compressors=MONGO_COMPRESSORS,
+    zlibCompressionLevel=MONGO_ZLIB_COMPRESSION_LEVEL,
     maxPoolSize=MONGO_MAX_POOL_SIZE,
     minPoolSize=MONGO_MIN_POOL_SIZE,
     maxIdleTimeMS=50000,
@@ -205,6 +210,8 @@ def replace_closed_mongo_client() -> None:
     global mongo_client, db
     mongo_client = AsyncIOMotorClient(
         MONGO_URI,
+        compressors=MONGO_COMPRESSORS,
+        zlibCompressionLevel=MONGO_ZLIB_COMPRESSION_LEVEL,
         maxPoolSize=MONGO_MAX_POOL_SIZE,
         minPoolSize=MONGO_MIN_POOL_SIZE,
         maxIdleTimeMS=50000,

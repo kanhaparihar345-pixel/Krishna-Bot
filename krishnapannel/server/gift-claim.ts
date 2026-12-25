@@ -153,6 +153,10 @@ const SETTINGS_CACHE_MS = 60_000;
 interface CodeCacheEntry { info: GiftInfo; at: number }
 const codeCache = new Map<string, CodeCacheEntry>();
 const codeReadsInFlight = new Map<string, Promise<BotDocument | null>>();
+// Collapse retries/double-clicks for one account/code into one database
+// transaction per process. The MongoDB guards below remain authoritative
+// across workers and restarts.
+const claimsInFlight = new Map<string, Promise<GiftClaimResult>>();
 type SettingsCache = { adminIds: Set<string>; exemptIds: Set<string>; at: number };
 let settingsCache: SettingsCache | null = null;
 let settingsReadInFlight: Promise<SettingsCache> | null = null;
@@ -213,7 +217,24 @@ async function cachedSettings(db: Db, nowMs: number) {
  * entirely. Deposit/invite audiences read the deposit document but
  * only until this user's paid entry is found (early exit).
  */
-export async function claimGiftCode(
+export function claimGiftCode(
+  db: Db,
+  command: { userId: string; code: string; nowMs: number },
+): Promise<GiftClaimResult> {
+  const key = `${command.userId}:${command.code}`;
+  const existing = claimsInFlight.get(key);
+  if (existing) return existing;
+
+  const pending = claimGiftCodeOnce(db, command);
+  claimsInFlight.set(key, pending);
+  void pending.then(
+    () => { if (claimsInFlight.get(key) === pending) claimsInFlight.delete(key); },
+    () => { if (claimsInFlight.get(key) === pending) claimsInFlight.delete(key); },
+  );
+  return pending;
+}
+
+async function claimGiftCodeOnce(
   db: Db,
   command: { userId: string; code: string; nowMs: number },
 ): Promise<GiftClaimResult> {

@@ -141,7 +141,7 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 OWNER_ID = int(os.getenv("OWNER_ID", "8672932823"))
 NOBELOTS_API_BASE = "https://famapp.nobelots.cv"
-TEST_PAGE_URL = "https://spears-teens-rides-workforce.trycloudflare.com"
+TEST_PAGE_URL = "https://peas-composed-handed-francis.trycloudflare.com"
 
 
 def _bounded_env_int(name: str, default: int, minimum: int, maximum: int) -> int:

@@ -87,6 +87,21 @@ describe('Gift claim durability', () => {
     expect(settings.findOne).toHaveBeenCalledTimes(2);
   });
 
+  it('coalesces simultaneous retries for the same user and code', async () => {
+    const code = `SAME_USER_BURST_${Date.now()}`;
+    const { db, giftCodes } = mockDb({
+      userRecord: { verification_status: 'verified', balance: 10 },
+      giftInfo: { balance: 15, max_users: 100, audience: 'all', claimed_by: [] },
+    });
+
+    const results = await Promise.all(Array.from({ length: 4 }, () =>
+      claimGiftCode(db, { userId, code, nowMs: Date.now() })));
+
+    expect(results).toHaveLength(4);
+    expect(results.every((result) => result === results[0])).toBe(true);
+    expect(giftCodes.findOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
   it('replays a saved receipt as success without crediting a second time', async () => {
     const code = `REPLAY_TEST_${Date.now()}`;
     // Legacy receipts without a status were written only after the credit.

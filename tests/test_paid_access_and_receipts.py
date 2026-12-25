@@ -1,0 +1,154 @@
+"""Regression tests for paid-access balance gating and Fast receipt review."""
+
+import ast
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_PATH = ROOT / "krishna.py"
+SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+def module_constant(name):
+    for node in TREE.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets):
+            return eval(compile(ast.Expression(node.value), str(SOURCE_PATH), "eval"),
+                        {"__builtins__": {}})
+    raise AssertionError(f"Missing module constant: {name}")
+
+
+def load_functions(names, namespace):
+    wanted = set(names)
+    nodes = [node for node in TREE.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+             and node.name in wanted]
+    if len(nodes) != len(wanted):
+        found = {node.name for node in nodes}
+        raise AssertionError(f"Missing functions: {wanted - found}")
+    exec(compile(ast.fix_missing_locations(ast.Module(
+        body=nodes, type_ignores=[])), str(SOURCE_PATH), "exec"), namespace)
+    return namespace
+
+
+class PaidAccessAndReceiptTests(unittest.TestCase):
+    def test_balance_floor_blocks_zero_one_and_two_but_allows_three(self):
+        ns = load_functions(
+            ("paid_balance_meets_minimum", "can_use_paid_service"),
+            {"Any": Any, "MINIMUM_PAID_BALANCE": 3,
+             "is_free_mode_active": lambda: False,
+             "has_referral_time_access": lambda _uid: False,
+             "get_user_balance": lambda uid: balances[uid],
+             "has_referral_or_successful_deposit": lambda _uid: True},
+        )
+        balances = {0: 0, 1: 1, 2: 2, 3: 3}
+        for user_id in (0, 1, 2):
+            with self.subTest(balance=balances[user_id]):
+                self.assertFalse(ns["can_use_paid_service"](user_id))
+        self.assertTrue(ns["can_use_paid_service"](3))
+        self.assertFalse(ns["paid_balance_meets_minimum"]("invalid"))
+
+    def test_free_mode_and_referral_time_exemptions_are_preserved(self):
+        balance = {7: 0}
+        ns = load_functions(
+            ("paid_balance_meets_minimum", "can_use_paid_service"),
+            {"Any": Any, "MINIMUM_PAID_BALANCE": 3,
+             "is_free_mode_active": lambda: free_mode[0],
+             "has_referral_time_access": lambda uid: uid in time_users,
+             "get_user_balance": lambda uid: balance[uid],
+             "has_referral_or_successful_deposit": lambda _uid: False},
+        )
+        free_mode = [True]
+        time_users = set()
+        self.assertTrue(ns["can_use_paid_service"](7))
+        free_mode[0] = False
+        time_users.add(7)
+        self.assertTrue(ns["can_use_paid_service"](7))
+        time_users.clear()
+        self.assertFalse(ns["can_use_paid_service"](7))
+
+    def test_fast_photo_stages_evidence_but_never_credits(self):
+        ns = load_functions(
+            ("fast_receipt_upload_available", "is_fast_receipt_manual_review",
+             "stage_fast_deposit_receipt", "manual_deposit_action_allowed"),
+            {"Any": Any, "time": time,
+             "_analytics_payment_mode": lambda info: info.get("mode", "autopay")},
+        )
+        request = {
+            "mode": "autopay", "status": "pending", "user_id": 41,
+            "verification_failures": 1, "utr": "UPI123",
+        }
+        self.assertTrue(ns["fast_receipt_upload_available"](request, 41))
+        self.assertFalse(ns["manual_deposit_action_allowed"](request, "approve"))
+        self.assertTrue(ns["stage_fast_deposit_receipt"](request, 41, "telegram-file-id"))
+        self.assertEqual(request["status"], "awaiting_approval")
+        self.assertEqual(request["screenshot_file_id"], "telegram-file-id")
+        self.assertNotIn("paid", request["status"])
+        self.assertNotIn("balance", request)
+        self.assertTrue(ns["is_fast_receipt_manual_review"](request))
+        self.assertTrue(ns["manual_deposit_action_allowed"](request, "approve"))
+        self.assertTrue(ns["manual_deposit_action_allowed"](request, "reject"))
+
+    def test_receipt_review_requires_failed_verification_receipt_and_utr(self):
+        ns = load_functions(
+            ("is_fast_receipt_manual_review", "manual_deposit_action_allowed"),
+            {"Any": Any,
+             "_analytics_payment_mode": lambda info: info.get("mode", "autopay")},
+        )
+        base = {"mode": "autopay", "status": "awaiting_approval",
+                "user_id": 4, "verification_failures": 1,
+                "utr": "UTR-1", "screenshot_file_id": "file-1"}
+        self.assertTrue(ns["manual_deposit_action_allowed"](base, "approve"))
+        for key, value in (("screenshot_file_id", ""), ("utr", ""),
+                           ("verification_failures", 0)):
+            invalid = dict(base, **{key: value})
+            with self.subTest(field=key):
+                self.assertFalse(ns["manual_deposit_action_allowed"](invalid, "approve"))
+                self.assertFalse(ns["manual_deposit_action_allowed"](invalid, "reject"))
+
+    def test_single_and_multiple_session_durations(self):
+        self.assertEqual(module_constant("SINGLE_OTP_SESSION_SECONDS"), 15 * 60)
+        self.assertEqual(module_constant("MULTIPLE_OTP_SESSION_SECONDS"), 25 * 60)
+        self.assertIn("time.time() + SINGLE_OTP_SESSION_SECONDS", SOURCE)
+        self.assertIn("time.time() + MULTIPLE_OTP_SESSION_SECONDS", SOURCE)
+
+    def test_charge_failure_returns_before_any_otp_reveal(self):
+        handler = next(node for node in TREE.body
+                       if isinstance(node, ast.AsyncFunctionDef)
+                       and node.name == "button_handler")
+        source = ast.get_source_segment(SOURCE, handler)
+        guard = source.index('if charge_status not in')
+        unmask = source.index('await mark_otp_session_unmasked')
+        reveal = source.index('await col_pending_otp_reveals.update_many')
+        self.assertLess(guard, unmask)
+        self.assertLess(guard, reveal)
+        self.assertIn('"insufficient_balance"', SOURCE)
+        self.assertIn('"balance_update_conflict"', SOURCE)
+
+    def test_manual_fast_approval_is_persisted_before_credit_and_reconciles(self):
+        finish = SOURCE.index('"manual_admin_approval_utr": manual_utr')
+        credit = SOURCE.index('credited = await _finish_deposit(context, request_id, payment)')
+        self.assertLess(finish, credit)
+        recovery = SOURCE[SOURCE.index('async def reconcile_paid_deposits_from_ledger'):]
+        expected_transaction = recovery.index('info.get("manual_admin_approval_utr")')
+        provider_transaction = recovery.index('info.get("provider_transaction_id")')
+        self.assertLess(expected_transaction, provider_transaction)
+        self.assertIn('approved_utr == str(payment.get("transaction_id", "")).strip().upper()', SOURCE)
+        self.assertIn('int(user_id) != int(OWNER_ID)', SOURCE)
+
+    def test_fast_receipt_callbacks_use_custom_acknowledgement(self):
+        handler = next(node for node in TREE.body
+                       if isinstance(node, ast.AsyncFunctionDef)
+                       and node.name == "button_handler")
+        source = ast.get_source_segment(SOURCE, handler)
+        self.assertIn('data.startswith("fast_receipt_upload_")', source)
+        self.assertIn('data == "cancel_fast_receipt_submission"', source)
+
+
+if __name__ == "__main__":
+    unittest.main()

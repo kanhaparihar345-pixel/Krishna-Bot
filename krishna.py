@@ -2044,6 +2044,9 @@ DEFAULT_SEARCH_COST = 1
 MAX_SEARCH_COST = 1000
 DEFAULT_OTP_COST = 3
 MAX_OTP_COST = 1_000_000
+MINIMUM_PAID_BALANCE = 3
+SINGLE_OTP_SESSION_SECONDS = 15 * 60
+MULTIPLE_OTP_SESSION_SECONDS = 25 * 60
 
 
 def get_otp_cost() -> int:
@@ -6105,10 +6108,18 @@ def has_referral_or_successful_deposit(user_id: int) -> bool:
         user_id, deposit_requests, referral_data.get("payment_ledger", {}))
 
 
+def paid_balance_meets_minimum(balance: Any) -> bool:
+    """Return whether a paid-access wallet meets the fixed three-point floor."""
+    try:
+        return int(balance or 0) >= MINIMUM_PAID_BALANCE
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def can_use_paid_service(user_id: int) -> bool:
-    """Free/time access is preserved; balance access also needs referral or deposit history."""
+    """Free/time access is preserved; paid balance access requires 3+ points and qualification."""
     return (is_free_mode_active() or has_referral_time_access(user_id)
-            or (get_user_balance(user_id) > 0
+            or (paid_balance_meets_minimum(get_user_balance(user_id))
                 and has_referral_or_successful_deposit(user_id)))
 
 
@@ -7493,6 +7504,7 @@ async def deduct_user_balance_async(
     require_sufficient_balance: bool = False,
     charge_event_key: Optional[str] = None,
     allow_paused_active_session: bool = False,
+    minimum_balance: Optional[int] = None,
 ) -> bool:
     """Atomically charge a balance event, optionally requiring full funds."""
     if ((is_service_paused() and not allow_paused_active_session)
@@ -7542,7 +7554,8 @@ async def deduct_user_balance_async(
             f"data.users.{user_key}": {"$exists": True},
         }
         if require_sufficient_balance:
-            charge_filter["$expr"] = {"$gte": [current_expr, cost]}
+            min_required_balance = max(cost, int(minimum_balance or 0))
+            charge_filter["$expr"] = {"$gte": [current_expr, min_required_balance]}
         result = await col_users.update_one(
             charge_filter,
             [{"$set": {
@@ -7636,6 +7649,7 @@ async def deduct_otp_event_once_async(
             _record, latest_balance = await _latest_user_balance_async(user_id)
             return False, latest_balance, "already_charged"
         otp_cost = get_otp_cost()
+        min_required_balance = max(otp_cost, MINIMUM_PAID_BALANCE)
         balance_path = f"$data.users.{user_key}.balance"
         current_expr = {"$convert": {
             "input": {"$ifNull": [balance_path, 0]},
@@ -7659,7 +7673,7 @@ async def deduct_otp_event_once_async(
         charge_filter = {
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
-            "$expr": {"$gte": [current_expr, otp_cost]},
+            "$expr": {"$gte": [current_expr, min_required_balance]},
         }
         charge_result = None
         for charge_attempt in range(2):
@@ -7686,9 +7700,9 @@ async def deduct_otp_event_once_async(
                 user_id, "otp_charge_event_keys", charge_key)
             latest_record, latest_balance = await _latest_user_balance_async(user_id)
             _apply_wallet_snapshot_to_cache(user_id, latest_record)
-            if latest_balance < otp_cost:
+            if latest_balance < min_required_balance:
                 logger.warning("OTP charge skipped for user %s: authoritative balance=%s (<%s)",
-                               user_id, latest_balance, otp_cost)
+                               user_id, latest_balance, min_required_balance)
                 return False, latest_balance, "insufficient_balance"
             logger.error("OTP charge update matched no document for user %s despite balance=%s; trying legacy atomic updater",
                          user_id, latest_balance)
@@ -7696,7 +7710,8 @@ async def deduct_otp_event_once_async(
             fallback_charged = await deduct_user_balance_async(
                 user_id, get_otp_cost(), require_sufficient_balance=True,
                 charge_event_key=None,
-                allow_paused_active_session=True)
+                allow_paused_active_session=True,
+                minimum_balance=min_required_balance)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None
@@ -7720,7 +7735,9 @@ async def deduct_session_otp_once_async(user_id: int, session_key: str) -> bool:
     async with session_otp_deduction_lock:
         if session_key in session_otp_deducted_keys:
             return False
-        charged = await deduct_user_balance_async(user_id, get_otp_cost())
+        charged = await deduct_user_balance_async(
+            user_id, get_otp_cost(), require_sufficient_balance=True,
+            minimum_balance=MINIMUM_PAID_BALANCE)
         if charged:
             session_otp_deducted_keys.add(session_key)
         return charged
@@ -14783,6 +14800,80 @@ async def handle_incoming_text_or_file(
                 name=f"manual-owner-notification-{request_id}")
             await update.message.reply_text(fancy("✅ Screenshot owner ko bhej diya gaya hai. Approval ke baad balance add hoga."))
             return
+        elif state == "waiting_fast_deposit_screenshot":
+            request_id = context.user_data.get("fast_deposit_request_id")
+            info = deposit_requests.get(request_id) if request_id else None
+            if not update.message.photo:
+                await update.message.reply_text(
+                    fancy("📸 Fast deposit receipt ka photo bhejein. Sirf photo upload karne se balance credit nahi hoga; owner manually review karega."))
+                return
+            if (not info or int(info.get("user_id", 0)) != int(user_id)
+                    or _analytics_payment_mode(info) != "autopay"):
+                user_search_state[user_id] = None
+                context.user_data.pop("fast_deposit_request_id", None)
+                await update.message.reply_text(
+                    fancy("❌ Fast deposit request nahi mila. Naya payment request start karein."))
+                return
+
+            previous_values = {
+                key: (key in info, info.get(key))
+                for key in ("status", "screenshot_file_id",
+                            "screenshot_submitted_at", "owner_notification_sent")
+            }
+            screenshot_file_id = update.message.photo[-1].file_id
+            if not stage_fast_deposit_receipt(info, user_id, screenshot_file_id):
+                await update.message.reply_text(
+                    fancy("❌ Is request ke liye receipt upload available nahi hai. Verification fail hone ke baad hi photo bhejein."))
+                return
+            if not await _persist_deposit_request_patch(request_id, info):
+                for key, (existed, value) in previous_values.items():
+                    if existed:
+                        info[key] = value
+                    else:
+                        info.pop(key, None)
+                await update.message.reply_text(
+                    fancy("❌ Receipt request save nahi hui. Photo dobara bhejein; abhi owner ko approval alert nahi gaya."))
+                return
+
+            provider_name = f"AutoPay UPI {info.get('provider_account', 1)}"
+            owner_text = (
+                "🧾 <b>Fast Deposit Verification Failed — Manual Review Required</b>\n\n"
+                f"👤 User: <a href=\"tg://user?id={user_id}\">"
+                f"{html.escape(update.effective_user.full_name)}</a>\n"
+                f"🆔 User ID: <code>{user_id}</code>\n"
+                f"💰 Amount: <b>₹{int(info['amount'])}</b>\n"
+                f"🏦 Method: <b>{html.escape(provider_name)}</b>\n"
+                f"🔖 Submitted UTR: <code>{html.escape(str(info['utr']))}</code>\n"
+                f"⚠️ Verification: <code>{html.escape(str(info.get('last_verification_failure_code', 'failed')))}</code>\n"
+                f"🧾 Request: <code>{html.escape(str(request_id))}</code>\n\n"
+                "Photo is evidence only. Review it before manually approving; upload did not credit the user.")
+            owner_markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Approve", callback_data=f"manual_approve_{request_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"manual_reject_{request_id}"),
+            ]])
+            try:
+                await context.bot.send_photo(
+                    chat_id=OWNER_ID, photo=screenshot_file_id,
+                    caption=owner_text, parse_mode="HTML",
+                    reply_markup=owner_markup)
+            except Exception as exc:
+                logger.error("Fast deposit owner notification failed for %s (%s)",
+                             request_id, type(exc).__name__)
+                info["owner_notification_sent"] = False
+                await _persist_deposit_request_patch(request_id, info)
+                user_search_state[user_id] = "waiting_fast_deposit_screenshot"
+                context.user_data["fast_deposit_request_id"] = request_id
+                await update.message.reply_text(
+                    fancy("⚠️ Receipt save ho gayi hai, lekin owner ko photo bhejne mein error aaya. Kripya photo dobara bhejein; balance abhi credit nahi hua."))
+                return
+
+            info["owner_notification_sent"] = True
+            await _persist_deposit_request_patch(request_id, info)
+            user_search_state[user_id] = None
+            context.user_data.pop("fast_deposit_request_id", None)
+            await update.message.reply_text(
+                fancy("✅ Receipt owner ko manual review ke liye bhej di gayi hai. Photo se automatic credit nahi hoga; approval ke baad hi balance add hoga."))
+            return
         elif state == "waiting_deposit_utr" and update.message.text:
             request_id = context.user_data.get("deposit_request_id")
             info = deposit_requests.get(request_id) if request_id else None
@@ -14815,6 +14906,8 @@ async def handle_incoming_text_or_file(
                 await update.message.reply_text(fancy("⏳ Verification chal rahi hai. Kuch seconds baad dobara try karein."))
                 return
             info["last_manual_check"] = time.time()
+            info["utr"] = utr
+            info["utr_submitted_at"] = time.time()
             status_message = await update.message.reply_text(fancy("🔎 Provider se UTR aur QR amount verify kar raha hoon..."))
             try:
                 payment = await _nobelots_verify_payment(info, utr)
@@ -14908,12 +15001,23 @@ async def handle_incoming_text_or_file(
                     message = "⌛ Provider ke hisaab se QR expire ho gaya. Naya payment QR generate karein."
                 else:
                     message = "⚠️ Payment verification abhi complete nahi hui. Balance credit nahi hua. 5-minute session active ho to dobara try karein."
-                await status_message.edit_text(fancy(message))
+                await status_message.edit_text(
+                    fancy(message),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            btn_fancy("Upload Receipt Photo"),
+                            callback_data=f"fast_receipt_upload_{request_id}")
+                    ]]))
             except Exception as exc:
                 logger.warning("Payment verification transport failed for request %s (%s)", request_id, type(exc).__name__)
                 await _record_payment_verification_failure(request_id, type(exc).__name__)
                 await status_message.edit_text(
-                    fancy("⚠️ Provider se response nahi mila. Balance credit nahi hua. Session active ho to kuch seconds baad dobara try karein.")
+                    fancy("⚠️ Provider se response nahi mila. Balance credit nahi hua. Session active ho to kuch seconds baad dobara try karein."),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            btn_fancy("Upload Receipt Photo"),
+                            callback_data=f"fast_receipt_upload_{request_id}")
+                    ]])
                 )
             return
 
@@ -16648,7 +16752,7 @@ async def search_and_connect_device(
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
         user_active_number[user_id] = active_copy
         user_active_server_name[user_id] = matched_srv_name
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + SINGLE_OTP_SESSION_SECONDS
         user_initial_msg_count.pop(user_id, None)
         user_current_screen[user_id] = "dashboard"
 
@@ -16834,14 +16938,30 @@ async def background_sms_checker(
                 user_active_server_name.pop(user_id, None)
                 user_custom_app_session.pop(user_id, None)
                 return
+            if not can_use_paid_service(user_id):
+                log_sms_skip_once(
+                    session_log_key, "session", "paid_access_locked_below_minimum")
+                user_active_number.pop(user_id, None)
+                user_multiple_numbers.pop(user_id, None)
+                user_session_expiry.pop(user_id, None)
+                user_active_server_name.pop(user_id, None)
+                user_custom_app_session.pop(user_id, None)
+                if user_id not in zero_balance_notified_users:
+                    zero_balance_notified_users.add(user_id)
+                    try:
+                        lock_text, lock_markup = build_access_locked_prompt()
+                        await context.bot.send_message(
+                            chat_id=user_id, text=lock_text,
+                            reply_markup=lock_markup, parse_mode="HTML")
+                    except Exception as lock_exc:
+                        logger.warning(
+                            "Could not send access lock for user %s (%s)",
+                            user_id, type(lock_exc).__name__)
+                return
             if is_blocked_phone_number(active_obj.get("sim")):
                 log_sms_skip_once(
                     session_log_key, "session", "phone_number_blocked_by_admin")
                 return
-            # An already-selected active session must continue delivering its
-            # Firebase SMS even when the balance reaches zero. New number
-            # selection is still gated elsewhere; only admin-blocked users are
-            # excluded from this notification path.
 
             if user_id in user_session_expiry and current_time > user_session_expiry[user_id]:
                 log_sms_skip_once(
@@ -16854,7 +16974,7 @@ async def background_sms_checker(
                 user_custom_app_session.pop(user_id, None)
                 await clear_user_previous_messages(context, user_id)
                 try:
-                    expiry_label = "15 minute" if was_multiple_session else "10 minute"
+                    expiry_label = "25 minute" if was_multiple_session else "15 minute"
                     exp_msg = await context.bot.send_message(
                         chat_id=user_id,
                         text=fancy(title_case(f"{expiry_label} session expire ho gaya hai! Kripya naya number lein.")))
@@ -17052,14 +17172,9 @@ async def background_sms_checker(
                                 cache_key, latest_key, "message_has_no_recognized_otp")
                             return
 
-                        # First OTP delivery is allowed only when the session has
-                        # funds (or an explicit free/time entitlement). Once the
-                        # first OTP is charged, later OTPs in the same session
-                        # remain deliverable even if the balance reaches zero.
-                        if (cache_key not in session_otp_deducted_keys
-                                and not is_free_mode_active()
-                                and not has_referral_time_access(user_id)
-                                and get_user_balance(user_id) < get_otp_cost()):
+                        # Apply the access floor to every OTP, even after a prior
+                        # reveal charge; a paid session cannot bypass the lock.
+                        if not can_use_paid_service(user_id):
                             if user_id not in zero_balance_notified_users:
                                 zero_balance_notified_users.add(user_id)
                                 try:
@@ -17490,7 +17605,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
     )
     user_active_number.pop(user_id, None)
     user_multiple_numbers.pop(user_id, None)
-    user_session_expiry[user_id] = time.time() + 900
+    user_session_expiry[user_id] = time.time() + MULTIPLE_OTP_SESSION_SECONDS
     user_active_server_name[user_id] = srv_name
     user_selection_mode[user_id] = "multiple"
     user_current_screen[user_id] = "dashboard"
@@ -17699,7 +17814,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     user_active_server_name[user_id] = srv_name
     user_active_index.setdefault(user_id, (srv_name, 0))
     if not preserve_current:
-        user_session_expiry[user_id] = time.time() + 600
+        user_session_expiry[user_id] = time.time() + SINGLE_OTP_SESSION_SECONDS
         user_initial_msg_count.pop(user_id, None)
     user_current_screen[user_id] = "dashboard"
     user_selection_mode[user_id] = "grid" if return_to_grid else "single"
@@ -19448,6 +19563,69 @@ def _ledger_entry_matches(entry: Any, request_id: str, user_id: int,
         return False
 
 
+def fast_receipt_upload_available(info: Any, user_id: int) -> bool:
+    """Check ownership, failed AutoPay verification, UTR and a non-credited state."""
+    if (not isinstance(info, dict)
+            or _analytics_payment_mode(info) != "autopay"
+            or not str(info.get("utr", "")).strip()):
+        return False
+    status = info.get("status")
+    if status not in {"pending", "expired"} and not (
+            status == "awaiting_approval" and not info.get("owner_notification_sent")):
+        return False
+    try:
+        return (int(info.get("user_id", 0)) == int(user_id)
+                and int(info.get("verification_failures", 0) or 0) > 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def is_fast_receipt_manual_review(info: Any) -> bool:
+    """Only a failed AutoPay request with submitted UTR and receipt is owner-reviewable."""
+    if (not isinstance(info, dict)
+            or _analytics_payment_mode(info) != "autopay"
+            or info.get("status") != "awaiting_approval"
+            or not info.get("screenshot_file_id")
+            or not str(info.get("utr", "")).strip()):
+        return False
+    try:
+        return int(info.get("verification_failures", 0) or 0) > 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def stage_fast_deposit_receipt(
+    info: Any, user_id: int, screenshot_file_id: str,
+) -> bool:
+    """Queue a failed AutoPay receipt for manual review without crediting a wallet."""
+    if (not isinstance(info, dict) or not screenshot_file_id
+            or not fast_receipt_upload_available(info, user_id)):
+        return False
+    info.update({
+        "screenshot_file_id": str(screenshot_file_id),
+        "screenshot_submitted_at": time.time(),
+        "status": "awaiting_approval",
+        "owner_notification_sent": False,
+    })
+    return True
+
+
+def manual_deposit_action_allowed(info: Any, action: str) -> bool:
+    """Manual deposits retain their review flow; AutoPay needs actual receipt evidence."""
+    if not isinstance(info, dict):
+        return False
+    mode = _analytics_payment_mode(info)
+    if action == "approve":
+        if mode == "manual":
+            return info.get("status") in {"awaiting_approval", "pending"}
+        return mode == "autopay" and is_fast_receipt_manual_review(info)
+    if action == "reject":
+        if mode == "autopay":
+            return is_fast_receipt_manual_review(info)
+        return info.get("status") not in {"paid", "rejected"}
+    return False
+
+
 async def _persist_deposit_request_patch(request_id: str, info: Dict[str, Any]) -> bool:
     try:
         result = await col_deposits.update_one(
@@ -19582,7 +19760,8 @@ async def reconcile_paid_deposits_from_ledger() -> None:
             topup_type = info.get("topup_type", "points")
             time_minutes = get_deposit_time_minutes(info) if topup_type == "time" else 0
             expected_transaction_id = str(
-                info.get("provider_transaction_id")
+                info.get("manual_admin_approval_utr")
+                or info.get("provider_transaction_id")
                 or info.get("transaction_id")
                 or info.get("utr")
                 or ""
@@ -19601,7 +19780,8 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "transaction_id": entry["transaction_id"],
                 "payment_reference_hash": ledger_key,
                 "payment_provider": (
-                    "manual_admin" if provider_account is None
+                    "manual_admin" if (provider_account is None
+                                        or info.get("manual_admin_approval_utr"))
                     else f"nobelots_api_{provider_account}" if provider_account > 1
                     else "nobelots_api"
                 ),
@@ -19636,12 +19816,22 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                     name=f"payment-owner-alert-{request_id}",
                 )
             return True
+        manual_mode = _analytics_payment_mode(info) == "manual"
+        approved_utr = str(info.get("manual_admin_approval_utr", "")).strip().upper()
+        fast_manual_approval = (
+            not manual_mode
+            and payment.get("verification_source") == "manual_admin"
+            and is_fast_receipt_manual_review(info)
+            and approved_utr
+            and approved_utr == str(info.get("utr", "")).strip().upper()
+            and approved_utr == str(payment.get("transaction_id", "")).strip().upper()
+            and approved_utr == str(payment.get("payment_reference", "")).strip().upper()
+        )
         allowed_statuses = {"pending", "expired", "cancelled"}
-        if info.get("mode") == "manual":
+        if manual_mode or fast_manual_approval:
             allowed_statuses.add("awaiting_approval")
         if info.get("status") not in allowed_statuses:
             return False
-        manual_mode = info.get("mode") == "manual"
         provider_account = (
             None if manual_mode else
             _normalize_autopay_account(info.get("provider_account", 1))
@@ -19650,7 +19840,8 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             logger.error("Rejected unverified payment completion for request %s", request_id)
             return False
         transaction_id = str(payment.get("transaction_id", ""))
-        if not manual_mode and transaction_id != str(info.get("provider_transaction_id", "")):
+        if (not manual_mode and not fast_manual_approval
+                and transaction_id != str(info.get("provider_transaction_id", ""))):
             logger.error("Rejected provider transaction mismatch for request %s", request_id)
             return False
         try:
@@ -19661,7 +19852,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             logger.error("Rejected provider response with missing amount for request %s", request_id)
             return False
         payment_reference = str(payment.get("payment_reference", "")).strip()
-        if not payment_reference and manual_mode:
+        if not payment_reference and (manual_mode or fast_manual_approval):
             payment_reference = str(info.get("utr", "")).strip()
         if not payment_reference:
             logger.error("Rejected verified payment with no reference for request %s", request_id)
@@ -19878,7 +20069,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             "payment_reference": payment_reference,
             "payment_reference_hash": ledger_key,
             "payment_provider": (
-                "manual_admin" if manual_mode else
+                "manual_admin" if manual_mode or fast_manual_approval else
                 (f"nobelots_api_{provider_account}" if provider_account > 1
                  else "nobelots_api")
             ),
@@ -21323,6 +21514,8 @@ async def button_handler(
         and update.effective_chat.type != "private")
     callback_needs_custom_answer = (
         payment_in_group
+        or data.startswith("fast_receipt_upload_")
+        or data == "cancel_fast_receipt_submission"
         or data.startswith("cancel_payment_")
         or data.startswith("toggle_channel_penalty_")
         or data.startswith("toggle_group_penalty_")
@@ -21354,6 +21547,21 @@ async def button_handler(
         if not pending:
             await safe_query_answer(query, "Yeh OTP expire ho gaya hai.", show_alert=True)
             return
+        if not is_free_mode_active() and not has_referral_time_access(user_id):
+            latest_balance = await _refresh_one_user_balance_cache(user_id)
+            if (latest_balance is None
+                    or not can_use_paid_service(user_id)):
+                lock_text, lock_markup = build_access_locked_prompt()
+                try:
+                    await context.bot.send_message(
+                        chat_id=user_id, text=lock_text,
+                        reply_markup=lock_markup, parse_mode="HTML")
+                except Exception as lock_exc:
+                    logger.warning("Could not send access lock for user %s (%s)",
+                                   user_id, type(lock_exc).__name__)
+                await safe_query_answer(
+                    query, "Balance 3 se kam hai. Access locked.", show_alert=True)
+                return
         if pending.get("status") == "revealed":
             full_text = pending.get("full_text", "")
             try:
@@ -22216,6 +22424,34 @@ async def button_handler(
             await render_admin_custom_apps_menu(query, user_id)
         return
 
+    if data.startswith("fast_receipt_upload_"):
+        request_id = data.removeprefix("fast_receipt_upload_")
+        info = deposit_requests.get(request_id)
+        if not fast_receipt_upload_available(info, user_id):
+            await safe_query_answer(
+                query, fancy("Receipt upload unavailable for this Fast deposit."),
+                show_alert=True)
+            return
+        user_search_state[user_id] = "waiting_fast_deposit_screenshot"
+        context.user_data["fast_deposit_request_id"] = request_id
+        await safe_query_answer(query, fancy("Ab payment receipt ka photo bhejein."))
+        if query.message:
+            await query.message.reply_text(
+                fancy("📸 Fast deposit receipt ka photo bhejein. Photo se automatic credit nahi hoga; owner manually review karega."),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        btn_fancy("Cancel"),
+                        callback_data="cancel_fast_receipt_submission")
+                ]]))
+        return
+
+    if data == "cancel_fast_receipt_submission":
+        if user_search_state.get(user_id) == "waiting_fast_deposit_screenshot":
+            user_search_state[user_id] = None
+            context.user_data.pop("fast_deposit_request_id", None)
+        await safe_query_answer(query, fancy("Receipt upload cancelled."))
+        return
+
     if data == "cancel_deposit_utr":
         if user_search_state.get(user_id) == "waiting_deposit_utr":
             user_search_state[user_id] = None
@@ -22331,16 +22567,13 @@ async def button_handler(
             return
         action, request_id = data.split("_", 2)[1], data.split("_", 2)[2]
         info = deposit_requests.get(request_id)
-        if not info or info.get("mode") != "manual":
-            await safe_query_answer(query, "Request not found", show_alert=True)
+        if (info and _analytics_payment_mode(info) == "autopay"
+                and int(user_id) != int(OWNER_ID)):
+            await safe_query_answer(query, "Owner approval required.", show_alert=True)
             return
-        allowed = (
-            info.get("status") in {"awaiting_approval", "pending"}
-            if action == "approve"
-            else info.get("status") not in {"paid", "rejected"}
-        )
-        if not allowed:
-            await safe_query_answer(query, "Already processed", show_alert=True)
+        if (not info or _analytics_payment_mode(info) not in {"manual", "autopay"}
+                or not manual_deposit_action_allowed(info, action)):
+            await safe_query_answer(query, "Request not found", show_alert=True)
             return
         processing_key = f"{action}:{request_id}"
         if processing_key in manual_payment_processing:
@@ -22359,7 +22592,9 @@ async def button_handler(
         async def finish_manual_payment_action() -> None:
             try:
                 current = deposit_requests.get(request_id)
-                if not current or current.get("mode") != "manual":
+                if (not current
+                        or _analytics_payment_mode(current) not in {"manual", "autopay"}
+                        or not manual_deposit_action_allowed(current, action)):
                     return
                 if action == "reject":
                     if current.get("status") in {"paid", "rejected"}:
@@ -22392,11 +22627,38 @@ async def button_handler(
                             "Manual approval blocked because UTR is missing for %s",
                             request_id)
                         return
+                    if _analytics_payment_mode(current) == "autopay":
+                        current.update({
+                            "manual_admin_approval_utr": manual_utr,
+                            "manual_admin_approved_by": int(user_id),
+                            "manual_admin_approved_at": time.time(),
+                        })
+                        if not await _persist_deposit_request_patch(request_id, current):
+                            try:
+                                await query.edit_message_caption(
+                                    caption=(query.message.caption or "").replace(
+                                        "\n\n⏳ PROCESSING...", "")
+                                    + "\n\n⚠️ APPROVAL NOT SAVED — CREDIT NOT APPLIED",
+                                    reply_markup=InlineKeyboardMarkup([[
+                                        InlineKeyboardButton(
+                                            "✅ Approve",
+                                            callback_data=f"manual_approve_{request_id}"),
+                                        InlineKeyboardButton(
+                                            "❌ Reject",
+                                            callback_data=f"manual_reject_{request_id}"),
+                                    ]]),
+                                )
+                            except Exception:
+                                pass
+                            await _notify_owner_payment_credit_state(
+                                context, request_id, current, "failed")
+                            return
                     payment = {
                         "verified": True,
                         "verification_source": "manual_admin",
                         "transaction_id": manual_utr,
                         "payment_reference": manual_utr,
+                        "amount": int(current.get("amount", 0)),
                     }
                     await _notify_owner_payment_credit_state(
                         context, request_id, current, "processing")

@@ -32,7 +32,7 @@ class ScanHotPathTests(unittest.TestCase):
 
     def test_idle_default_and_live_otp_scan_caps(self):
         self.assertEqual(module_constant("FIREBASE_STARTUP_SCAN_WORKER_LIMIT"), 10)
-        self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 1)
+        self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 3)
 
     def test_recent_pool_rebuild_interval_is_bounded(self):
         self.assertEqual(module_constant("RECENT_POOL_CACHE_SECONDS"), 15.0)

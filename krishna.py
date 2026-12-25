@@ -318,10 +318,10 @@ FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
-# When users have live OTP sessions, keep Firebase discovery to one worker
+# When users have live OTP sessions, keep Firebase discovery to three workers
 # so JSON parsing/TLS work cannot starve live OTP polling or the event loop.
 # Idle scans still use the fixed 10-worker startup default below.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 1
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 3
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)

@@ -32,10 +32,19 @@ class ScanHotPathTests(unittest.TestCase):
 
     def test_idle_default_and_live_otp_scan_caps(self):
         self.assertEqual(module_constant("FIREBASE_STARTUP_SCAN_WORKER_LIMIT"), 10)
-        self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 3)
+        self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 1)
 
     def test_recent_pool_rebuild_interval_is_bounded(self):
-        self.assertEqual(module_constant("RECENT_POOL_CACHE_SECONDS"), 3.0)
+        self.assertEqual(module_constant("RECENT_POOL_CACHE_SECONDS"), 15.0)
+
+    def test_timestamp_pipe_normalization_avoids_regex_substitution(self):
+        parser = next(
+            node for node in TREE.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_parse_sms_timestamp_ms"
+        )
+        parser_source = ast.get_source_segment(SOURCE_TEXT, parser)
+        self.assertNotIn("re.sub", parser_source)
 
 
 if __name__ == "__main__":

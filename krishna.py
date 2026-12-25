@@ -318,10 +318,10 @@ FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
-# When users have live OTP sessions, keep Firebase discovery to three workers
-# so concurrent JSON parsing/TLS work cannot starve the bot's event loop.
+# When users have live OTP sessions, keep Firebase discovery to one worker
+# so JSON parsing/TLS work cannot starve live OTP polling or the event loop.
 # Idle scans still use the fixed 10-worker startup default below.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 3
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 1
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
@@ -2898,9 +2898,9 @@ async def load_all_from_mongodb():
 
 cached_servers_pool: Dict[str, List[Dict[str, Any]]] = {}
 recent_pool_cache: Dict[str, tuple] = {}
-# Pool filtering walks thousands of records; a short cache avoids rebuilding
-# it several times per second while keeping changes visible within 3 seconds.
-RECENT_POOL_CACHE_SECONDS = 3.0
+# Pool filtering walks thousands of records; cache filtered results briefly
+# to avoid repeated full-pool walks while retaining responsive setting changes.
+RECENT_POOL_CACHE_SECONDS = 15.0
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
@@ -4363,9 +4363,9 @@ def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
     raw = str(value or "").strip()
     # Firebase feeds commonly use `date | time`; dateutil handles this
     # inconsistently, so normalize it before the explicit format checks.
-    # Avoid a regex call for the common case where there is no pipe separator.
+    # Plain string splitting avoids regex work on this frequently parsed field.
     if "|" in raw:
-        raw = re.sub(r"\s*\|\s*", " ", raw)
+        raw = " ".join(part.strip() for part in raw.split("|"))
     if not raw or raw.casefold() in {"n/a", "today", "unknown", "none"}:
         return None
     try:
@@ -11387,10 +11387,9 @@ async def inspect_firebase_for_node(
             otp_candidate_ms = candidate_ms
             if otp_candidate_ms is not None:
                 latest_otp_timestamp_ms = otp_candidate_ms
-                latest_otp_timestamp = (
-                    candidate_ts
-                    if _parse_sms_timestamp_ms(candidate_ts) is not None else None
-                )
+                # candidate_ms already proves this timestamp parsed; do not
+                # repeat the comparatively expensive date parse.
+                latest_otp_timestamp = candidate_ts
 
     if (latest_msg_timestamp_ms is None and isinstance(msgs_data, dict)
             and msgs_data and ordered_messages

@@ -1,8 +1,16 @@
 """Regression checks for removed SIM filtering and adaptive scan concurrency."""
 
 import ast
+import re
+import time
 import unittest
+import warnings
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from typing import Any, Dict, Optional
+
+from dateutil import parser as date_parser
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "krishna.py"
@@ -17,6 +25,24 @@ def module_constant(name):
                         for target in node.targets)):
             return ast.literal_eval(node.value)
     raise AssertionError(f"Missing module constant: {name}")
+
+
+def load_isolated(names, namespace=None, assignment_names=()):
+    """Compile selected source definitions without importing bot services."""
+    namespace = dict(namespace or {})
+    wanted = set(names)
+    assignments = set(assignment_names)
+    selected = []
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted:
+            selected.append(node)
+        elif isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id in assignments
+                for target in node.targets):
+            selected.append(node)
+    module = ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[]))
+    exec(compile(module, str(SOURCE), "exec"), namespace)
+    return namespace
 
 
 class ScanHotPathTests(unittest.TestCase):
@@ -45,6 +71,90 @@ class ScanHotPathTests(unittest.TestCase):
         )
         parser_source = ast.get_source_segment(SOURCE_TEXT, parser)
         self.assertNotIn("re.sub", parser_source)
+
+    def test_explicit_year_timestamp_parse_is_cached_without_caching_yearless_values(self):
+        namespace = load_isolated(
+            ("_parse_sms_timestamp_ms", "_parse_sms_timestamp_ms_cached",
+             "_parse_sms_timestamp_ms_uncached"),
+            {"Any": Any, "Optional": Optional, "datetime": datetime,
+             "timedelta": timedelta, "timezone": timezone, "time": time,
+             "warnings": warnings, "date_parser": date_parser, "re": re,
+             "lru_cache": lru_cache,
+             "_parse_firebase_ping_ms": lambda value: value},
+            ("_EXPLICIT_TIMESTAMP_YEAR_PATTERN",),
+        )
+        parse_timestamp = namespace["_parse_sms_timestamp_ms"]
+        cached_parser = namespace["_parse_sms_timestamp_ms_cached"]
+        cached_parser.cache_clear()
+        raw = "2025-01-02 | 03:04:05"
+        expected = datetime(
+            2025, 1, 2, 3, 4, 5,
+            tzinfo=timezone(timedelta(hours=5, minutes=30)),
+        ).timestamp() * 1000
+        first = parse_timestamp(raw)
+        second = parse_timestamp(raw)
+        self.assertAlmostEqual(first, expected)
+        self.assertEqual(second, first)
+        self.assertEqual(cached_parser.cache_info().misses, 1)
+        self.assertEqual(cached_parser.cache_info().hits, 1)
+
+        self.assertIsNotNone(parse_timestamp("Jan 2 03:04 PM"))
+        self.assertEqual(cached_parser.cache_info().currsize, 1)
+
+    def test_scan_timestamp_helper_reuses_parsed_value_for_same_snapshot_row(self):
+        calls = []
+
+        def fake_parser(raw):
+            calls.append(raw)
+            return 1234.5
+
+        namespace = load_isolated(
+            ("firebase_message_timestamp_ms",),
+            {"Any": Any, "Dict": Dict, "Optional": Optional,
+             "_parse_sms_timestamp_ms": fake_parser},
+        )
+        row = {"dateTime": "2025-01-02 03:04:05"}
+        cache = {}
+        self.assertEqual(namespace["firebase_message_timestamp_ms"](row, cache), 1234.5)
+        self.assertEqual(namespace["firebase_message_timestamp_ms"](row, cache), 1234.5)
+        self.assertEqual(calls, ["2025-01-02 03:04:05"])
+
+    def test_sender_and_number_marker_filter_semantics_are_preserved(self):
+        namespace = load_isolated(
+            ("_normalize_sender_block_key", "is_sender_blocked",
+             "is_verified_operator_sender", "_normalize_number_extraction_keyword_cached",
+             "_normalize_number_extraction_keyword", "has_number_extraction_message_marker"),
+            {"Any": Any, "Optional": Optional, "re": re, "lru_cache": lru_cache,
+             "EXCLUDED_SENDERS": ["JA-JIOCFS-S"],
+             "blocked_senders": ["Air Tel"],
+             "OPERATOR_REGEXES": [r"airtel", r"jio"],
+             "number_extraction_keywords": ["Your Number", "A/C"]},
+        )
+        self.assertTrue(namespace["is_sender_blocked"]("Airtel"))
+        self.assertFalse(namespace["is_verified_operator_sender"](
+            "Airtel", sender_blocked=True))
+        self.assertTrue(namespace["is_verified_operator_sender"](
+            "JioNet", sender_blocked=False))
+        marker = namespace["has_number_extraction_message_marker"]
+        self.assertTrue(marker("Your number is 9876543210"))
+        self.assertTrue(marker("Account A/C: 9876543210"))
+        self.assertFalse(marker("notyour number 9876543210"))
+
+    def test_recent_pool_cache_key_tracks_mutable_filter_configuration(self):
+        function = next(
+            node for node in TREE.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "recent_otp_device_pool"
+        )
+        referenced_names = {
+            node.id for node in ast.walk(function) if isinstance(node, ast.Name)
+        }
+        for config in (
+            "blocked_senders", "number_extraction_keywords",
+            "blocked_sms_keywords", "blocked_sms_patterns",
+        ):
+            with self.subTest(config=config):
+                self.assertIn(config, referenced_names)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ import uuid
 import html
 import unicodedata
 import itertools
+from functools import lru_cache
 from io import BytesIO
 import qrcode
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -3976,7 +3977,11 @@ def forwarding_message_allows_number(message: Any) -> bool:
             or len(forwarding_message_phone_numbers(message)) >= 2)
 
 
-def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[str]:
+def first_unblocked_phone_number(
+    message: Any, sender: Any = None, *,
+    sender_verified: Optional[bool] = None,
+    number_source_marker: Optional[bool] = None,
+) -> Optional[str]:
     """Return the first panel-pattern phone, unless the bot blocks it.
 
     Pattern ordering, one search per pattern, normalization, and Indian-mobile
@@ -3989,10 +3994,14 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     if is_forwarding_message(text):
         numbers = forwarding_message_phone_numbers(text)
         return numbers[0] if len(numbers) >= 2 else None
+    is_verified = (
+        is_verified_operator_sender(sender)
+        if sender_verified is None else sender_verified
+    )
     # Prefer a usable plain mobile from a verified operator sender.  This is
     # the panel's primary source path; only when it has no valid number do the
     # broader label-based extraction rules below get a chance.
-    if is_verified_operator_sender(sender):
+    if is_verified:
         operator_number = re.search(
             r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)",
             text,
@@ -4034,8 +4043,11 @@ def first_unblocked_phone_number(message: Any, sender: Any = None) -> Optional[s
     # without the operator/"Number:" label used by the patterns above. Keep
     # this fallback restricted to explicit trusted number-source markers so a
     # random SMS cannot make its digits eligible for pool extraction.
-    if (has_number_extraction_message_marker(text)
-            or is_verified_operator_sender(sender)):
+    has_source_marker = (
+        has_number_extraction_message_marker(text)
+        if number_source_marker is None else number_source_marker
+    )
+    if has_source_marker or is_verified:
         marker_number = re.search(
             r"(?<!\d)(?:\+?91[\s-]?)?([6-9](?:[-\s]?[0-9]){9})(?!\d)", text)
         if marker_number:
@@ -4165,22 +4177,30 @@ def clean_sms_notification_body(body: Any) -> str:
     return "\n".join(lines[body_index:]).strip()
 
 
+@lru_cache(maxsize=4096)
+def _normalize_sender_block_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
 def is_sender_blocked(sender: Any) -> bool:
-    sender_clean = re.sub(r"[^a-z0-9]", "", str(sender or "").casefold())
+    sender_clean = _normalize_sender_block_key(str(sender or ""))
     if not sender_clean:
         return False
-    for pattern in [*EXCLUDED_SENDERS, *blocked_senders]:
-        pattern_clean = re.sub(r"[^a-z0-9]", "", str(pattern or "").casefold())
+    for pattern in (*EXCLUDED_SENDERS, *blocked_senders):
+        pattern_clean = _normalize_sender_block_key(str(pattern or ""))
         if pattern_clean and pattern_clean in sender_clean:
             return True
     return False
 
 
-def is_verified_operator_sender(sender: Any) -> bool:
+def is_verified_operator_sender(
+    sender: Any, *, sender_blocked: Optional[bool] = None,
+) -> bool:
     sender_text = str(sender or "")
+    blocked = is_sender_blocked(sender_text) if sender_blocked is None else sender_blocked
     return bool(
         sender_text
-        and not is_sender_blocked(sender_text)
+        and not blocked
         and any(re.search(pattern, sender_text, re.IGNORECASE)
                 for pattern in OPERATOR_REGEXES)
     )
@@ -4199,9 +4219,15 @@ def panel_network_from_sms(message: Any, sender: Any) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=8192)
+def _normalize_number_extraction_keyword_cached(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
 def _normalize_number_extraction_keyword(value: Any) -> str:
     """Normalize a user-managed marker for safe, case-insensitive phrase matching."""
-    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+    return _normalize_number_extraction_keyword_cached(
+        str(value or "").casefold())
 
 
 def has_number_extraction_message_marker(message: Any) -> bool:
@@ -4359,6 +4385,9 @@ def message_has_otp_code(message: Any) -> bool:
     return extract_otp_from_message(message) is not None
 
 
+_EXPLICIT_TIMESTAMP_YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
 def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
     raw = str(value or "").strip()
     # Firebase feeds commonly use `date | time`; dateutil handles this
@@ -4368,6 +4397,20 @@ def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
         raw = " ".join(part.strip() for part in raw.split("|"))
     if not raw or raw.casefold() in {"n/a", "today", "unknown", "none"}:
         return None
+    # Explicit-year values are immutable inputs: cache their expensive format
+    # probing. Yearless values bypass the cache because interpretation depends
+    # on the current date and future-date rollover.
+    if _EXPLICIT_TIMESTAMP_YEAR_PATTERN.search(raw):
+        return _parse_sms_timestamp_ms_cached(raw)
+    return _parse_sms_timestamp_ms_uncached(raw)
+
+
+@lru_cache(maxsize=8192)
+def _parse_sms_timestamp_ms_cached(raw: str) -> Optional[float]:
+    return _parse_sms_timestamp_ms_uncached(raw)
+
+
+def _parse_sms_timestamp_ms_uncached(raw: str) -> Optional[float]:
     try:
         return _parse_firebase_ping_ms(float(raw))
     except (ValueError, TypeError):
@@ -4412,7 +4455,8 @@ def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
             parsed_dt = date_parser.parse(raw, fuzzy=True, dayfirst=True)
         if parsed_dt.tzinfo is None:
             parsed_dt = parsed_dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
-        if not re.search(r"\b(?:19|20)\d{2}\b", raw) and parsed_dt.timestamp() > time.time() + 86400:
+        if (not _EXPLICIT_TIMESTAMP_YEAR_PATTERN.search(raw)
+                and parsed_dt.timestamp() > time.time() + 86400):
             parsed_dt = parsed_dt.replace(year=parsed_dt.year - 1)
         return parsed_dt.timestamp() * 1000
     except (ValueError, TypeError, OverflowError):
@@ -4481,8 +4525,27 @@ def order_firebase_messages_latest_first(messages: Any) -> List[Dict[str, Any]]:
     return [value for _, _, value in ranked]
 
 
+def firebase_message_timestamp_ms(
+    entry: Any, timestamp_cache: Optional[Dict[int, Optional[float]]] = None,
+) -> Optional[float]:
+    """Parse one row's timestamp once when callers share a scan-local cache."""
+    if not isinstance(entry, dict):
+        return None
+    entry_id = id(entry)
+    if timestamp_cache is not None and entry_id in timestamp_cache:
+        return timestamp_cache[entry_id]
+    raw_timestamp = (
+        entry.get("dateTime") or entry.get("date") or entry.get("timestamp")
+    )
+    timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
+    if timestamp_cache is not None:
+        timestamp_cache[entry_id] = timestamp_ms
+    return timestamp_ms
+
+
 def latest_valid_firebase_message_metadata(
     messages: Any, now_ms: Optional[float] = None,
+    timestamp_cache: Optional[Dict[int, Optional[float]]] = None,
 ) -> tuple:
     """Return the newest non-future message timestamp/body/sender in history."""
     if isinstance(messages, dict):
@@ -4496,10 +4559,7 @@ def latest_valid_firebase_message_metadata(
     for entry in values:
         if not isinstance(entry, dict):
             continue
-        raw_timestamp = (
-            entry.get("dateTime") or entry.get("date") or entry.get("timestamp")
-        )
-        timestamp_ms = _parse_sms_timestamp_ms(raw_timestamp)
+        timestamp_ms = firebase_message_timestamp_ms(entry, timestamp_cache)
         if timestamp_ms is None or timestamp_ms > current_ms + 5 * 60 * 1000:
             continue
         if newest[0] is None or timestamp_ms > newest[0]:
@@ -5481,6 +5541,10 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
         _configured_24h_text_rule_signature(),
         bool(bot_settings.get("repeated_non_otp_spam_filter_enabled", True)),
         frozenset(blocked_phone_numbers),
+        tuple(sorted(str(value) for value in blocked_senders)),
+        tuple(sorted(str(value) for value in number_extraction_keywords)),
+        tuple(sorted(str(value) for value in blocked_sms_keywords)),
+        tuple(sorted(str(value) for value in blocked_sms_patterns)),
         int(time.monotonic() / RECENT_POOL_CACHE_SECONDS),
     )
     cached = recent_pool_cache.get(server)
@@ -11293,6 +11357,7 @@ async def inspect_firebase_for_node(
     # Messages are newest-first. Apply the safety filters as we go and stop
     # reading this device's history as soon as its newest valid number is found.
     scanned_messages = []
+    message_safety_cache: Dict[int, tuple[str, str, bool]] = {}
     for message_index, m_val in enumerate(message_values):
         if message_index and message_index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
             await asyncio.sleep(0)
@@ -11301,15 +11366,24 @@ async def inspect_firebase_for_node(
         scanned_messages.append(m_val)
         sender = firebase_message_sender(m_val)
         text = firebase_message_text(m_val)
-        sender_is_operator = is_verified_operator_sender(sender)
+        sender_blocked = is_sender_blocked(sender)
+        body_casefolded = text.casefold()
+        sms_blocked = (
+            is_message_keyword_blocked(text)
+            or any(str(pattern).casefold() in body_casefolded
+                   for pattern in blocked_sms_patterns)
+        )
+        message_safety_cache[id(m_val)] = (sender, text, sender_blocked or sms_blocked)
+        if sender_blocked or sms_blocked:
+            continue
+        sender_is_operator = is_verified_operator_sender(
+            sender, sender_blocked=False)
         body_is_number_source = has_number_extraction_message_marker(text)
         if not sender_is_operator and not body_is_number_source:
             continue
-        if (is_sender_blocked(sender) or is_message_keyword_blocked(text)
-                or any(str(pattern).casefold() in text.casefold()
-                       for pattern in blocked_sms_patterns)):
-            continue
-        cleaned = first_unblocked_phone_number(text, sender)
+        cleaned = first_unblocked_phone_number(
+            text, sender, sender_verified=sender_is_operator,
+            number_source_marker=body_is_number_source)
         if not cleaned:
             continue
         candidate = (cleaned, sender, text, m_val.get(
@@ -11334,8 +11408,10 @@ async def inspect_firebase_for_node(
     ordered_messages = scanned_messages
 
     latest_msg_timestamp = "N/A"
+    scan_timestamp_cache: Dict[int, Optional[float]] = {}
     latest_msg_timestamp_ms, latest_msg_body, latest_msg_sender = (
-        latest_valid_firebase_message_metadata(msgs_data)
+        latest_valid_firebase_message_metadata(
+            msgs_data, timestamp_cache=scan_timestamp_cache)
     )
     if latest_msg_timestamp_ms is not None:
         latest_msg_timestamp = datetime.fromtimestamp(
@@ -11359,10 +11435,10 @@ async def inspect_firebase_for_node(
             await asyncio.sleep(0)
         if not isinstance(msg_val, dict):
             continue
-        candidate_ts = (
-            msg_val.get("dateTime") or msg_val.get("date")
-            or msg_val.get("timestamp"))
-        candidate_ms = _parse_sms_timestamp_ms(candidate_ts)
+        candidate_ts = (msg_val.get("dateTime") or msg_val.get("date")
+                        or msg_val.get("timestamp"))
+        candidate_ms = firebase_message_timestamp_ms(
+            msg_val, scan_timestamp_cache)
         if candidate_ms is not None and (
                 latest_msg_timestamp_ms is None or candidate_ms > latest_msg_timestamp_ms):
             latest_msg_timestamp_ms = candidate_ms
@@ -11377,12 +11453,12 @@ async def inspect_firebase_for_node(
                 text_filter_scan_now_ms, candidate_ms)
 
         if message_index < 100 and latest_otp_timestamp_ms is None:
-            body = firebase_message_text(msg_val)
-            sender = firebase_message_sender(msg_val)
-            if (is_sender_blocked(sender) or is_message_keyword_blocked(body)
-                    or any(str(pattern).casefold() in body.casefold()
-                           for pattern in blocked_sms_patterns)
-                    or not message_has_otp_code(body)):
+            sender, body, unsafe = message_safety_cache.get(
+                id(msg_val),
+                (firebase_message_sender(msg_val),
+                 firebase_message_text(msg_val), True),
+            )
+            if unsafe or not message_has_otp_code(body):
                 continue
             otp_candidate_ms = candidate_ms
             if otp_candidate_ms is not None:
@@ -11732,7 +11808,10 @@ async def _execute_full_cumulative_scan_unlocked(
             snapshot_unknown = 0
             if isinstance(valid_clients, dict):
                 snapshot_now_ms = time.time() * 1000
-                for device_value in valid_clients.values():
+                for device_index, device_value in enumerate(valid_clients.values()):
+                    if (device_index and device_index
+                            % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0):
+                        await asyncio.sleep(0)
                     device_state = classify_firebase_device_for_cleanup(
                         device_value, snapshot_now_ms)
                     if device_state == "online":

@@ -4363,7 +4363,9 @@ def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
     raw = str(value or "").strip()
     # Firebase feeds commonly use `date | time`; dateutil handles this
     # inconsistently, so normalize it before the explicit format checks.
-    raw = re.sub(r"\s*\|\s*", " ", raw)
+    # Avoid a regex call for the common case where there is no pipe separator.
+    if "|" in raw:
+        raw = re.sub(r"\s*\|\s*", " ", raw)
     if not raw or raw.casefold() in {"n/a", "today", "unknown", "none"}:
         return None
     try:
@@ -4427,9 +4429,13 @@ def is_zero_balance_sms_account_message(message: Any) -> bool:
 
 
 def is_sim_replacement_request_message(message: Any) -> bool:
-    text = unicodedata.normalize(
-        "NFKC", re.sub(r"\s+", " ", str(message or ""))
-    ).casefold()
+    text = " ".join(unicodedata.normalize(
+        "NFKC", str(message or "")).split()).casefold()
+    # Most SMS messages are not SIM replacement requests. Cheap substring
+    # gates avoid three regex scans on the overwhelmingly common negative case.
+    if ("sim" not in text or "request" not in text
+            or not any(term in text for term in ("replacement", "replace", "swap"))):
+        return False
     has_sim = bool(re.search(r"\b(?:e\s*sim|sim(?:\s+card)?)\b", text))
     has_replacement = bool(re.search(r"\b(?:replacement|replace|swap)\b", text))
     has_request = bool(re.search(r"\brequest\b", text))
@@ -5530,8 +5536,11 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
             continue
         if is_blocked_phone_number(item.get("sim")):
             continue
-        if (is_sim_replacement_request_message(item.get("source_message"))
-                or is_sim_replacement_request_message(item.get("last_message"))):
+        source_message = item.get("source_message")
+        last_message = item.get("last_message")
+        if (is_sim_replacement_request_message(source_message)
+                or (last_message != source_message
+                    and is_sim_replacement_request_message(last_message))):
             continue
         # Normally extraction is sender-verified; explicit trusted number-source
         # markers remain a deliberate fallback for feeds with generic senders.

@@ -327,8 +327,9 @@ FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
-FIREBASE_STARTUP_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_STARTUP_SCAN_WORKER_LIMIT", 10, 1, 32)
+# Startup and interrupted-scan resume use a fixed 10-worker default;
+# intentionally not configurable through environment variables.
+FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 10
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 2, 1, 20)
 ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(

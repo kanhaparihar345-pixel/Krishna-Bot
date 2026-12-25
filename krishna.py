@@ -318,12 +318,10 @@ FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
 FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
-# Bound discovery concurrency so live OTP reads retain headroom on shared
-# Firebase projects, while still allowing the configured scan worker count.
-FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = min(20, _bounded_env_int(
-    # Keep live OTP reads ahead of discovery when sessions are active. The
-    # operator can still raise this through the environment when needed.
-    "FIREBASE_SCAN_DURING_OTP_WORKER_LIMIT", 15, 1, 24))
+# When users have live OTP sessions, keep Firebase discovery to three workers
+# so concurrent JSON parsing/TLS work cannot starve the bot's event loop.
+# Idle scans still use the fixed 10-worker startup default below.
+FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 3
 FIREBASE_PING_SCAN_WORKER_LIMIT = 5
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
@@ -377,7 +375,7 @@ scan_telemetry_status = {
         "total_devices": 0, "active_devices": 0, "offline_devices": 0,
         "under_min_messages": 0, "eligible_min_plus": 0,
         "eligible_30_plus": 0, "outside_24h": 0,
-        "recent_24h": 0, "sim_replacement": 0, "no_number": 0,
+        "recent_24h": 0, "no_number": 0,
         "admin_filtered": 0, "text_filter_otp_override": 0,
         "history_unavailable": 0,
         "history_transient_failed": 0, "blocked_number_filtered": 0,
@@ -2900,7 +2898,9 @@ async def load_all_from_mongodb():
 
 cached_servers_pool: Dict[str, List[Dict[str, Any]]] = {}
 recent_pool_cache: Dict[str, tuple] = {}
-RECENT_POOL_CACHE_SECONDS = 0.75
+# Pool filtering walks thousands of records; a short cache avoids rebuilding
+# it several times per second while keeping changes visible within 3 seconds.
+RECENT_POOL_CACHE_SECONDS = 3.0
 cached_device_pool_initialized = False
 node_failure_counts: Dict[tuple, int] = {}
 NODE_HEALTH_CHECK_CONCURRENCY = _bounded_env_int(
@@ -4428,20 +4428,6 @@ def is_zero_balance_sms_account_message(message: Any) -> bool:
     return ZERO_BALANCE_SMS_ACCOUNT_PHRASE in text
 
 
-def is_sim_replacement_request_message(message: Any) -> bool:
-    text = " ".join(unicodedata.normalize(
-        "NFKC", str(message or "")).split()).casefold()
-    # Most SMS messages are not SIM replacement requests. Cheap substring
-    # gates avoid three regex scans on the overwhelmingly common negative case.
-    if ("sim" not in text or "request" not in text
-            or not any(term in text for term in ("replacement", "replace", "swap"))):
-        return False
-    has_sim = bool(re.search(r"\b(?:e\s*sim|sim(?:\s+card)?)\b", text))
-    has_replacement = bool(re.search(r"\b(?:replacement|replace|swap)\b", text))
-    has_request = bool(re.search(r"\brequest\b", text))
-    return has_sim and has_replacement and has_request
-
-
 def firebase_push_key_timestamp_ms(key: Any) -> Optional[float]:
     text = str(key or "")
     if len(text) != 20 or not text.startswith("-"):
@@ -5108,30 +5094,6 @@ async def deliver_session_sms_notification(
         keyboard, delivery_key)
 
 
-def history_has_sim_replacement_request(messages: Any) -> bool:
-    values = (list(messages.values()) if isinstance(messages, dict)
-              else messages if isinstance(messages, list) else [])
-    return any(
-        isinstance(entry, dict)
-        and is_sim_replacement_request_message(
-            entry.get("message", entry.get("text", "")))
-        for entry in values
-    )
-
-
-async def history_has_sim_replacement_request_cooperative(messages: Any) -> bool:
-    values = (list(messages.values()) if isinstance(messages, dict)
-              else messages if isinstance(messages, list) else [])
-    for index, entry in enumerate(values):
-        if index and index % FIREBASE_HISTORY_COOPERATIVE_YIELD_EVERY == 0:
-            await asyncio.sleep(0)
-        if (isinstance(entry, dict)
-                and is_sim_replacement_request_message(
-                    entry.get("message", entry.get("text", "")))):
-            return True
-    return False
-
-
 def is_daily_sms_limit_message(message: Any) -> bool:
     text = unicodedata.normalize(
         "NFKC", re.sub(r"\s+", " ", str(message or ""))
@@ -5535,12 +5497,6 @@ def recent_otp_device_pool(server: str) -> List[Dict[str, Any]]:
         if not forwarding_message_allows_number(item.get("source_message")):
             continue
         if is_blocked_phone_number(item.get("sim")):
-            continue
-        source_message = item.get("source_message")
-        last_message = item.get("last_message")
-        if (is_sim_replacement_request_message(source_message)
-                or (last_message != source_message
-                    and is_sim_replacement_request_message(last_message))):
             continue
         # Normally extraction is sender-verified; explicit trusted number-source
         # markers remain a deliberate fallback for feeds with generic senders.
@@ -10568,7 +10524,6 @@ async def perform_deep_firebase_scan() -> str:
     history_unavailable = int(stats.get("history_unavailable", 0))
     history_transient_failed = int(stats.get("history_transient_failed", 0))
     eligible_30_plus = int(stats.get("eligible_30_plus", 0))
-    sim_replacement = int(stats.get("sim_replacement", 0))
     no_number = int(stats.get("no_number", 0))
     available_pool = recent_numbers
     status_accounted = active_devices + offline_devices + unknown_devices
@@ -10583,7 +10538,6 @@ async def perform_deep_firebase_scan() -> str:
     funnel_rows = [
         ("History transiently failed", "history_transient_failed"),
         ("History missing/unavailable", "history_unavailable"),
-        ("SIM/eSIM replacement request", "sim_replacement"),
         ("No number extracted", "no_number"),
         ("Blocked number", "blocked_number"),
         ("Last OTP older than 48h", "stale_48h"),
@@ -10664,7 +10618,6 @@ async def perform_deep_firebase_scan() -> str:
         f"⚠️ <b>History Missing/Unavailable:</b> <code>{history_unavailable}</code>\n"
         f"⚠️ <b>History Transiently Failed (old cache kept if available):</b> <code>{history_transient_failed}</code>\n"
         f"✅ <b>Verified operator-number devices:</b> <code>{eligible_30_plus}</code>\n"
-        f"🔁 <b>Separated: SIM/eSIM Replacement Request:</b> <code>{sim_replacement}</code>\n"
         f"🚫 <b>Repeated non-OTP spam filtered:</b> <code>{int(stats.get('repeated_spam_no_otp', 0) or 0)}</code>\n"
         f"🕒 <b>Filtered: Last OTP older than 48 hours:</b> <code>{int(stats.get('stale_last_seen_48h', 0) or 0)}</code>\n"
         f"📵 <b>Blocked numbers:</b> <code>{int(stats.get('blocked_number_filtered', 0) or 0)}</code>; "
@@ -11352,13 +11305,6 @@ async def inspect_firebase_for_node(
         body_is_number_source = has_number_extraction_message_marker(text)
         if not sender_is_operator and not body_is_number_source:
             continue
-        if is_sim_replacement_request_message(text):
-            logger.info(
-                "Filtered Firebase node %s: SIM/eSIM replacement request found in SMS history",
-                str(dev_id)[:32])
-            result = scan_diagnostic("sim_replacement", True)
-            result["message_count"] = msg_count
-            return result
         if (is_sender_blocked(sender) or is_message_keyword_blocked(text)
                 or any(str(pattern).casefold() in text.casefold()
                        for pattern in blocked_sms_patterns)):
@@ -11629,7 +11575,7 @@ async def _execute_full_cumulative_scan_unlocked(
         "total_devices": 0, "active_devices": 0, "offline_devices": 0,
         "unknown_devices": 0,
         "under_30": 0, "eligible_30_plus": 0, "outside_24h": 0,
-        "recent_24h": 0, "sim_replacement": 0, "no_number": 0,
+        "recent_24h": 0, "no_number": 0,
         "admin_filtered": 0, "text_filter_otp_override": 0,
         "history_unavailable": 0,
         "history_transient_failed": 0, "blocked_number_filtered": 0,
@@ -11641,7 +11587,7 @@ async def _execute_full_cumulative_scan_unlocked(
             "admin_text_filter_enabled": FIREBASE_ADMIN_24H_TEXT_FILTER_ENABLED,
             "ping_recheck_inconclusive": 0, "history_transient_failed": 0,
             "history_unavailable": 0, "admin_text_filtered": 0,
-            "sim_replacement": 0, "no_number": 0,
+            "no_number": 0,
             "under_30": 0, "repeated_spam_no_otp": 0,
             "blocked_number": 0, "stale_48h": 0,
             "forwarding_safety": 0, "stale_ping": 0,
@@ -12081,9 +12027,6 @@ async def _execute_full_cumulative_scan_unlocked(
                     elif reason == "under_30":
                         funnel["under_30"] += 1
                         scan_stats["under_30"] += 1
-                    elif reason == "sim_replacement":
-                        funnel["sim_replacement"] += 1
-                        scan_stats["sim_replacement"] += 1
                     elif reason == "no_number":
                         funnel["no_number"] += 1
                         scan_stats["no_number"] += 1
@@ -13039,7 +12982,7 @@ async def reset_all_server_data() -> tuple[bool, str]:
                     "offline_devices": 0, "under_min_messages": 0,
                     "eligible_min_plus": 0, "eligible_30_plus": 0,
                     "outside_24h": 0, "recent_24h": 0,
-                    "sim_replacement": 0, "no_number": 0,
+                    "no_number": 0,
                     "admin_filtered": 0, "text_filter_otp_override": 0,
                     "history_unavailable": 0,
                     "history_transient_failed": 0,
@@ -16572,15 +16515,6 @@ async def search_and_connect_device(
             history_url = f"{str(found_item['url']).rstrip('/')}/messages/{quote(str(found_item['key']), safe='')}.json"
             limit_messages = await fetch_json_async(
                 session, history_url, timeout=2.5, source="otp.single_baseline")
-            if history_has_sim_replacement_request(limit_messages):
-                logger.info(
-                    "Filtered cached number candidate %s on %s: SIM/eSIM replacement request found",
-                    str(found_item.get("key", ""))[:32], matched_srv_name)
-                await remove_cached_device_from_pool(matched_srv_name, found_item)
-                await reply_target.reply_text(
-                    "Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Kripya doosra number try karein."
-                )
-                return
             if isinstance(limit_messages, (dict, list)) and len(limit_messages) > 0:
                 latest_history_loaded = True
                 limit_message_ms = latest_verified_sms_limit_timestamp_ms(limit_messages)
@@ -17898,25 +17832,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
                 current_messages = await fetch_json_async(
                     session, history_url, timeout=4.0, retries=1,
                     source="otp.dashboard_baseline")
-                if history_has_sim_replacement_request(current_messages):
-                    logger.info(
-                        "Selected cached dashboard node %s on %s has a SIM replacement request",
-                        str(item.get("key", ""))[:32], srv_name)
-                    await remove_cached_device_from_pool(srv_name, item)
-                    current_active = user_active_number.get(user_id)
-                    if (isinstance(current_active, dict)
-                            and current_active.get("key") == item.get("key")):
-                        user_active_number.pop(user_id, None)
-                        user_active_index.pop(user_id, None)
-                        user_session_expiry.pop(user_id, None)
-                        user_active_server_name.pop(user_id, None)
-                        user_custom_app_session.pop(user_id, None)
-                        if bot_inst:
-                            await bot_inst.send_message(
-                                chat_id=user_id,
-                                text="Yeh number SIM/eSIM replacement request wali SMS ki wajah se skip kar diya gaya hai. Doosra number lein.",
-                            )
-                elif isinstance(current_messages, (dict, list)):
+                if isinstance(current_messages, (dict, list)):
                     record_otp_session_baseline(
                         current_messages, otp_cache_key, session_started_ms)
                     if current_messages:
@@ -20487,7 +20403,6 @@ OWNER_SCAN_REVIEW_LABELS = {
     "under_min_messages": f"📉 Removed: Under {FIREBASE_MIN_DEVICE_MESSAGES} Messages",
     "active_24h": "⏱ Active in Last 24 Hours",
     "outside_24h": "🕒 Outside Last 24 Hours",
-    "sim_replacement": "🔁 SIM/eSIM Replacement Filter",
     "no_number": "📵 No Number Found",
     "history_unavailable": "⚠️ History Unavailable",
     "history_transient_failure": "⚠️ Temporary History Errors",
@@ -20500,7 +20415,6 @@ OWNER_SCAN_REASON_CATEGORIES = {
     "history_transient_failure": "history_transient_failure",
     "history_unavailable": "history_unavailable",
     "under_30": "under_min_messages",
-    "sim_replacement": "sim_replacement",
     "no_number": "no_number",
     "repeated_spam_no_otp": "repeated_spam_no_otp",
 }

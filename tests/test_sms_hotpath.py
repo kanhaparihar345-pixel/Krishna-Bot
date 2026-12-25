@@ -1,51 +1,41 @@
-"""Regression checks for the SMS classifier on the profiled pool hot path."""
+"""Regression checks for removed SIM filtering and adaptive scan concurrency."""
 
 import ast
-import re
-import unicodedata
 import unittest
 from pathlib import Path
-from typing import Any
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "krishna.py"
-TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
-FUNCTION = next(
-    node for node in TREE.body
-    if isinstance(node, ast.FunctionDef)
-    and node.name == "is_sim_replacement_request_message"
-)
-NAMESPACE = {"re": re, "unicodedata": unicodedata, "Any": Any}
-exec(compile(ast.Module(body=[FUNCTION], type_ignores=[]), str(SOURCE), "exec"),
-     NAMESPACE)
-is_sim_replacement_request_message = NAMESPACE[
-    "is_sim_replacement_request_message"
-]
+SOURCE_TEXT = SOURCE.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE_TEXT)
 
 
-class SimReplacementClassifierTest(unittest.TestCase):
-    def test_matches_supported_sim_and_replacement_phrasings(self):
-        for message in (
-            "SIM card replacement request received",
-            "eSIM swap request",
-            "e sim replacement request",
+def module_constant(name):
+    for node in TREE.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name
+                        for target in node.targets)):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"Missing module constant: {name}")
+
+
+class ScanHotPathTests(unittest.TestCase):
+    def test_sim_replacement_feature_is_removed_from_bot_runtime(self):
+        for marker in (
+            "is_sim_replacement_request_message",
+            "history_has_sim_replacement_request",
+            "sim_replacement",
+            "SIM/eSIM Replacement Filter",
         ):
-            with self.subTest(message=message):
-                self.assertTrue(is_sim_replacement_request_message(message))
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, SOURCE_TEXT)
 
-    def test_preserves_word_boundaries_and_requires_all_terms(self):
-        for message in (
-            "similar replacement request",
-            "SIM replacement approved",
-            "SIM replacement requested",
-            "replacement request for a phone",
-        ):
-            with self.subTest(message=message):
-                self.assertFalse(is_sim_replacement_request_message(message))
+    def test_idle_default_and_live_otp_scan_caps(self):
+        self.assertEqual(module_constant("FIREBASE_STARTUP_SCAN_WORKER_LIMIT"), 10)
+        self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 3)
 
-    def test_normalizes_unicode_and_repeated_whitespace(self):
-        self.assertTrue(is_sim_replacement_request_message(
-            "ＳＩＭ\u00a0card\nreplacement\trequest"))
+    def test_recent_pool_rebuild_interval_is_bounded(self):
+        self.assertEqual(module_constant("RECENT_POOL_CACHE_SECONDS"), 3.0)
 
 
 if __name__ == "__main__":

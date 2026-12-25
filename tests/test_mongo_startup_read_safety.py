@@ -19,6 +19,36 @@ class FakeCollection:
         return self.result
 
 
+class FakeCursor:
+    def __init__(self, rows):
+        self.rows = iter(rows)
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self.rows)
+        except StopIteration:
+            raise StopAsyncIteration
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeAggregateCollection:
+    def __init__(self, rows):
+        self.cursor = FakeCursor(rows)
+        self.pipeline = None
+        self.batch_size = None
+
+    def aggregate(self, pipeline, *, batchSize):
+        self.pipeline = pipeline
+        self.batch_size = batchSize
+        return self.cursor
+
+
 class MongoStartupReadSafetyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -42,6 +72,25 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
             namespace,
         )
         return namespace["db_load_doc"], logged
+
+    def _load_required_user_state(self, collection):
+        function = next(
+            node for node in self.tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "db_load_required_user_state"
+        )
+        namespace = {
+            "Any": Any,
+            "Dict": dict,
+            "Optional": __import__("typing").Optional,
+            "col_users": collection,
+        }
+        exec(
+            compile(ast.Module(body=[function], type_ignores=[]),
+                    str(SOURCE_PATH), "exec"),
+            namespace,
+        )
+        return asyncio.run(namespace["db_load_required_user_state"]())
 
     def test_missing_document_uses_declared_default(self):
         load_doc, _logged = self._load_db_load_doc()
@@ -126,6 +175,47 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
         self.assertEqual(
             self.source.count(
                 "zlibCompressionLevel=MONGO_ZLIB_COMPRESSION_LEVEL,"), 2)
+
+    def test_required_user_state_is_reconstructed_from_streamed_rows(self):
+        saved_metadata = {
+            "payment_ledger": {"ledger-1": {"amount": 25}},
+            "leaderboard": {"started_at": 123},
+        }
+        user_a = {"balance": 17, "refs": 2, "nested": [1, {"x": True}]}
+        user_b = {"balance": 0, "refs": 0, "name": "user-b"}
+        collection = FakeAggregateCollection([
+            {
+                "data_type": "object", "users_type": "object",
+                "entry_index": 0, "metadata": saved_metadata,
+                "user_key": "101", "user_value": user_a,
+            },
+            {
+                "data_type": "object", "users_type": "object",
+                "entry_index": 1, "user_key": "202", "user_value": user_b,
+            },
+        ])
+
+        result = self._load_required_user_state(collection)
+
+        self.assertEqual(result, {
+            **saved_metadata,
+            "users": {"101": user_a, "202": user_b},
+        })
+        self.assertEqual(collection.batch_size, 64)
+        self.assertEqual(collection.pipeline[0], {"$match": {"_id": "referral_data"}})
+        self.assertTrue(collection.cursor.closed)
+
+    def test_required_user_state_rejects_invalid_shape_and_missing_document(self):
+        invalid = FakeAggregateCollection([{
+            "data_type": "object", "users_type": "array",
+            "entry_index": 0, "metadata": {},
+        }])
+        with self.assertRaisesRegex(RuntimeError, "missing or invalid"):
+            self._load_required_user_state(invalid)
+
+        missing = FakeAggregateCollection([])
+        with self.assertRaisesRegex(RuntimeError, "missing or invalid"):
+            self._load_required_user_state(missing)
 
 
 if __name__ == "__main__":

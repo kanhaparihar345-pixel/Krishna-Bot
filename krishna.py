@@ -773,15 +773,83 @@ async def db_load_doc_strict(collection, doc_id: str, default_val: Any) -> Any:
 
 
 async def db_load_required_user_state() -> Any:
-    """Load the durable users document or fail startup rather than using defaults."""
-    doc = await col_users.find_one({"_id": "referral_data"})
-    if (not isinstance(doc, dict)
-            or not isinstance(doc.get("data"), dict)
-            or not isinstance(doc["data"].get("users"), dict)):
+    """Stream the durable user map in small replies; never substitute defaults.
+
+    The legacy referral_data BSON document is close to MongoDB's 16 MiB limit.
+    Fetching it with find_one requires one large wire response and has repeatedly
+    timed out. This aggregation emits one user entry per cursor result, while
+    rebuilding the original data shape in memory. It is read-only and does not
+    migrate, update, or delete any MongoDB data.
+    """
+    pipeline = [
+        {"$match": {"_id": "referral_data"}},
+        {"$project": {
+            "_id": 0,
+            "data_type": {"$type": "$data"},
+            "users_type": {"$type": "$data.users"},
+            "metadata": {"$arrayToObject": {"$filter": {
+                "input": {"$objectToArray": "$data"},
+                "as": "field",
+                "cond": {"$ne": ["$$field.k", "users"]},
+            }}},
+            "entries": {"$cond": [
+                {"$eq": [{"$type": "$data.users"}, "object"]},
+                {"$objectToArray": "$data.users"},
+                [],
+            ]},
+        }},
+        {"$unwind": {
+            "path": "$entries",
+            "preserveNullAndEmptyArrays": True,
+            "includeArrayIndex": "entry_index",
+        }},
+        {"$project": {
+            "data_type": 1,
+            "users_type": 1,
+            "entry_index": 1,
+            "user_key": "$entries.k",
+            "user_value": "$entries.v",
+            "metadata": {"$cond": [
+                {"$or": [
+                    {"$eq": ["$entry_index", 0]},
+                    {"$eq": ["$entry_index", None]},
+                ]},
+                "$metadata",
+                "$$REMOVE",
+            ]},
+        }},
+    ]
+    cursor = col_users.aggregate(pipeline, batchSize=64)
+    data: Optional[Dict[str, Any]] = None
+    users: Dict[str, Any] = {}
+    saw_document = False
+    try:
+        async for row in cursor:
+            saw_document = True
+            if (row.get("data_type") != "object"
+                    or row.get("users_type") != "object"):
+                raise RuntimeError(
+                    "MongoDB is reachable, but users.referral_data is missing or invalid; "
+                    "check the configured MongoDB database before starting the bot")
+            if "metadata" in row:
+                metadata = row["metadata"]
+                if not isinstance(metadata, dict):
+                    raise RuntimeError(
+                        "MongoDB users.referral_data metadata is invalid; "
+                        "startup stopped without using defaults")
+                data = metadata
+            user_key = row.get("user_key")
+            if user_key is not None:
+                users[user_key] = row.get("user_value")
+    finally:
+        await cursor.close()
+
+    if not saw_document or data is None:
         raise RuntimeError(
             "MongoDB is reachable, but users.referral_data is missing or invalid; "
             "check the configured MongoDB database before starting the bot")
-    return doc["data"]
+    data["users"] = users
+    return data
 
 
 async def db_save_doc(collection, doc_id: str, data: Any) -> bool:

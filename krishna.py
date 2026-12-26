@@ -4321,7 +4321,8 @@ OTP_TOKEN_PATTERN = re.compile(r"(?<=\s)(\d{4,6})(?=$|[\s.,!?;:)\]}])")
 OTP_LABEL_PATTERN = re.compile(
     r"(?:otp|one[\s-]*time(?:\s+password)?|verification(?:\s+code)?|"
     r"passcode|password|security\s+code|login(?:\s+code)?|sign[- ]?in|"
-    r"confirm(?:ation)?|code|pin)"
+    r"confirm(?:ation)?|code|pin|ओटीपी|कोड|पासकोड|"
+    r"सत्यापन(?:\s*कोड)?)"
 )
 
 
@@ -4351,7 +4352,8 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
         labels_after_whatsapp = [
             whatsapp_match.end() + match.start()
             for match in re.finditer(
-                r"\b(?:code|otp|verification|verify|passcode)\b",
+                r"\b(?:code|otp|verification|verify|passcode|ओटीपी|कोड|पासकोड|"
+                r"सत्यापन(?:\s*कोड)?)\b",
                 text[whatsapp_match.end():], re.IGNORECASE,
             )
         ]

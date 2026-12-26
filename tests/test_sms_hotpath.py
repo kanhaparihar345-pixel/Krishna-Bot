@@ -59,6 +59,18 @@ class ScanHotPathTests(unittest.TestCase):
         )
         self.assertEqual(namespace["extract_otp_from_message"](body), "766396")
 
+    def test_whatsapp_hindi_code_label_extracts_hyphenated_otp(self):
+        namespace = load_isolated(
+            ("extract_otp_from_message", "is_valid_otp_span"),
+            {"Any": Any, "Optional": Optional, "re": re},
+            ("OTP_TOKEN_PATTERN", "OTP_LABEL_PATTERN"),
+        )
+        body = (
+            "<#> WhatsApp Business कोड किसी से शेयर न करें:\n"
+            "814-275\nrJbA/XP1K+V"
+        )
+        self.assertEqual(namespace["extract_otp_from_message"](body), "814275")
+
     def test_sim_replacement_feature_is_removed_from_bot_runtime(self):
         for marker in (
             "is_sim_replacement_request_message",

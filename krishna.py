@@ -4343,8 +4343,8 @@ def is_valid_otp_span(message: Any, start: int, end: int, digits: Any) -> bool:
 def extract_otp_from_message(message: Any) -> Optional[str]:
     """Prefer labeled codes; otherwise accept only a standalone space-delimited token."""
     text = str(message or "")
-    # WhatsApp commonly formats its six-digit login code as `123-456`, which
-    # the generic token parser intentionally rejects as a non-standalone code.
+    # WhatsApp formats login codes as grouped digits (for example `123-456`
+    # or `1234-5678`), which the generic token parser intentionally rejects.
     # Keep this exception narrow: require both a WhatsApp mention and an OTP
     # label, then return only a nearby 4–8 digit code (grouped or contiguous).
     whatsapp_match = re.search(r"\bwhats\s*app\b", text, re.IGNORECASE)
@@ -4358,11 +4358,12 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
             )
         ]
         grouped_codes = list(re.finditer(
-            r"(?<!\d)(\d{3})[-\s](\d{3})(?!\d)", text))
+            r"(?<!\d)(?:(\d{3})[-\s](\d{3})|(\d{4})[-\s](\d{4}))(?!\d)", text))
         contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", text))
         candidates = sorted(
             [
-                (match.start(), match.end(), "".join(match.groups()))
+                (match.start(), match.end(), "".join(
+                    group for group in match.groups() if group))
                 for match in grouped_codes
             ] + [
                 (match.start(), match.end(), match.group(1))
@@ -4379,6 +4380,15 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
                     and any(abs(start - label) <= 80
                             for label in labels_after_whatsapp)):
                 return code
+
+    # Other labeled services may also group an eight-digit OTP as 4+4.
+    grouped_labeled_pattern = re.compile(
+        OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4})[-\s]([0-9]{4})(?!\d)",
+        re.IGNORECASE,
+    )
+    grouped_labeled_match = grouped_labeled_pattern.search(text)
+    if grouped_labeled_match:
+        return grouped_labeled_match.group(1) + grouped_labeled_match.group(2)
 
     labeled_pattern = re.compile(
         OTP_LABEL_PATTERN.pattern + r"[^\d]{0,32}?([0-9]{4,8})(?!\d)",

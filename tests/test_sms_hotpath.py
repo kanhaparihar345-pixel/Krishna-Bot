@@ -71,6 +71,17 @@ class ScanHotPathTests(unittest.TestCase):
         )
         self.assertEqual(namespace["extract_otp_from_message"](body), "814275")
 
+    def test_four_four_hyphenated_otp_uses_normal_otp_parser(self):
+        namespace = load_isolated(
+            ("extract_otp_from_message", "is_valid_otp_span"),
+            {"Any": Any, "Optional": Optional, "re": re},
+            ("OTP_TOKEN_PATTERN", "OTP_LABEL_PATTERN"),
+        )
+        whatsapp_body = "WhatsApp Business code: 2737-2772"
+        other_service_body = "Your verification code is 2737-2772"
+        self.assertEqual(namespace["extract_otp_from_message"](whatsapp_body), "27372772")
+        self.assertEqual(namespace["extract_otp_from_message"](other_service_body), "27372772")
+
     def test_sim_replacement_feature_is_removed_from_bot_runtime(self):
         for marker in (
             "is_sim_replacement_request_message",

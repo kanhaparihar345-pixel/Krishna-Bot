@@ -170,6 +170,35 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         }
         self.assertIn("referral_lock", reconciliation_locks)
 
+    def test_referral_choice_has_back_button(self):
+        builder = next(node for node in TREE.body
+                       if isinstance(node, ast.FunctionDef)
+                       and node.name == "build_referral_choice_prompt")
+        source = ast.get_source_segment(SOURCE, builder)
+        self.assertIn('callback_data="main_menu"', source)
+        self.assertIn('title_case("Back")', source)
+
+    def test_paid_time_waits_for_user_activation(self):
+        finish = next(node for node in TREE.body
+                      if isinstance(node, ast.AsyncFunctionDef)
+                      and node.name == "_finish_deposit")
+        source = ast.get_source_segment(SOURCE, finish)
+        self.assertIn('"pending_access_minutes": time_minutes if topup_type == "time" else 0', source)
+        self.assertIn('callback_data=f"paid_access_start_{request_id}"', source)
+        self.assertIn('data.startswith("paid_access_start_")', SOURCE)
+        self.assertIn('f"{entry_path}.pending_access_minutes": {"$gt": 0}', SOURCE)
+        # Time is not added to the active expiry by the payment-success write.
+        self.assertIn('new_access_expr = {"$ifNull": [access_path, 0]}', source)
+
+    def test_only_time_referral_sends_start_access_button(self):
+        function = next(node for node in TREE.body
+                        if isinstance(node, ast.AsyncFunctionDef)
+                        and node.name == "process_successful_referral")
+        source = ast.get_source_segment(SOURCE, function)
+        self.assertIn('if reward_mode == "time" else None', source)
+        self.assertIn('callback_data="referral_access_start"', source)
+        self.assertIn('f"data.users.{referrer_id_str}.pending_referral_access_minutes": pending_access_minutes_expr', source)
+
 
 if __name__ == "__main__":
     unittest.main()

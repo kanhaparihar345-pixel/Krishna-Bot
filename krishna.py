@@ -2629,7 +2629,7 @@ def is_payment_flow_callback(data: str) -> bool:
         "dep_amt_", "manual_amt_", "check_deposit_", "cancel_payment_",
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
-        "autopay_select_", "autopay_time_", "autodep_",
+        "paid_access_start_", "autopay_select_", "autopay_time_", "autodep_",
         "manual_upi_",
     ))
 
@@ -6700,6 +6700,7 @@ def build_referral_choice_prompt(user_id: int) -> tuple[str, InlineKeyboardMarku
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("Points Share Link")), url=points_share_url)],
         [InlineKeyboardButton(btn_fancy(title_case("Time Share Link")), url=time_share_url)],
+        [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data="main_menu")],
     ])
     return text, keyboard
 
@@ -8406,6 +8407,81 @@ async def send_start_recovery_message(
     return True
 
 
+async def activate_referral_access(user_id: int) -> tuple[bool, int]:
+    """Atomically start all queued time-referral minutes once per account."""
+    user_key = str(int(user_id))
+    now = effective_access_now()
+    access_path = f"$data.users.{user_key}.referral_access_until"
+    pending_path = f"$data.users.{user_key}.pending_referral_access_minutes"
+    pending = {"$convert": {"input": {"$ifNull": [pending_path, 0]},
+                             "to": "long", "onError": 0, "onNull": 0}}
+    result = await col_users.update_one(
+        {"_id": "referral_data", f"data.users.{user_key}.pending_referral_access_minutes": {"$gt": 0}},
+        [{"$set": {
+            f"data.users.{user_key}.referral_access_until": {
+                "$add": [{"$max": [{"$convert": {"input": {"$ifNull": [access_path, 0]},
+                    "to": "double", "onError": 0, "onNull": 0}}, now]}, {"$multiply": [pending, 60]}]},
+            f"data.users.{user_key}.pending_referral_access_minutes": 0,
+            f"data.users.{user_key}.last_referral_access_started_at": now,
+        }}],
+    )
+    if getattr(result, "matched_count", 0) <= 0:
+        return False, get_referral_access_remaining_seconds(user_id)
+    latest = await col_users.find_one({"_id": "referral_data"}, {f"data.users.{user_key}": 1})
+    data = latest.get("data", {}) if isinstance(latest, dict) else {}
+    record = data.get("users", {}).get(user_key, {}) if isinstance(data, dict) else {}
+    if isinstance(record, dict):
+        cached = _ensure_user_record(referral_data, user_id)
+        cached.update(record)
+    return True, get_referral_access_remaining_seconds(user_id)
+
+
+async def activate_paid_access(user_id: int, request_id: str) -> tuple[bool, str]:
+    """Start a paid time package only for its owner, once, from a durable ledger entry."""
+    info = deposit_requests.get(request_id)
+    if (not isinstance(info, dict) or int(info.get("user_id", 0) or 0) != int(user_id)
+            or str(info.get("status", "")).casefold() not in {"paid", "success", "completed"}
+            or str(info.get("topup_type", "points")).casefold() != "time"):
+        return False, "Payment or access package not found for this account."
+    ledger_key = str(info.get("payment_reference_hash", ""))
+    if not ledger_key:
+        return False, "Payment activation record is not ready yet. Please retry shortly."
+    user_key = str(int(user_id))
+    now = effective_access_now()
+    entry_path = f"data.payment_ledger.{ledger_key}"
+    pending = {"$convert": {"input": {"$ifNull": [f"${entry_path}.pending_access_minutes", 0]},
+                             "to": "long", "onError": 0, "onNull": 0}}
+    current = {"$convert": {"input": {"$ifNull": [f"$data.users.{user_key}.referral_access_until", 0]},
+                             "to": "double", "onError": 0, "onNull": 0}}
+    expiry = {"$add": [{"$max": [current, now]}, {"$multiply": [pending, 60]}]}
+    result = await col_users.update_one(
+        {"_id": "referral_data", f"{entry_path}.request_id": request_id,
+         f"{entry_path}.user_id": int(user_id),
+         f"{entry_path}.topup_type": "time", f"{entry_path}.pending_access_minutes": {"$gt": 0},
+         f"{entry_path}.access_started_at": None},
+        [{"$set": {
+            f"data.users.{user_key}.referral_access_until": expiry,
+            f"{entry_path}.new_access_until": expiry,
+            f"{entry_path}.pending_access_minutes": 0,
+            f"{entry_path}.access_started_at": now,
+        }}],
+    )
+    if getattr(result, "matched_count", 0) <= 0:
+        return False, "Access was already started, or no paid time is waiting."
+    latest = await col_users.find_one({"_id": "referral_data"},
+                                      {"data.payment_ledger": 1, f"data.users.{user_key}": 1})
+    data = latest.get("data", {}) if isinstance(latest, dict) else {}
+    record = data.get("users", {}).get(user_key, {}) if isinstance(data, dict) else {}
+    if isinstance(record, dict):
+        _ensure_user_record(referral_data, user_id).update(record)
+    entry = data.get("payment_ledger", {}).get(ledger_key, {}) if isinstance(data, dict) else {}
+    if isinstance(entry, dict):
+        referral_data.setdefault("payment_ledger", {})[ledger_key] = entry
+        info["new_access_until"] = entry.get("new_access_until", 0)
+        info["access_started_at"] = entry.get("access_started_at", now)
+    return True, format_referral_access_remaining(user_id) or "active"
+
+
 async def process_successful_referral(
     bot: Any, user_id: int, user_first_name: str, user_username: Optional[str] = None) -> None:
     global referral_data
@@ -8445,7 +8521,11 @@ async def process_successful_referral(
                 {"$setOnInsert": {"data": {"users": {}}}},
                 upsert=True,
             )
-            stored_doc = await col_users.find_one({"_id": "referral_data"})
+            stored_doc = await col_users.find_one(
+                {"_id": "referral_data"},
+                {f"data.users.{user_str}": 1,
+                 f"data.users.{referrer_id_str}": 1},
+            )
             stored_data = stored_doc.get("data", {}) if isinstance(stored_doc, dict) else {}
             stored_data = copy.deepcopy(stored_data) if isinstance(stored_data, dict) else {}
             stored_data.setdefault("users", {})
@@ -8457,9 +8537,9 @@ async def process_successful_referral(
                     or existing_user.get("referral_rewarded", False)
                     or (existing_referrer_id not in (None, "", 0, "0")
                         and str(existing_referrer_id) != referrer_id_str)):
-                referral_data = stored_data
-                pending_referrals.pop(user_id, None)
-                return
+                    referral_data.setdefault("users", {}).update(stored_data["users"])
+                    pending_referrals.pop(user_id, None)
+                    return
 
             cached_user = referral_data.get("users", {}).get(user_str, {})
             if not isinstance(cached_user, dict):
@@ -8487,9 +8567,8 @@ async def process_successful_referral(
                 )))
             except (TypeError, ValueError, OverflowError):
                 bonus_time_minutes = get_referral_time_reward_minutes()
-            bonus_time_seconds = bonus_time_minutes * 60
-            # Start the time reward when the atomic grant is about to happen,
-            # not before waiting for the referral lock or MongoDB read.
+            # Record the reward event when the atomic grant commits; the user's
+            # access timer itself starts only when they tap Start Access.
             grant_time = time.time()
 
             referrer_balance = f"$data.users.{referrer_id_str}.balance"
@@ -8516,15 +8595,12 @@ async def process_successful_referral(
                 "input": {"$ifNull": [referrer_refs, 0]},
                 "to": "long", "onError": 0, "onNull": 0,
             }}, 1]}
-            current_access_expr = {"$convert": {
-                "input": {"$ifNull": [referrer_access_until, 0]},
-                "to": "double", "onError": 0, "onNull": 0,
-            }}
-            access_until_expr = {"$cond": [
-                {"$eq": [reward_mode, "time"]},
-                {"$add": [{"$max": [current_access_expr, grant_time]},
-                          bonus_time_seconds]},
-                {"$ifNull": [referrer_access_until, 0]},
+            access_until_expr = {"$ifNull": [referrer_access_until, 0]}
+            pending_access_minutes_path = f"$data.users.{referrer_id_str}.pending_referral_access_minutes"
+            pending_access_minutes_expr = {"$add": [
+                {"$convert": {"input": {"$ifNull": [pending_access_minutes_path, 0]},
+                              "to": "long", "onError": 0, "onNull": 0}},
+                {"$cond": [{"$eq": [reward_mode, "time"]}, bonus_time_minutes, 0]},
             ]}
             balance_after_expr = {"$cond": [
                 {"$eq": [reward_mode, "points"]},
@@ -8579,6 +8655,7 @@ async def process_successful_referral(
                     f"data.users.{referrer_id_str}.balance": balance_after_expr,
                     f"data.users.{referrer_id_str}.referral_reward_balance": referral_reward_balance_expr,
                     f"data.users.{referrer_id_str}.referral_access_until": access_until_expr,
+                    f"data.users.{referrer_id_str}.pending_referral_access_minutes": pending_access_minutes_expr,
                     f"data.users.{referrer_id_str}.refs": refs_expr,
                     f"data.users.{referrer_id_str}.balance_ledger": {"$slice": [
                         {"$concatArrays": [balance_ledger_expr, [reward_event]]}, -100]},
@@ -8592,11 +8669,17 @@ async def process_successful_referral(
                 }}],
             )
             if getattr(result, "acknowledged", True) is False or getattr(result, "matched_count", 0) == 0:
-                latest_doc = await col_users.find_one({"_id": "referral_data"})
+                latest_doc = await col_users.find_one(
+                    {"_id": "referral_data"},
+                    {f"data.users.{user_str}": 1,
+                     f"data.users.{referrer_id_str}": 1},
+                )
                 latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
                 if isinstance(latest_data, dict):
-                    referral_data = latest_data
-                    latest_user = latest_data.get("users", {}).get(user_str, {})
+                    latest_users = latest_data.get("users", {})
+                    if isinstance(latest_users, dict):
+                        referral_data.setdefault("users", {}).update(latest_users)
+                    latest_user = referral_data.get("users", {}).get(user_str, {})
                     if (isinstance(latest_user, dict)
                             and (latest_user.get("referred", False)
                                  or latest_user.get("referral_rewarded", False))):
@@ -8627,12 +8710,17 @@ async def process_successful_referral(
                     f"data.users.{user_str}.pending_referral_reward_time_minutes": "",
                 }},
             )
-            latest_doc = await col_users.find_one({"_id": "referral_data"})
+            latest_doc = await col_users.find_one(
+                {"_id": "referral_data"},
+                {f"data.users.{user_str}": 1,
+                 f"data.users.{referrer_id_str}": 1},
+            )
             latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-            if not isinstance(latest_data, dict):
+            latest_users = latest_data.get("users", {}) if isinstance(latest_data, dict) else {}
+            if not isinstance(latest_users, dict):
                 logger.error("Referral credit committed but state readback failed for user %s", user_id)
                 return
-            referral_data = latest_data
+            referral_data.setdefault("users", {}).update(latest_users)
             pending_referrals.pop(user_id, None)
         except Exception as exc:
             logger.error(
@@ -8651,7 +8739,7 @@ async def process_successful_referral(
     ).strip()
     if reward_mode == "time":
         duration_text = format_time_duration_minutes(bonus_time_minutes)
-        reward_log_text = f"Referral access time added: +{duration_text}"
+        reward_log_text = f"Referral access time ready: +{duration_text}"
         private_reward_text = f"You Received {duration_text} Referral Access Time!"
     else:
         reward_log_text = f"Balance added: +{bonus_bal} points"
@@ -8668,7 +8756,12 @@ async def process_successful_referral(
         f'<b>{fancy("Successful Refer By")} {html.escape(user_first_name)}!</b>\n\n'
         '<tg-emoji emoji-id="5039816072253932764">💎</tg-emoji> '
         f'<b>{fancy(private_reward_text)}</b>'
+        + (f"\n\n{fancy('Tap Start Access whenever you are ready; your timer starts then.')}"
+           if reward_mode == "time" else "")
     )
+    referral_markup = (InlineKeyboardMarkup([[InlineKeyboardButton(
+        btn_fancy(title_case("Start Access")), callback_data="referral_access_start")]])
+        if reward_mode == "time" else None)
     referred_user_message = (
         '<tg-emoji emoji-id="6260262326839021880">🎉</tg-emoji> '
         f'<b>{fancy("Referral Completed!")}</b>\n\n'
@@ -8677,11 +8770,13 @@ async def process_successful_referral(
         f'{fancy("Has Received The Reward!")}</b>'
     )
 
-    async def send_with_retry(chat_id: Any, text: str, parse_mode: str) -> bool:
+    async def send_with_retry(chat_id: Any, text: str, parse_mode: str,
+                              reply_markup: Any = None) -> bool:
         for attempt in range(1, 4):
             try:
                 await bot.send_message(
-                    chat_id=chat_id, text=text, parse_mode=parse_mode)
+                    chat_id=chat_id, text=text, parse_mode=parse_mode,
+                    reply_markup=reply_markup)
                 return True
             except Forbidden:
                 logger.info("Referral notification recipient unavailable: %s", chat_id)
@@ -8701,7 +8796,7 @@ async def process_successful_referral(
 
     async def send_referral_notifications() -> None:
         referrer_ok, group_ok, referred_user_ok = await asyncio.gather(
-            send_with_retry(referrer_id, ref_msg_priv, "HTML"),
+            send_with_retry(referrer_id, ref_msg_priv, "HTML", referral_markup),
             send_with_retry(ALERT_GROUP_USERNAME, ref_msg_log, "HTML"),
             send_with_retry(user_id, referred_user_message, "HTML"),
         )
@@ -18369,7 +18464,8 @@ async def _nobelots_verify_payment(info: Dict[str, Any], utr: str) -> Dict[str, 
 def _make_payment_invoice(request_id: str, user_id: int, amount: int,
                           new_balance: int, transaction_id: str,
                           topup_type: str = "points", time_minutes: int = 0,
-                          new_access_until: float = 0.0) -> BytesIO:
+                          new_access_until: float = 0.0,
+                          access_started_at: Any = None) -> BytesIO:
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
     output = BytesIO()
@@ -18382,10 +18478,15 @@ def _make_payment_invoice(request_id: str, user_id: int, amount: int,
     y -= 38
     pdf.setFont("Helvetica", 11)
     if topup_type == "time":
-        expiry_text = (datetime.fromtimestamp(float(new_access_until)).strftime("%d-%m-%Y %I:%M:%S %p")
-                       if new_access_until else "N/A")
-        reward_rows = [("Free bot-use time added", format_time_duration_minutes(time_minutes)),
-                       ("Referral access until", expiry_text)]
+        reward_rows = [("Access time purchased", format_time_duration_minutes(time_minutes))]
+        if access_started_at:
+            expiry_text = (datetime.fromtimestamp(float(new_access_until)).strftime("%d-%m-%Y %I:%M:%S %p")
+                           if new_access_until else "N/A")
+            reward_rows.extend([("Activation status", "Started"),
+                                ("Access valid until", expiry_text)])
+        else:
+            reward_rows.extend([("Activation status", "Pending - tap Start Access"),
+                                ("Timer", "Starts when you activate")])
     else:
         reward_rows = [("Points added", str(amount)), ("New Balance", str(new_balance))]
     rows = [
@@ -19967,11 +20068,9 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "input": {"$ifNull": [access_path, 0]},
                 "to": "double", "onError": 0, "onNull": 0,
             }}
-            new_access_expr = {"$cond": [
-                {"$eq": [topup_type, "time"]},
-                {"$add": [{"$max": [current_access_expr, credit_paid_at]}, time_minutes * 60]},
-                {"$ifNull": [access_path, 0]},
-            ]}
+            # Paid time is activated only when the user taps Start Access.
+            # Point top-ups and existing access remain unchanged at payment time.
+            new_access_expr = {"$ifNull": [access_path, 0]}
             ledger_entry = {
                 "request_id": request_id,
                 "user_id": target_uid,
@@ -19986,6 +20085,8 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "time_hours": time_minutes / 60,
                 "new_balance": copy.deepcopy(new_balance_expr),
                 "new_access_until": copy.deepcopy(new_access_expr),
+                "pending_access_minutes": time_minutes if topup_type == "time" else 0,
+                "access_started_at": None,
             }
             try:
                 result = await col_users.update_one(
@@ -20121,24 +20222,22 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
         except Exception:
             pass
     try:
-        invoice_markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                deposit_button_label(title_case("Get Invoice")),
-                callback_data=f"generate_invoice_{request_id}",
-            )
-        ]])
+        invoice_rows = []
         if topup_type == "time":
-            expiry_display = datetime.fromtimestamp(
-                new_access_until, tz=LEADERBOARD_IST
-            ).strftime("%d-%m-%Y %H:%M IST")
-            total_access_minutes = max(0, int(round((new_access_until - paid_at) / 60)))
+            invoice_rows.append([InlineKeyboardButton(
+                btn_fancy(title_case("Start Access")),
+                callback_data=f"paid_access_start_{request_id}",
+            )])
+        invoice_rows.append([InlineKeyboardButton(
+            deposit_button_label(title_case("Get Invoice")),
+            callback_data=f"generate_invoice_{request_id}",
+        )])
+        invoice_markup = InlineKeyboardMarkup(invoice_rows)
+        if topup_type == "time":
             reward_message = (
                 '<tg-emoji emoji-id="6239892722883236473">➡️</tg-emoji> '
-                f"<b>{fancy('Free Bot-use Time Added')}:</b> +{format_time_duration_minutes(time_minutes)}\n"
-                '<tg-emoji emoji-id="6239892722883236473">➡️</tg-emoji> '
-                f"<b>{fancy('Access Expires After')}:</b> {format_time_duration_minutes(total_access_minutes)}\n"
-                '<tg-emoji emoji-id="5039534051816375152">🗓</tg-emoji> '
-                f"<b>{fancy('Access Valid Until')}:</b> {expiry_display}\n")
+                f"<b>{fancy('Access Time Ready')}:</b> +{format_time_duration_minutes(time_minutes)}\n"
+                f"<b>{fancy('Tap Start Access when you are ready; the timer starts then.')}</b>\n")
         else:
             reward_message = (
                 f'{payment_premium_emoji("points_added")} '
@@ -21773,7 +21872,9 @@ async def button_handler(
             pass
         return
 
-    if is_gift_mode_active() and not is_admin(user_id) and data not in {"claim_gift_prompt", "claim_gift_manual", "check_join_status"}:
+    if is_gift_mode_active() and not is_admin(user_id) and data not in {
+            "claim_gift_prompt", "claim_gift_manual", "check_join_status",
+            "referral_access_start"} and not data.startswith("paid_access_start_"):
         try:
             await safe_query_answer(query, gift_mode_blocked_text(), show_alert=True)
             await safe_edit_message_html(
@@ -21783,7 +21884,9 @@ async def button_handler(
             pass
         return
 
-    if is_maintenance_active() and not is_admin(user_id):
+    if (is_maintenance_active() and not is_admin(user_id)
+            and data not in {"referral_access_start"}
+            and not data.startswith("paid_access_start_")):
         try:
             await safe_query_answer(query, fancy(title_case("bot is under maintenance!")), show_alert=True)
         except Exception:
@@ -22510,6 +22613,33 @@ async def button_handler(
             logger.warning("Canceled payment message update failed (%s)", type(exc).__name__)
         return
 
+    if data == "referral_access_start":
+        try:
+            started, remaining = await activate_referral_access(user_id)
+            if started:
+                await safe_query_answer(query, "Referral access started.")
+                if query.message:
+                    await query.message.reply_text(
+                        f"✅ Referral access started: {format_time_duration_minutes(max(1, remaining // 60))} remaining.")
+            else:
+                await safe_query_answer(query, "No referral access time is waiting, or it was already started.", show_alert=True)
+        except Exception as exc:
+            logger.warning("Referral access activation failed for %s (%s)", user_id, type(exc).__name__)
+            await safe_query_answer(query, "Access could not start right now. Please retry.", show_alert=True)
+        return
+
+    if data.startswith("paid_access_start_"):
+        request_id = data.removeprefix("paid_access_start_")
+        try:
+            started, detail = await activate_paid_access(user_id, request_id)
+            await safe_query_answer(query, detail if started else detail, show_alert=not started)
+            if started and query.message:
+                await query.message.reply_text(f"✅ Paid access started. Remaining: {html.escape(str(detail))}.")
+        except Exception as exc:
+            logger.warning("Paid access activation failed for %s (%s)", request_id, type(exc).__name__)
+            await safe_query_answer(query, "Access could not start right now. Please retry.", show_alert=True)
+        return
+
     if data.startswith("generate_invoice_"):
         request_id = data.replace("generate_invoice_", "", 1)
         info = deposit_requests.get(request_id)
@@ -22524,7 +22654,8 @@ async def button_handler(
                 int(info.get("new_balance", 0)), str(info["transaction_id"]),
                 topup_type=info.get("topup_type", "points"),
                 time_minutes=get_deposit_time_minutes(info),
-                new_access_until=float(info.get("new_access_until", 0) or 0))
+                new_access_until=float(info.get("new_access_until", 0) or 0),
+                access_started_at=info.get("access_started_at"))
             invoice.name = f"invoice_{request_id}.pdf"
             await context.bot.send_document(
                 chat_id=user_id,

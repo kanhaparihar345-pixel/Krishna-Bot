@@ -190,6 +190,23 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         # Time is not added to the active expiry by the payment-success write.
         self.assertIn('new_access_expr = {"$ifNull": [access_path, 0]}', source)
 
+    def test_manual_utr_time_success_has_start_access_button(self):
+        marker = 'f"<b>{fancy(\'Free Bot-use Time Added\')}:'
+        self.assertNotIn(marker, SOURCE)
+        manual_success = SOURCE[
+            SOURCE.index('completed = await _finish_deposit(\n'
+                         '                    context, request_id, payment, notify_user=False)'):
+            SOURCE.index('except PaymentProviderError as exc:',
+                         SOURCE.index('completed = await _finish_deposit(\n'
+                                      '                    context, request_id, payment, notify_user=False)'))
+        ]
+        self.assertIn('callback_data=f"paid_access_start_{request_id}"', manual_success)
+        self.assertIn('success_rows.append([InlineKeyboardButton(', manual_success)
+        self.assertIn('success_rows.append([InlineKeyboardButton(', manual_success)
+        self.assertIn('success_text = (', manual_success)
+        self.assertIn("title_case(\"Get Invoice\")", manual_success)
+        self.assertIn("title_case(\"Start Access\")", manual_success)
+
     def test_only_time_referral_sends_start_access_button(self):
         function = next(node for node in TREE.body
                         if isinstance(node, ast.AsyncFunctionDef)

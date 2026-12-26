@@ -15030,26 +15030,22 @@ async def handle_incoming_text_or_file(
                         new_balance = int(completed_info.get("new_balance", 0))
                         credited_amount = int(float(payment.get("amount", info.get("amount", 0))))
                         transaction_id = str(payment.get("transaction_id", info.get("transaction_id", "")))
+                        success_rows = []
                         if topup_type == "time":
                             time_minutes = get_deposit_time_minutes(completed_info)
-                            new_access_until = float(
-                                completed_info.get("new_access_until", 0) or 0)
-                            expiry_display = (
-                                datetime.fromtimestamp(
-                                    new_access_until, tz=LEADERBOARD_IST
-                                ).strftime("%d-%m-%Y %H:%M IST")
-                                if new_access_until > 0 else "confirmed"
-                            )
                             success_text = (
                                 f'{payment_premium_emoji("payment_received")} '
                                 f"<b>{fancy('Payment Received')} · ₹{credited_amount}</b>\n\n"
                                 f'<tg-emoji emoji-id="6239892722883236473">➡️</tg-emoji> '
-                                f"<b>{fancy('Free Bot-use Time Added')}:</b> +{format_time_duration_minutes(time_minutes)}\n"
-                                f'<tg-emoji emoji-id="5039534051816375152">🗓</tg-emoji> '
-                                f"<b>{fancy('Access Valid Until')}:</b> {expiry_display}\n"
+                                f"<b>{fancy('Access Time Ready')}:</b> +{format_time_duration_minutes(time_minutes)}\n"
+                                f"<b>{fancy('Tap Start Access when you are ready; the timer starts then.')}</b>\n"
                                 f'{payment_premium_emoji("transaction")} '
                                 f"<b>{fancy('Transaction ID')}:</b> <code>{html.escape(transaction_id)}</code>"
                             )
+                            success_rows.append([InlineKeyboardButton(
+                                btn_fancy(title_case("Start Access")),
+                                callback_data=f"paid_access_start_{request_id}",
+                            )])
                         else:
                             success_text = (
                                 f'{payment_premium_emoji("payment_received")} '
@@ -15061,15 +15057,14 @@ async def handle_incoming_text_or_file(
                                 f'{payment_premium_emoji("transaction")} '
                                 f"<b>{fancy('Transaction ID')}:</b> <code>{html.escape(transaction_id)}</code>"
                             )
+                        success_rows.append([InlineKeyboardButton(
+                            deposit_button_label(title_case("Get Invoice")),
+                            callback_data=f"generate_invoice_{request_id}",
+                        )])
                         await status_message.edit_text(
                             success_text,
                             parse_mode="HTML",
-                            reply_markup=InlineKeyboardMarkup([[
-                                InlineKeyboardButton(
-                                    deposit_button_label(title_case("Get Invoice")),
-                                    callback_data=f"generate_invoice_{request_id}",
-                                )
-                            ]]),
+                            reply_markup=InlineKeyboardMarkup(success_rows),
                         )
                     except Exception:
                         pass

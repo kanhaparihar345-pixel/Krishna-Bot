@@ -4347,11 +4347,14 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
     # Keep this exception narrow: require both a WhatsApp mention and an OTP
     # label, then return only a nearby 4–8 digit code (grouped or contiguous).
     whatsapp_match = re.search(r"\bwhats\s*app\b", text, re.IGNORECASE)
-    code_label = re.search(
-        r"\b(?:code|otp|verification|verify|passcode)\b", text,
-        re.IGNORECASE,
-    )
-    if whatsapp_match and code_label:
+    if whatsapp_match:
+        labels_after_whatsapp = [
+            whatsapp_match.end() + match.start()
+            for match in re.finditer(
+                r"\b(?:code|otp|verification|verify|passcode)\b",
+                text[whatsapp_match.end():], re.IGNORECASE,
+            )
+        ]
         grouped_codes = list(re.finditer(
             r"(?<!\d)(\d{3})[-\s](\d{3})(?!\d)", text))
         contiguous_codes = list(re.finditer(r"(?<!\d)(\d{4,8})(?!\d)", text))
@@ -4363,12 +4366,16 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
                 (match.start(), match.end(), match.group(1))
                 for match in contiguous_codes
             ],
-            key=lambda candidate: abs(candidate[0] - code_label.start()),
+            key=lambda candidate: min(
+                (abs(candidate[0] - label) for label in labels_after_whatsapp),
+                default=float("inf"),
+            ),
         )
         for start, end, code in candidates:
             if (4 <= len(code) <= 8
-                    and abs(start - whatsapp_match.start()) <= 120
-                    and abs(start - code_label.start()) <= 80):
+                    and abs(start - whatsapp_match.start()) <= 220
+                    and any(abs(start - label) <= 80
+                            for label in labels_after_whatsapp)):
                 return code
 
     labeled_pattern = re.compile(

@@ -46,6 +46,19 @@ def load_isolated(names, namespace=None, assignment_names=()):
 
 
 class ScanHotPathTests(unittest.TestCase):
+    def test_whatsapp_business_hyphenated_otp_extracts_after_local_code_label(self):
+        namespace = load_isolated(
+            ("extract_otp_from_message", "is_valid_otp_span"),
+            {"Any": Any, "Optional": Optional, "re": re},
+            ("OTP_TOKEN_PATTERN", "OTP_LABEL_PATTERN"),
+        )
+        body = (
+            "<#> Your WhatsApp Business account is being registered on a new device\n\n"
+            "Do not share this code with anyone\n"
+            "Your WhatsApp Business code: 766-396\nrJbA/XP1K+V"
+        )
+        self.assertEqual(namespace["extract_otp_from_message"](body), "766396")
+
     def test_sim_replacement_feature_is_removed_from_bot_runtime(self):
         for marker in (
             "is_sim_replacement_request_message",

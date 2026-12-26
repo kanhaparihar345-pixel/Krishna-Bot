@@ -19657,8 +19657,16 @@ def _ledger_entry_matches(entry: Any, request_id: str, user_id: int,
             return False
         if topup_type == "time":
             stored_minutes = get_deposit_time_minutes(entry)
-            if (stored_minutes != int(time_minutes)
-                    or float(entry.get("new_access_until", 0)) <= 0):
+            if stored_minutes != int(time_minutes):
+                return False
+            expiry = float(entry.get("new_access_until", 0) or 0)
+            pending_minutes = int(entry.get("pending_access_minutes", 0) or 0)
+            started_at = entry.get("access_started_at")
+            pending_activation = (
+                pending_minutes == int(time_minutes) and not started_at)
+            activated = pending_minutes == 0 and started_at and expiry > 0
+            legacy_active = "pending_access_minutes" not in entry and expiry > 0
+            if not (pending_activation or activated or legacy_active):
                 return False
         return (
             entry.get("request_id") == request_id
@@ -19847,14 +19855,19 @@ async def _notify_owner_payment_credit_state(
         logger.warning("Owner payment %s marker was not saved for %s", state, request_id)
 
 
-async def reconcile_paid_deposits_from_ledger() -> None:
+async def reconcile_paid_deposits_from_ledger(bot: Any = None) -> None:
     """Recover a paid deposit marker when the balance+ledger write already committed."""
     ledger = referral_data.get("payment_ledger", {})
     if not isinstance(ledger, dict):
         return
     changed = False
+    notice_ids = []
     for request_id, info in deposit_requests.items():
-        if not isinstance(info, dict) or info.get("status") == "paid":
+        if not isinstance(info, dict):
+            continue
+        if info.get("status") == "paid":
+            if info.get("credit_recovery_notice_pending"):
+                notice_ids.append(request_id)
             continue
         try:
             user_id = int(info.get("user_id", 0))
@@ -19901,11 +19914,54 @@ async def reconcile_paid_deposits_from_ledger() -> None:
                 "time_minutes": time_minutes,
                 "time_hours": time_minutes / 60,
                 "new_access_until": entry.get("new_access_until"),
+                "credit_recovery_notice_pending": True,
             })
             changed = True
+            notice_ids.append(request_id)
             break
     if changed and not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
         logger.error("Deposit ledger reconciliation completed in memory; status save will retry later")
+    if bot is None:
+        return
+    for request_id in notice_ids:
+        info = deposit_requests.get(request_id)
+        if not isinstance(info, dict) or not info.get("credit_recovery_notice_pending"):
+            continue
+        try:
+            amount = int(info.get("amount", 0) or 0)
+            if str(info.get("topup_type", "points")).casefold() == "time":
+                minutes = get_deposit_time_minutes(info)
+                text = (
+                    f"✅ <b>Payment recovered · ₹{amount}</b>\n\n"
+                    f"Access time ready: +{format_time_duration_minutes(minutes)}\n"
+                    "Timer starts when you tap Start Access."
+                )
+                rows = [[InlineKeyboardButton(
+                    btn_fancy(title_case("Start Access")),
+                    callback_data=f"paid_access_start_{request_id}",
+                )]]
+            else:
+                text = (
+                    f"✅ <b>Payment recovered · ₹{amount}</b>\n\n"
+                    f"Your points balance is now {int(info.get('new_balance', 0) or 0)}."
+                )
+                rows = []
+            rows.append([InlineKeyboardButton(
+                deposit_button_label(title_case("Get Invoice")),
+                callback_data=f"generate_invoice_{request_id}",
+            )])
+            await bot.send_message(
+                chat_id=int(info["user_id"]), text=text, parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            info["credit_recovery_notice_pending"] = False
+            info["credit_recovery_notice_sent"] = True
+            changed = True
+        except Exception as exc:
+            logger.warning("Recovered payment notice failed for %s (%s)",
+                           request_id, type(exc).__name__)
+    if changed and not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
+        logger.error("Reconciled payment state/notice markers could not be persisted")
 
 
 async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
@@ -20090,77 +20146,66 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "pending_access_minutes": time_minutes if topup_type == "time" else 0,
                 "access_started_at": None,
             }
-            try:
-                result = await col_users.update_one(
-                    {"_id": "referral_data", f"data.payment_ledger.{ledger_key}": {"$exists": False}},
-                    [{"$set": {
-                        f"data.users.{user_str}.balance": new_balance_expr,
-                        f"data.users.{user_str}.referral_access_until": new_access_expr,
-                        f"data.payment_ledger.{ledger_key}": ledger_entry,
-                    }}],
-                )
-                write_confirmed = (
-                    getattr(result, "acknowledged", True) is not False
-                    and getattr(result, "matched_count", 0) > 0
-                )
-            except Exception as exc:
-                write_confirmed = False
-                logger.warning("Balance/time+ledger write returned %s for request %s; checking commit state",
-                               type(exc).__name__, request_id)
-
-            if not write_confirmed:
+            # The ledger-key predicate makes retries idempotent: after the first
+            # successful commit, subsequent updates cannot credit the wallet again.
+            # Retry both write and readback because provider payment is already
+            # verified and a transient Mongo/network response must not strand it.
+            latest_data = {}
+            existing_entry = None
+            for credit_attempt in range(3):
                 try:
-                    latest_doc = await col_users.find_one(
-                        {"_id": "referral_data"},
-                        {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+                    result = await col_users.update_one(
+                        {"_id": "referral_data",
+                         f"data.payment_ledger.{ledger_key}": {"$exists": False}},
+                        [{"$set": {
+                            f"data.users.{user_str}.balance": new_balance_expr,
+                            f"data.users.{user_str}.referral_access_until": new_access_expr,
+                            f"data.payment_ledger.{ledger_key}": ledger_entry,
+                        }}],
                     )
-                    latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-                    existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
-                except Exception:
-                    existing_entry = None
-                    latest_data = {}
-                if not _ledger_entry_matches(
-                        existing_entry, request_id, target_uid, amount, transaction_id,
-                        topup_type, time_minutes, provider_account):
-                    logger.error("Balance/time+ledger commit not confirmed for request %s", request_id)
-                    return False
-                stored_data = latest_data
-                new_balance = int(existing_entry["new_balance"])
-                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
-                credit_paid_at = (
-                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
-                )
-                provider_payment_at = (
-                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
-                    or provider_payment_at
-                )
-            else:
-                try:
-                    latest_doc = await col_users.find_one(
-                        {"_id": "referral_data"},
-                        {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
-                    )
-                    latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
-                    existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
+                    if (getattr(result, "acknowledged", True) is False
+                            or getattr(result, "matched_count", 0) <= 0):
+                        logger.info(
+                            "Payment credit attempt %s did not match for %s; verifying ledger",
+                            credit_attempt + 1, request_id)
                 except Exception as exc:
-                    logger.error("Credit committed but reward readback failed for %s (%s)",
-                                 request_id, type(exc).__name__)
-                    return False
-                if not _ledger_entry_matches(
-                        existing_entry, request_id, target_uid, amount, transaction_id,
-                        topup_type, time_minutes, provider_account):
-                    logger.error("Atomic payment+reward write not visible for request %s", request_id)
-                    return False
-                stored_data = latest_data
-                new_balance = int(existing_entry["new_balance"])
-                new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
-                credit_paid_at = (
-                    _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
-                )
-                provider_payment_at = (
-                    _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
-                    or provider_payment_at
-                )
+                    logger.warning(
+                        "Payment credit attempt %s returned %s for %s",
+                        credit_attempt + 1, type(exc).__name__, request_id)
+                try:
+                    latest_doc = await col_users.find_one(
+                        {"_id": "referral_data"},
+                        {"data.payment_ledger": 1, f"data.users.{user_str}": 1},
+                    )
+                    latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
+                    existing_entry = latest_data.get("payment_ledger", {}).get(ledger_key)
+                    if _ledger_entry_matches(
+                            existing_entry, request_id, target_uid, amount, transaction_id,
+                            topup_type, time_minutes, provider_account):
+                        break
+                except Exception as exc:
+                    logger.warning(
+                        "Payment credit readback attempt %s returned %s for %s",
+                        credit_attempt + 1, type(exc).__name__, request_id)
+                if credit_attempt < 2:
+                    await asyncio.sleep(0.15 * (credit_attempt + 1))
+
+            if not _ledger_entry_matches(
+                    existing_entry, request_id, target_uid, amount, transaction_id,
+                    topup_type, time_minutes, provider_account):
+                logger.error("Balance/time+ledger commit not confirmed after retries for request %s",
+                             request_id)
+                return False
+            stored_data = latest_data
+            new_balance = int(existing_entry["new_balance"])
+            new_access_until = float(existing_entry.get("new_access_until", 0) or 0)
+            credit_paid_at = (
+                _payment_timestamp_seconds(existing_entry.get("paid_at")) or credit_paid_at
+            )
+            provider_payment_at = (
+                _payment_timestamp_seconds(existing_entry.get("leaderboard_at"))
+                or provider_payment_at
+            )
 
         # This one-document write is the authoritative, idempotent balance commit.
         # The DB reads above use a projection; never replace the full in-memory
@@ -26232,7 +26277,7 @@ async def startup_maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     results = await asyncio.gather(
         ensure_performance_indexes(),
-        reconcile_paid_deposits_from_ledger(),
+        reconcile_paid_deposits_from_ledger(context.bot),
         reconcile_referral_counts(),
         normalize_negative_user_balances(),
         register_commands(),

@@ -4,7 +4,7 @@ import ast
 import time
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -189,6 +189,42 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertIn('f"{entry_path}.pending_access_minutes": {"$gt": 0}', SOURCE)
         # Time is not added to the active expiry by the payment-success write.
         self.assertIn('new_access_expr = {"$ifNull": [access_path, 0]}', source)
+
+    def test_time_payment_ledger_accepts_pending_activation_without_expiry(self):
+        ns = load_functions(
+            ("_ledger_entry_matches",),
+            {"Any": Any, "Optional": Optional,
+             "get_deposit_time_minutes": lambda entry: int(entry.get("time_minutes", 0)),
+             "_normalize_autopay_account": lambda value: int(value or 1)},
+        )
+        matches = ns["_ledger_entry_matches"]
+        base = {
+            "request_id": "REQ-1", "user_id": 9, "amount": 100,
+            "transaction_id": "TX-1", "provider_account": 1,
+            "topup_type": "time", "time_minutes": 120, "time_hours": 2,
+            "new_balance": 0,
+        }
+        pending = dict(base, new_access_until=0,
+                       pending_access_minutes=120, access_started_at=None)
+        activated = dict(base, new_access_until=1_800_000_000,
+                         pending_access_minutes=0, access_started_at=1_700_000_000)
+        legacy = dict(base, new_access_until=1_800_000_000)
+        for entry in (pending, activated, legacy):
+            with self.subTest(entry=entry):
+                self.assertTrue(matches(entry, "REQ-1", 9, 100, "TX-1", "time", 120, 1))
+        self.assertFalse(matches(dict(pending, pending_access_minutes=60),
+                                 "REQ-1", 9, 100, "TX-1", "time", 120, 1))
+
+    def test_startup_reconciliation_notifies_recovered_time_payment(self):
+        reconciler = next(node for node in TREE.body
+                          if isinstance(node, ast.AsyncFunctionDef)
+                          and node.name == "reconcile_paid_deposits_from_ledger")
+        source = ast.get_source_segment(SOURCE, reconciler)
+        self.assertIn('"credit_recovery_notice_pending": True', source)
+        self.assertIn('info.get("credit_recovery_notice_pending")', source)
+        self.assertIn('callback_data=f"paid_access_start_{request_id}"', source)
+        self.assertIn('callback_data=f"generate_invoice_{request_id}"', source)
+        self.assertIn('reconcile_paid_deposits_from_ledger(context.bot)', SOURCE)
 
     def test_manual_utr_time_success_has_start_access_button(self):
         marker = 'f"<b>{fancy(\'Free Bot-use Time Added\')}:'

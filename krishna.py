@@ -4419,6 +4419,18 @@ def message_has_otp_code(message: Any) -> bool:
     return extract_otp_from_message(message) is not None
 
 
+def extract_reward_code_from_message(message: Any) -> Optional[str]:
+    """Extract a voucher only from the explicit Get Number reward SMS format."""
+    text = str(message or "")
+    match = re.search(
+        r"Success!\s+Your\s+Reward\s+Code\b\s*(?:is\s+)?[:\-]?\s*"
+        r"([A-Z0-9]{8,24})(?![A-Z0-9])",
+        text,
+        re.IGNORECASE,
+    )
+    return match.group(1).upper() if match else None
+
+
 _EXPLICIT_TIMESTAMP_YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
 
 
@@ -4905,6 +4917,10 @@ def mask_otp_in_text(text: str, otp: Any) -> str:
         return text
     source = str(text)
     masked = mask_otp_value(value)
+    if value.isalnum() and any(char.isalpha() for char in value):
+        token_pattern = (r"(?<![A-Za-z0-9])" + re.escape(value)
+                         + r"(?![A-Za-z0-9])")
+        return re.sub(token_pattern, masked, source, flags=re.IGNORECASE)
     # OTP extractors commonly normalize ``542-938`` to ``542938``. Mask
     # separators too, otherwise the original SMS body can leak the code.
     digits = re.sub(r"\D", "", value)
@@ -17176,11 +17192,21 @@ async def background_sms_checker(
                         # Active sessions deliver every newly detected OTP;
                         # phone-number blocks are rechecked before delivery.
                         extracted_otp = None
+                        reward_code = extract_reward_code_from_message(text_body)
+                        is_reward_code = bool(reward_code)
                         service_name = "General"
                         matched = False
                         keyword_match_without_otp = False
 
-                        if custom_app_name:
+                        if reward_code:
+                            # Reward messages are a narrow, explicit exception
+                            # to custom-app rules and use the same premium
+                            # reveal/notification flow as OTPs.
+                            extracted_otp = reward_code
+                            matched = True
+                            if custom_app_name:
+                                service_name = custom_app_name
+                        elif custom_app_name:
                             app_info = custom_apps_data.get(custom_app_name)
                             if isinstance(app_info, dict):
                                 app_entries = app_info.get("rules", [])
@@ -17360,6 +17386,8 @@ async def background_sms_checker(
                         safe_body = html.escape(
                             clean_sms_notification_body(text_body), quote=False)
                         safe_service_name = html.escape(str(service_name), quote=False)
+                        code_label = "Reward Code" if is_reward_code else "Verification Code"
+                        group_code_label = "Reward Code:" if is_reward_code else "OTP:"
                         balance_line = (
                             f"<b>{fancy('Points:')}</b> "
                             f"<code>{fancy('Deducted after Unmask OTP')}</code>\n"
@@ -17405,7 +17433,7 @@ async def background_sms_checker(
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
                             f"<b>𝐃ᴀᴛᴇ &amp; 𝐓ɪᴍᴇ:</b> <code>{safe_time}</code>\n\n"
                             '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
-                            f"<b>𝐕ᴇʀɪғɪᴄᴀᴛɪᴏɴ 𝐂ᴏᴅᴇ:</b> <code>{masked_otp}</code>\n\n"
+                            f"<b>{fancy(code_label)}:</b> <code>{masked_otp}</code>\n\n"
                             '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
                             '<b>𝐌ᴇssᴀɢᴇ:</b>\n'
                             f"<code>{masked_otp_body}</code>\n\n"
@@ -17438,7 +17466,7 @@ async def background_sms_checker(
                             f"<tg-emoji emoji-id=\"5440621591387980068\">🔜</tg-emoji> "
                             f"<code>{safe_time}</code>\n\n"
                             f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> "
-                            f"<b>{fancy('OTP:')}</b> <code>{masked_otp}</code>\n\n"
+                            f"<b>{fancy(group_code_label)}</b> <code>{masked_otp}</code>\n\n"
                             f"<tg-emoji emoji-id=\"5040036030414062506\">😀</tg-emoji> "
                             f"<code>{masked_otp_body}</code>"
                         )

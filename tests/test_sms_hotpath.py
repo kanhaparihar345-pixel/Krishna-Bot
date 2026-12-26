@@ -82,6 +82,24 @@ class ScanHotPathTests(unittest.TestCase):
         self.assertEqual(namespace["extract_otp_from_message"](whatsapp_body), "27372772")
         self.assertEqual(namespace["extract_otp_from_message"](other_service_body), "27372772")
 
+    def test_explicit_reward_code_is_extracted_and_masked_as_a_voucher(self):
+        namespace = load_isolated(
+            ("extract_reward_code_from_message", "mask_otp_in_text", "mask_otp_value"),
+            {"Any": Any, "Optional": Optional, "re": re},
+        )
+        body = (
+            "Success! Your Reward Code is JMT6DRFJ4NH8. Please visit "
+            "https://www.golddropwins.com/ to redeem your reward. Team BigCity"
+        )
+        code = namespace["extract_reward_code_from_message"](body)
+        self.assertEqual(code, "JMT6DRFJ4NH8")
+        self.assertEqual(
+            namespace["mask_otp_in_text"](body.lower(), code),
+            body.lower().replace("jmt6drfj4nh8", "•" * len(code)),
+        )
+        self.assertIsNone(namespace["extract_reward_code_from_message"](
+            "Your tracking code is TRACKING12345"))
+
     def test_sim_replacement_feature_is_removed_from_bot_runtime(self):
         for marker in (
             "is_sim_replacement_request_message",

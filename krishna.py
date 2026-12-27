@@ -9136,8 +9136,6 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
 
     keyboard.append([InlineKeyboardButton(
         btn_fancy(title_case("Request App ➕")), callback_data="request_app_prompt")])
-    keyboard.append([InlineKeyboardButton(
-        btn_fancy(title_case("Main Menu")), callback_data="main_menu")])
     nav_row = []
     if page_idx > 0:
         nav_row.append(InlineKeyboardButton(
@@ -9147,6 +9145,8 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
             btn_fancy(title_case("Next")), callback_data=f"apps_otp_page_{page_idx + 1}"))
     if nav_row:
         keyboard.append(nav_row)
+    keyboard.append([InlineKeyboardButton(
+        btn_fancy(title_case("Main Menu")), callback_data="main_menu")])
 
     await safe_edit_message_html(
         query, menu_text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")

@@ -173,6 +173,39 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
                     source,
                 )
 
+    def test_autopay_upi_five_uses_its_own_key_and_admin_setting(self):
+        ns = load_functions(
+            ("_normalize_autopay_account", "_autopay_api_key_env",
+             "get_autopay_upi_id", "autopay_account_available",
+             "build_autopay_account_keyboard"),
+            {"Any": Any,
+             "os": __import__("types").SimpleNamespace(
+                 getenv=lambda key, default="":
+                 "configured-key" if key == "NOBELOTS_API_KEY_5" else default),
+             "upi_settings": {"autopay_upi_5": "fifth@upi"},
+             "InlineKeyboardMarkup": lambda rows: rows,
+             "InlineKeyboardButton": lambda text, callback_data: {
+                 "text": text, "callback_data": callback_data},
+             "deposit_button_label": lambda text: text},
+        )
+        self.assertEqual(ns["_normalize_autopay_account"](5), 5)
+        self.assertEqual(ns["_autopay_api_key_env"](5), "NOBELOTS_API_KEY_5")
+        self.assertEqual(ns["get_autopay_upi_id"](5), "fifth@upi")
+        self.assertTrue(ns["autopay_account_available"](5))
+        with self.assertRaises(ValueError):
+            ns["_normalize_autopay_account"](6)
+
+        admin_panel = next(node for node in TREE.body
+                           if isinstance(node, ast.AsyncFunctionDef)
+                           and node.name == "render_admin_panel_ui")
+        admin_source = ast.get_source_segment(SOURCE, admin_panel)
+        self.assertIn('callback_data="admin_set_autopay_upi_5"', admin_source)
+        self.assertIn('os.getenv(\'NOBELOTS_API_KEY_5\'', admin_source)
+        self.assertIn('"waiting_set_autopay_upi_5": 5', SOURCE)
+        keyboard = ns["build_autopay_account_keyboard"]("points")
+        self.assertEqual(keyboard[0][0]["callback_data"], "autopay_select_5")
+        self.assertEqual(keyboard[0][0]["text"], "UPI 5")
+
     def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
         grant = next(node for node in TREE.body
                      if isinstance(node, ast.AsyncFunctionDef)

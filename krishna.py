@@ -2427,7 +2427,7 @@ def _normalize_autopay_account(account: Any) -> int:
         account_id = int(account)
     except (TypeError, ValueError):
         raise ValueError("invalid AutoPay account")
-    if account_id not in {1, 2, 3, 4}:
+    if account_id not in {1, 2, 3, 4, 5}:
         raise ValueError("invalid AutoPay account")
     return account_id
 
@@ -2439,6 +2439,7 @@ def _autopay_api_key_env(account: Any) -> str:
         2: "NOBELOTS_API_KEY_2",
         3: "NOBELOTS_API_KEY_3",
         4: "NOBELOTS_API_KEY_4",
+        5: "NOBELOTS_API_KEY_5",
     }[account_id]
 
 
@@ -2589,7 +2590,7 @@ def build_autopay_account_keyboard(
     flow: str = "points", amount: int = 0, time_minutes: int = 0,
 ) -> InlineKeyboardMarkup:
     rows = []
-    for account_id in (1, 2, 3, 4):
+    for account_id in (1, 2, 3, 4, 5):
         if not autopay_account_available(account_id):
             continue
         button_text = deposit_button_label(f"UPI {account_id}")
@@ -2752,6 +2753,7 @@ async def load_all_from_mongodb():
     upi_settings.setdefault("autopay_upi_2", "")
     upi_settings.setdefault("autopay_upi_3", "")
     upi_settings.setdefault("autopay_upi_4", "")
+    upi_settings.setdefault("autopay_upi_5", "")
     saved_rewards = bot_settings.get("leaderboard_rewards")
     if not isinstance(saved_rewards, dict):
         saved_rewards = {}
@@ -9654,6 +9656,8 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_3', '').strip() else 'key missing'}</code>)\n"
         f"💳 <b>{fancy('AutoPay UPI 4:')}</b> <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code> "
         f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_4', '').strip() else 'key missing'}</code>)\n"
+        f"💳 <b>{fancy('AutoPay UPI 5:')}</b> <code>{html.escape(get_autopay_upi_id(5) or 'Not set')}</code> "
+        f"(<code>{'key ready' if os.getenv('NOBELOTS_API_KEY_5', '').strip() else 'key missing'}</code>)\n"
         f"🧾 <b>{fancy('Manual UPI 1:')}</b> <code>{html.escape(get_manual_upi_id(1) or 'Not set')}</code>\n"
         f"🧾 <b>{fancy('Manual UPI 2:')}</b> <code>{html.escape(get_manual_upi_id(2) or 'Not set')}</code>\n"
         f"🧾 <b>{fancy('Manual UPI 3:')}</b> <code>{html.escape(get_manual_upi_id(3) or 'Not set')}</code>\n"
@@ -9688,6 +9692,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 2")), callback_data="admin_set_autopay_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 3")), callback_data="admin_set_autopay_upi_3")],
         [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 4")), callback_data="admin_set_autopay_upi_4")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set AutoPay UPI 5")), callback_data="admin_set_autopay_upi_5")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 1")), callback_data="admin_set_manual_upi_1")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 2")), callback_data="admin_set_manual_upi_2")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Manual UPI 3")), callback_data="admin_set_manual_upi_3")],
@@ -15192,12 +15197,14 @@ async def handle_incoming_text_or_file(
         elif state in {
             "waiting_set_upi_id", "waiting_set_autopay_upi_2",
             "waiting_set_autopay_upi_3", "waiting_set_autopay_upi_4",
+            "waiting_set_autopay_upi_5",
         } and update.message.text:
             account_id = {
                 "waiting_set_upi_id": 1,
                 "waiting_set_autopay_upi_2": 2,
                 "waiting_set_autopay_upi_3": 3,
                 "waiting_set_autopay_upi_4": 4,
+                "waiting_set_autopay_upi_5": 5,
             }[state]
             new_upi = update.message.text.strip()
             if not re.fullmatch(r"[A-Za-z0-9.\-_]{2,256}@[A-Za-z0-9.\-_]{2,64}", new_upi):
@@ -19117,14 +19124,14 @@ def _payment_analytics_snapshot(now: Optional[datetime] = None) -> Dict[str, Any
     today_count = 0
     today_manual_amount = 0
     today_manual_count = 0
-    today_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-    today_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+    today_autopay_amounts = {account: 0 for account in range(1, 6)}
+    today_autopay_counts = {account: 0 for account in range(1, 6)}
     lifetime_amount = 0
     successful_count = 0
     lifetime_manual_amount = 0
     lifetime_manual_count = 0
-    lifetime_autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-    lifetime_autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+    lifetime_autopay_amounts = {account: 0 for account in range(1, 6)}
+    lifetime_autopay_counts = {account: 0 for account in range(1, 6)}
     verification_failures = 0
     failed_sessions = 0
     expired_sessions = 0
@@ -19297,8 +19304,8 @@ def _payment_analytics_message(
         manual_count = len(manual_rows)
         autopay_amount = sum(int(row.get("amount", 0) or 0) for row in autopay_rows)
         autopay_count = len(autopay_rows)
-        autopay_amounts = {1: 0, 2: 0, 3: 0, 4: 0}
-        autopay_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+        autopay_amounts = {account: 0 for account in range(1, 6)}
+        autopay_counts = {account: 0 for account in range(1, 6)}
         for row in autopay_rows:
             try:
                 account_id = _normalize_autopay_account(
@@ -19327,6 +19334,8 @@ def _payment_analytics_message(
         f"{autopay_counts.get(3, 0)} payments</code>\n"
         f"　└ {fancy('UPI 4')}: <code>₹{autopay_amounts.get(4, 0):,} · "
         f"{autopay_counts.get(4, 0)} payments</code>\n"
+        f"　└ {fancy('UPI 5')}: <code>₹{autopay_amounts.get(5, 0):,} · "
+        f"{autopay_counts.get(5, 0)} payments</code>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f'{payment_premium_emoji("metric")} {fancy("Total Earnings")}: <b>₹{total_amount:,} · '
         f'{total_count} {fancy("Successful Transactions")}</b>\n\n'
@@ -19344,6 +19353,8 @@ def _payment_analytics_message(
         f"{stats['lifetime_autopay_counts'].get(3, 0)} payments</code>\n"
         f"　└ {fancy('UPI 4')}: <code>₹{stats['lifetime_autopay_amounts'].get(4, 0):,} · "
         f"{stats['lifetime_autopay_counts'].get(4, 0)} payments</code>\n"
+        f"　└ {fancy('UPI 5')}: <code>₹{stats['lifetime_autopay_amounts'].get(5, 0):,} · "
+        f"{stats['lifetime_autopay_counts'].get(5, 0)} payments</code>\n"
         f'{payment_premium_emoji("metric")} {fancy("Verification Failures")}: <b>{stats["verification_failures"]}</b>\n'
         f'{payment_premium_emoji("metric")} {fancy("Failed / Expired Sessions")}: <b>{stats["failed_sessions"]}</b>\n'
         f"🚫 {fancy('Cancelled')}: <b>{stats['cancelled_sessions']}</b>\n"
@@ -23181,7 +23192,7 @@ async def button_handler(
         if not is_fast_deposit_enabled():
             await safe_query_answer(query, "Fast Deposit abhi OFF hai.", show_alert=True)
             return
-        if not any(autopay_account_available(account) for account in (1, 2, 3, 4)):
+        if not any(autopay_account_available(account) for account in (1, 2, 3, 4, 5)):
             await safe_edit_message_html(
                 query,
                 fancy("AutoPay UPI/API accounts configure nahi hain. Admin se dono account settings check karwayein."),
@@ -23348,6 +23359,23 @@ async def button_handler(
             "💳 <b>Set AutoPay UPI 4</b>\n\n"
             f"Current: <code>{html.escape(get_autopay_upi_id(4) or 'Not set')}</code>\n"
             "This account uses server environment variable <code>NOBELOTS_API_KEY_4</code>.\n"
+            "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
+        )
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
+            [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]
+        ])
+        await safe_edit_message_html(query, upi_ui_text, markup, parse_mode="HTML")
+        return
+
+    elif data == "admin_set_autopay_upi_5":
+        if not is_admin(user_id):
+            return
+        user_search_state[user_id] = "waiting_set_autopay_upi_5"
+        upi_ui_text = (
+            "💳 <b>Set AutoPay UPI 5</b>\n\n"
+            f"Current: <code>{html.escape(get_autopay_upi_id(5) or 'Not set')}</code>\n"
+            "This account uses server environment variable <code>NOBELOTS_API_KEY_5</code>.\n"
             "Type the UPI ID registered to this provider account. The provider-generated QR is routed by its API key."
         )
         markup = InlineKeyboardMarkup([

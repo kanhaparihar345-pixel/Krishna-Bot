@@ -1,0 +1,24 @@
+[Unit]
+Description=Krishna Bot Razorpay Deposit Webhook
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=administrator
+Group=administrator
+WorkingDirectory=/home/administrator/Krishna-Bot
+EnvironmentFile=/etc/krishna-bot/razorpay.env
+Environment=DEPOSIT_SERVER_HOST=0.0.0.0
+Environment=DEPOSIT_SERVER_PORT=8090
+ExecStart=/usr/bin/python3 -u deposit_server.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

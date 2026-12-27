@@ -182,6 +182,7 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
              "os": __import__("types").SimpleNamespace(
                  getenv=lambda key, default="":
                  "configured-key" if key == "NOBELOTS_API_KEY_5" else default),
+             "razorpay_is_configured": lambda: False,
              "upi_settings": {"autopay_upi_5": "fifth@upi"},
              "InlineKeyboardMarkup": lambda rows: rows,
              "InlineKeyboardButton": lambda text, callback_data: {

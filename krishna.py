@@ -32,6 +32,10 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
+from razorpay_integration import (
+    RazorpayError, close_qr, create_upi_qr, fetch_qr_payments,
+    is_captured_upi_payment, razorpay_is_configured,
+)
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -78,7 +82,7 @@ def InlineKeyboardButton(*args, **kwargs):
     button_label = str(args[0] if args else kwargs.get("text", ""))
     deposit_action = action.startswith((
         "deposit_", "dep_amt_", "manual_amt_", "autodep_", "autopay_select_",
-        "autopay_time_", "manual_utr_", "check_deposit_", "cancel_payment_",
+        "autopay_time_", "razorpay_", "razorpay_amt_", "manual_utr_", "check_deposit_", "cancel_payment_",
         "generate_invoice_",
     ))
     is_main_or_back = (
@@ -2601,8 +2605,31 @@ def build_autopay_account_keyboard(
         rows.append([InlineKeyboardButton(
             button_text, callback_data=callback_data,
         )])
+    if razorpay_is_configured():
+        callback_data = (
+            "razorpay_select" if flow == "points"
+            else f"razorpay_time_{int(amount)}_{int(time_minutes)}"
+        )
+        rows.append([InlineKeyboardButton(
+            deposit_button_label("Razorpay UPI"), callback_data=callback_data,
+        )])
     rows.append([InlineKeyboardButton(
         deposit_button_label("Back"), callback_data=("deposit_points" if flow == "points" else "deposit_time"))])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_razorpay_deposit_amount_keyboard() -> InlineKeyboardMarkup:
+    min_amount = get_minimum_deposit_amount()
+    amounts = [amount for amount in get_deposit_preset_amounts() if amount >= min_amount]
+    rows = [
+        [InlineKeyboardButton(deposit_button_label(f"₹{amount}"), callback_data=f"razorpay_amt_{amount}")
+         for amount in amounts[index:index + 2]]
+        for index in range(0, len(amounts), 2)
+    ]
+    rows.append([InlineKeyboardButton(
+        deposit_button_label("Other Amount"), callback_data="razorpay_amt_other")])
+    rows.append([InlineKeyboardButton(
+        deposit_button_label("Back"), callback_data="deposit_auto")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2636,10 +2663,10 @@ def is_payment_flow_callback(data: str) -> bool:
     }:
         return True
     return data.startswith((
-        "dep_amt_", "manual_amt_", "check_deposit_", "cancel_payment_",
+        "dep_amt_", "manual_amt_", "razorpay_amt_", "razorpay_time_", "check_deposit_", "cancel_payment_",
         "deposit_time_offer_", "deposit_auto_time_", "deposit_manual_time_",
         "manual_utr_", "manual_approve_", "manual_reject_", "generate_invoice_",
-        "paid_access_start_", "autopay_select_", "autopay_time_", "autodep_",
+        "paid_access_start_", "autopay_select_", "autopay_time_", "autodep_", "razorpay_select",
         "manual_upi_",
     ))
 
@@ -15185,8 +15212,11 @@ async def handle_incoming_text_or_file(
                         fancy(f"❌ Amount ₹{minimum:,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech bhejein:"))
                     return
                 context.user_data["deposit_amt"] = amt
-                provider_account = _normalize_autopay_account(
-                    context.user_data.get("autopay_provider_account", 1))
+                provider_account = (
+                    1 if context.user_data.get("deposit_payment_provider") == "razorpay"
+                    else _normalize_autopay_account(
+                        context.user_data.get("autopay_provider_account", 1))
+                )
                 await process_custom_deposit_amount(
                     update, context, amt, manual=False,
                     provider_account=provider_account)
@@ -20040,6 +20070,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 )
             return True
         manual_mode = _analytics_payment_mode(info) == "manual"
+        razorpay_mode = info.get("mode") == "razorpay"
         approved_utr = str(info.get("manual_admin_approval_utr", "")).strip().upper()
         fast_manual_approval = (
             not manual_mode
@@ -20059,11 +20090,18 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             None if manual_mode else
             _normalize_autopay_account(info.get("provider_account", 1))
         )
-        if payment.get("verified") is not True or payment.get("verification_source") not in {"nobelots_api", "manual_admin"}:
+        if payment.get("verified") is not True or payment.get("verification_source") not in {"nobelots_api", "manual_admin", "razorpay_api"}:
             logger.error("Rejected unverified payment completion for request %s", request_id)
             return False
         transaction_id = str(payment.get("transaction_id", ""))
-        if (not manual_mode and not fast_manual_approval
+        if razorpay_mode:
+            if (payment.get("verification_source") != "razorpay_api"
+                    or str(payment.get("razorpay_qr_id", ""))
+                    != str(info.get("provider_qr_id", ""))
+                    or not re.fullmatch(r"pay_[A-Za-z0-9]+", transaction_id)):
+                logger.error("Rejected Razorpay QR/payment binding mismatch for request %s", request_id)
+                return False
+        elif (not manual_mode and not fast_manual_approval
                 and transaction_id != str(info.get("provider_transaction_id", ""))):
             logger.error("Rejected provider transaction mismatch for request %s", request_id)
             return False
@@ -20195,6 +20233,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
                 "amount": amount,
                 "transaction_id": transaction_id,
                 "provider_account": provider_account,
+                "payment_provider": "razorpay" if razorpay_mode else None,
                 "paid_at": credit_paid_at,
                 "leaderboard_at": provider_payment_at,
                 "leaderboard_at_source": "provider" if provider_payment_at is not None else None,
@@ -20281,6 +20320,7 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             "payment_reference": payment_reference,
             "payment_reference_hash": ledger_key,
             "payment_provider": (
+                "razorpay" if razorpay_mode else
                 "manual_admin" if manual_mode or fast_manual_approval else
                 (f"nobelots_api_{provider_account}" if provider_account > 1
                  else "nobelots_api")
@@ -20527,6 +20567,32 @@ async def _deposit_countdown_job_impl(context: ContextTypes.DEFAULT_TYPE) -> Non
                 info["expired_at"] = time.time()
                 await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
         if info and info.get("status") == "expired":
+            if info.get("mode") == "razorpay" and info.get("provider_qr_id"):
+                try:
+                    await close_qr(str(info["provider_qr_id"]))
+                    await db["razorpay_deposits"].update_one(
+                        {"_id": request_id, "status": "pending"},
+                        {"$set": {"status": "expired", "expired_at": time.time()}},
+                    )
+                except Exception as exc:
+                    logger.warning("Razorpay QR expiry close failed (%s)", type(exc).__name__)
+                try:
+                    await context.bot.edit_message_caption(
+                        chat_id=int(info["chat_id"]),
+                        message_id=int(info["message_id"]),
+                        caption=(info.get("caption_template", "").replace("05:00", "EXPIRED")
+                                 + "\n\n<b>QR expired. If you paid before expiry, tap Check Payment to verify.</b>"),
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton(
+                                deposit_button_label("Check Payment"),
+                                callback_data=f"check_deposit_{request_id}"),
+                        ]]),
+                    )
+                except Exception as exc:
+                    logger.warning("Expired Razorpay status button update failed (%s)", type(exc).__name__)
+                remove_job_if_present(context.job)
+                return
             try:
                 await context.bot.delete_message(
                     chat_id=int(info["chat_id"]),
@@ -20551,9 +20617,10 @@ async def _deposit_countdown_job_impl(context: ContextTypes.DEFAULT_TYPE) -> Non
     timer = f"{seconds // 60:02d}:{seconds % 60:02d}"
     template = info.get("caption_template", "")
     manual_mode = info.get("mode") == "manual"
+    check_label = "Check Payment" if info.get("mode") == "razorpay" else "Enter UTR"
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
-            deposit_button_label("Enter UTR"),
+            deposit_button_label(check_label),
             callback_data=(f"manual_utr_{request_id}" if manual_mode
                            else f"check_deposit_{request_id}"),
         )
@@ -20620,6 +20687,10 @@ async def process_custom_deposit_amount(
             completed = await send_manual_deposit_prompt(
                 update, context, amount,
                 manual_account=context.user_data.get("manual_upi_account", 1))
+        elif context.user_data.get("deposit_payment_provider") == "razorpay":
+            completed = await send_razorpay_deposit_qr_prompt(update, context, amount)
+            if completed:
+                context.user_data.pop("deposit_payment_provider", None)
         else:
             completed = await send_deposit_qr_prompt(
                 update, context, amount, provider_account=provider_account)
@@ -20743,6 +20814,137 @@ async def send_manual_deposit_prompt(
         data=request_id, name=f"deposit_countdown_{request_id}",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 30},
+    )
+    return True
+
+async def send_razorpay_deposit_qr_prompt(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int,
+    topup_type: str = "points", time_minutes: int = 0,
+) -> bool:
+    """Create and deliver a fixed-amount Razorpay UPI QR bound to this user."""
+    amount = int(amount)
+    topup_type = "time" if topup_type == "time" else "points"
+    time_minutes = int(time_minutes or 0) if topup_type == "time" else 0
+    minimum = get_minimum_deposit_amount()
+    if amount < minimum or amount > MAX_DEPOSIT_AMOUNT:
+        await update.effective_message.reply_text(
+            fancy(f"❌ Deposit amount ₹{minimum:,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech hona chahiye."))
+        return False
+    if topup_type == "time" and (
+            not 1 <= time_minutes <= MAX_TIME_DURATION_MINUTES
+            or (amount, time_minutes) not in get_time_topup_offers()):
+        await update.effective_message.reply_text(
+            fancy("❌ This fixed Time offer is no longer active. Open Time Top-up and choose a current offer."))
+        return False
+    if context.job_queue is None:
+        await update.effective_message.reply_text(fancy("❌ Payment scheduler unavailable. Please try again later."))
+        return False
+    user_id = int(update.effective_user.id)
+    active_request = active_deposit_request_for_user(user_id)
+    if active_request:
+        await update.effective_message.reply_text(
+            active_deposit_message(active_request[0]), parse_mode="HTML",
+            reply_markup=active_deposit_cancel_keyboard(active_request[0]))
+        return False
+    request_id = uuid.uuid4().hex[:32].upper()
+    created_ms = int(time.time() * 1000)
+    # The provider requires >=15 minutes; the bot closes the QR after 5 minutes,
+    # while close_by is a safe fallback if the bot is unavailable.
+    close_by = int(time.time()) + 20 * 60
+    try:
+        qr = await create_upi_qr(
+            amount_rupees=amount, user_id=user_id, request_id=request_id,
+            topup_type=topup_type, time_minutes=time_minutes, close_by=close_by)
+    except RazorpayError as exc:
+        logger.warning("Razorpay QR creation failed: %s", exc.code)
+        if exc.code in {"NOT_CONFIGURED", "KEY_MODE_MISMATCH"}:
+            message = "❌ Razorpay API keys/mode configure nahi hain."
+        elif exc.code.startswith("HTTP_"):
+            message = "❌ Razorpay QR API reject hui. Dashboard/Support se QR Codes activation confirm karein."
+        else:
+            message = "❌ Razorpay abhi response nahi de raha. Thodi der baad retry karein."
+        await update.effective_message.reply_text(fancy(message))
+        return False
+    except Exception as exc:
+        logger.warning("Razorpay QR creation failed (%s)", type(exc).__name__)
+        await update.effective_message.reply_text(fancy("❌ Razorpay QR abhi create nahi ho saka. Thodi der baad retry karein."))
+        return False
+
+    reward = (f"{format_time_duration_minutes(time_minutes)} access time"
+              if topup_type == "time" else f"{amount} points")
+    caption = (
+        f'{payment_premium_emoji("upi")} <b>𝐑ᴀᴢᴏʀᴘᴀʏ 𝐔𝐏𝐈 𝐃ᴇᴘᴏꜱɪᴛ</b>\n\n'
+        f'{payment_premium_emoji("field")} <b>𝐑ᴇǫᴜᴇsᴛ 𝐈ᴅ:</b> <code>{request_id}</code>\n'
+        f'{payment_premium_emoji("field")} <b>𝐀ᴍᴏᴜɴᴛ:</b> <b>₹{amount} ~ {html.escape(reward)}</b>\n'
+        f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Razorpay UPI\n'
+        f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇғᴛ:</b> <b>05:00</b>\n\n'
+        f'{payment_premium_emoji("scan")} <b>QR scan karke exact ₹{amount} pay karein.</b>\n'
+        f'{payment_premium_emoji("warning")} <b>Razorpay confirmation par wallet automatically credit hoga.</b>')
+    info = {
+        "user_id": user_id, "amount": amount, "status": "pending",
+        "mode": "razorpay", "payment_provider": "razorpay",
+        "created_ms": created_ms,
+        "expires_ms": created_ms + PAYMENT_SESSION_SECONDS * 1000,
+        "message_id": None, "chat_id": int(update.effective_chat.id),
+        "caption_template": caption, "provider_qr_id": qr["qr_id"],
+        "provider_transaction_id": qr["qr_id"], "provider_account": 1,
+        "razorpay_mode": qr["mode"], "razorpay_close_by": qr["close_by"],
+        "topup_type": topup_type, "time_minutes": time_minutes,
+        "time_hours": time_minutes / 60,
+    }
+    durable = {
+        "_id": request_id, "qr_id": qr["qr_id"], "user_id": user_id,
+        "amount": amount, "topup_type": topup_type,
+        "time_minutes": time_minutes, "mode": qr["mode"],
+        "status": "pending", "created_ms": created_ms,
+        "expires_ms": info["expires_ms"], "close_by": qr["close_by"],
+    }
+    try:
+        await db["razorpay_deposits"].insert_one(durable)
+        deposit_requests[request_id] = info
+        if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
+            raise RuntimeError("deposit request persistence failed")
+    except Exception as exc:
+        deposit_requests.pop(request_id, None)
+        try:
+            await db["razorpay_deposits"].delete_one({"_id": request_id})
+            await close_qr(qr["qr_id"])
+        except Exception:
+            pass
+        logger.error("Razorpay request persistence failed (%s)", type(exc).__name__)
+        await update.effective_message.reply_text(fancy("❌ Payment session database mein save nahi hua. QR cancel kar diya gaya hai."))
+        return False
+
+    try:
+        sent = await update.effective_message.reply_photo(
+            photo=qr["image_url"], caption=caption, parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(deposit_button_label("Check Payment"), callback_data=f"check_deposit_{request_id}")],
+                [InlineKeyboardButton(deposit_button_label("Cancel Payment"), callback_data=f"cancel_payment_{request_id}")],
+            ]),
+        )
+    except Exception as exc:
+        info.update({"status": "cancelled", "cancelled_at": time.time()})
+        await _persist_deposit_request_patch(request_id, info)
+        try:
+            await db["razorpay_deposits"].update_one(
+                {"_id": request_id}, {"$set": {"status": "cancelled"}})
+            await close_qr(qr["qr_id"])
+        except Exception:
+            pass
+        logger.warning("Razorpay QR delivery failed (%s)", type(exc).__name__)
+        await update.effective_message.reply_text(fancy("❌ QR Telegram par deliver nahi hua; QR close karne ki request bhej di gayi hai."))
+        return False
+    info["message_id"] = int(sent.message_id)
+    await _persist_deposit_request_patch(request_id, info)
+    await db["razorpay_deposits"].update_one(
+        {"_id": request_id},
+        {"$set": {"message_id": int(sent.message_id), "chat_id": int(update.effective_chat.id)}},
+    )
+    context.job_queue.run_once(
+        deposit_countdown_job, when=1.0, data=request_id,
+        name=f"deposit_countdown_{request_id}",
+        job_kwargs={"max_instances": 1, "coalesce": True, "misfire_grace_time": 20},
     )
     return True
 
@@ -22698,6 +22900,19 @@ async def button_handler(
                 await safe_query_answer(query, fancy("Cancel save nahi hua. Thodi der baad try karein."), show_alert=True)
                 return
 
+        if previous_info.get("mode") == "razorpay" and previous_info.get("provider_qr_id"):
+            try:
+                await close_qr(str(previous_info["provider_qr_id"]))
+            except Exception as exc:
+                logger.warning("Razorpay QR cancel close failed (%s)", type(exc).__name__)
+            try:
+                await db["razorpay_deposits"].update_one(
+                    {"_id": request_id, "status": "pending"},
+                    {"$set": {"status": "cancelled", "cancelled_at": time.time()}},
+                )
+            except Exception as exc:
+                logger.warning("Razorpay cancel status save failed (%s)", type(exc).__name__)
+
         if (user_search_state.get(user_id) == "waiting_deposit_utr"
                 and context.user_data.get("deposit_request_id") == request_id):
             user_search_state[user_id] = None
@@ -22975,6 +23190,50 @@ async def button_handler(
             if query.message:
                 await query.message.reply_text(fancy("✅ Payment already verified hai."))
             return
+        if info.get("mode") == "razorpay":
+            if info.get("status") not in {"pending", "expired", "cancelled"}:
+                if query.message:
+                    await query.message.reply_text(fancy("⌛ Payment session expire ho chuka hai."))
+                return
+            try:
+                provider_payments = await fetch_qr_payments(
+                    str(info.get("provider_qr_id", "")))
+            except RazorpayError as exc:
+                logger.warning("Razorpay status check failed: %s", exc.code)
+                if query.message:
+                    await query.message.reply_text(
+                        fancy("⚠️ Razorpay status abhi verify nahi ho saka. Balance credit nahi hua; thodi der baad dobara Check Payment karein."))
+                return
+            eligible = [payment for payment in provider_payments
+                        if is_captured_upi_payment(payment, int(info["amount"]) * 100)]
+            if len(eligible) != 1:
+                message = (
+                    "⚠️ Multiple captured payments mile. Extra payment credit nahi kiya gaya; Support se contact karein."
+                    if len(eligible) > 1 else
+                    "⌛ Razorpay mein captured UPI payment abhi nahi mila. Payment settle hone ke baad dobara Check Payment karein."
+                )
+                if query.message:
+                    await query.message.reply_text(fancy(message))
+                return
+            verified_payment = eligible[0]
+            payment_id = str(verified_payment["id"])
+            payment_data = {
+                "verified": True,
+                "verification_source": "razorpay_api",
+                "razorpay_qr_id": str(info.get("provider_qr_id", "")),
+                "transaction_id": payment_id,
+                "payment_reference": payment_id,
+                "amount": int(verified_payment["amount"]) / 100,
+                "paid_at": verified_payment.get("created_at"),
+                "leaderboard_at": verified_payment.get("created_at"),
+            }
+            if await _finish_deposit(context, request_id, payment_data):
+                if query.message:
+                    await query.message.reply_text(fancy("✅ Razorpay payment verify ho gaya; wallet update ho chuka hai."))
+            elif query.message:
+                await query.message.reply_text(
+                    fancy("⚠️ Payment captured hai, lekin wallet update verify nahi ho saka. Dobara Check Payment karein ya Support se contact karein."))
+            return
         if info.get("status") != "pending":
             if query.message:
                 await query.message.reply_text(fancy("⌛ Payment session expire ho chuka hai."))
@@ -23135,6 +23394,65 @@ async def button_handler(
             )
         return
 
+    elif data == "razorpay_select":
+        if not is_fast_deposit_enabled() or not razorpay_is_configured():
+            await safe_query_answer(query, "Razorpay deposit abhi available nahi hai.", show_alert=True)
+            return
+        context.user_data["deposit_payment_provider"] = "razorpay"
+        await safe_edit_message_html(
+            query,
+            payment_amount_selection_prompt(),
+            build_razorpay_deposit_amount_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    elif data.startswith("razorpay_time_"):
+        if not is_fast_deposit_enabled() or not razorpay_is_configured():
+            await safe_query_answer(query, "Razorpay deposit abhi available nahi hai.", show_alert=True)
+            return
+        try:
+            _, _, amount_text, minutes_text = data.split("_", 3)
+            offer_amount, offer_minutes = int(amount_text), int(minutes_text)
+            if (offer_amount, offer_minutes) not in get_time_topup_offers():
+                raise ValueError("stale offer")
+        except (ValueError, IndexError):
+            await safe_query_answer(query, "Offer unavailable; refresh Time Top-up.", show_alert=True)
+            return
+        await send_razorpay_deposit_qr_prompt(
+            update, context, offer_amount, topup_type="time",
+            time_minutes=offer_minutes)
+        return
+
+    elif data == "razorpay_amt_other":
+        if not is_fast_deposit_enabled() or not razorpay_is_configured():
+            await safe_query_answer(query, "Razorpay deposit abhi available nahi hai.", show_alert=True)
+            return
+        context.user_data["deposit_payment_provider"] = "razorpay"
+        user_search_state[user_id] = "waiting_deposit_custom_amount"
+        await safe_query_answer(query)
+        await safe_edit_message_html(
+            query,
+            fancy(f"Apni deposit amount ₹{get_minimum_deposit_amount():,} se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech bhejein:"),
+            InlineKeyboardMarkup([[InlineKeyboardButton(
+                deposit_button_label("Back"), callback_data="razorpay_select")]]),
+        )
+        return
+
+    elif data.startswith("razorpay_amt_"):
+        if not is_fast_deposit_enabled() or not razorpay_is_configured():
+            await safe_query_answer(query, "Razorpay deposit abhi available nahi hai.", show_alert=True)
+            return
+        try:
+            amount = int(data.removeprefix("razorpay_amt_"))
+            if amount not in get_deposit_preset_amounts() or amount < get_minimum_deposit_amount():
+                raise ValueError("invalid preset")
+        except (TypeError, ValueError):
+            await safe_query_answer(query, "Amount option invalid hai.", show_alert=True)
+            return
+        await send_razorpay_deposit_qr_prompt(update, context, amount)
+        return
+
     elif data.startswith("autopay_select_"):
         try:
             provider_account = _normalize_autopay_account(data.rsplit("_", 1)[-1])
@@ -23192,7 +23510,8 @@ async def button_handler(
         if not is_fast_deposit_enabled():
             await safe_query_answer(query, "Fast Deposit abhi OFF hai.", show_alert=True)
             return
-        if not any(autopay_account_available(account) for account in (1, 2, 3, 4, 5)):
+        if (not any(autopay_account_available(account) for account in (1, 2, 3, 4, 5))
+                and not razorpay_is_configured()):
             await safe_edit_message_html(
                 query,
                 fancy("AutoPay UPI/API accounts configure nahi hain. Admin se dono account settings check karwayein."),

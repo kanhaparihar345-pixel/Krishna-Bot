@@ -2576,6 +2576,15 @@ def active_deposit_message(request_id: str) -> str:
     )
 
 
+def active_deposit_cancel_keyboard(request_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            deposit_button_label("Cancel QR"),
+            callback_data=f"cancel_payment_{request_id}",
+        )
+    ]])
+
+
 def build_autopay_account_keyboard(
     flow: str = "points", amount: int = 0, time_minutes: int = 0,
 ) -> InlineKeyboardMarkup:
@@ -20668,7 +20677,8 @@ async def send_manual_deposit_prompt(
     active_request = active_deposit_request_for_user(int(update.effective_user.id))
     if active_request:
         await update.effective_message.reply_text(
-            active_deposit_message(active_request[0]), parse_mode="HTML")
+            active_deposit_message(active_request[0]), parse_mode="HTML",
+            reply_markup=active_deposit_cancel_keyboard(active_request[0]))
         return False
     upi_id = get_manual_upi_id(manual_account) or get_manual_upi_id(1) or "merchant@upi"
     request_id = "M" + uuid.uuid4().hex[:11].upper()
@@ -20773,7 +20783,8 @@ async def send_deposit_qr_prompt(
     active_request = active_deposit_request_for_user(int(update.effective_user.id))
     if active_request:
         await update.effective_message.reply_text(
-            active_deposit_message(active_request[0]), parse_mode="HTML")
+            active_deposit_message(active_request[0]), parse_mode="HTML",
+            reply_markup=active_deposit_cancel_keyboard(active_request[0]))
         return False
     try:
         qr_result = await _nobelots_generate_qr(amount, provider_account)
@@ -22684,20 +22695,40 @@ async def button_handler(
             for job in context.job_queue.get_jobs_by_name(
                     f"deposit_countdown_{request_id}"):
                 remove_job_if_present(job)
+        cancelled_text = (
+            f"🚫 <b>{fancy('Payment Cancelled')}</b>\n\n"
+            f"{fancy('Request ID:')} <code>{html.escape(request_id)}</code>\n"
+            f"{fancy('Aapne payment session cancel kar diya hai.')}"
+        )
         try:
             await safe_query_answer(query, fancy("Payment session cancel ho gaya."))
         except Exception:
             pass
-        try:
-            await query.edit_message_caption(
-                caption=(f"🚫 <b>{fancy('Payment Cancelled')}</b>\n\n"
-                         f"{fancy('Request ID:')} <code>{html.escape(request_id)}</code>\n"
-                         f"{fancy('Aapne payment session cancel kar diya hai.')}"),
-                parse_mode="HTML",
-                reply_markup=None,
-            )
-        except Exception as exc:
-            logger.warning("Canceled payment message update failed (%s)", type(exc).__name__)
+        clicked_qr_message = bool(
+            query.message
+            and str(query.message.message_id) == str(previous_info.get("message_id", ""))
+        )
+        if query.message:
+            try:
+                if clicked_qr_message and query.message.caption is not None:
+                    await query.edit_message_caption(
+                        caption=cancelled_text, parse_mode="HTML", reply_markup=None)
+                else:
+                    await query.edit_message_text(
+                        cancelled_text, parse_mode="HTML", reply_markup=None)
+            except Exception as exc:
+                logger.warning("Canceled payment prompt update failed (%s)", type(exc).__name__)
+        if not clicked_qr_message and previous_info.get("chat_id") and previous_info.get("message_id"):
+            try:
+                await context.bot.edit_message_caption(
+                    chat_id=int(previous_info["chat_id"]),
+                    message_id=int(previous_info["message_id"]),
+                    caption=cancelled_text,
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            except Exception as exc:
+                logger.warning("Canceled QR message update failed (%s)", type(exc).__name__)
         return
 
     if data == "referral_access_start":

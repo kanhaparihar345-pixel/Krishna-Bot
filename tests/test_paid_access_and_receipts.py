@@ -149,6 +149,30 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertIn('data.startswith("fast_receipt_upload_")', source)
         self.assertIn('data == "cancel_fast_receipt_submission"', source)
 
+    def test_duplicate_active_qr_warning_has_cancel_button_for_both_payment_flows(self):
+        ns = load_functions(
+            ("active_deposit_cancel_keyboard",),
+            {"InlineKeyboardMarkup": lambda rows: rows,
+             "InlineKeyboardButton": lambda text, callback_data: {
+                 "text": text, "callback_data": callback_data},
+             "deposit_button_label": lambda text: text},
+        )
+        self.assertEqual(
+            ns["active_deposit_cancel_keyboard"]("REQ-123"),
+            [[{"text": "Cancel QR", "callback_data": "cancel_payment_REQ-123"}]],
+        )
+        for function_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
+            function = next(node for node in TREE.body
+                            if isinstance(node, ast.AsyncFunctionDef)
+                            and node.name == function_name)
+            source = ast.get_source_segment(SOURCE, function)
+            with self.subTest(function=function_name):
+                self.assertIn("active_deposit_message(active_request[0])", source)
+                self.assertIn(
+                    "reply_markup=active_deposit_cancel_keyboard(active_request[0])",
+                    source,
+                )
+
     def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
         grant = next(node for node in TREE.body
                      if isinstance(node, ast.AsyncFunctionDef)

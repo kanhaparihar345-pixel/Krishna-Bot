@@ -181,9 +181,9 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
             {"Any": Any,
              "os": __import__("types").SimpleNamespace(
                  getenv=lambda key, default="":
-                 "configured-key" if key == "NOBELOTS_API_KEY_5" else default),
+                 "configured-key" if key in {"NOBELOTS_API_KEY_5", "NOBELOTS_API_KEY_6"} else default),
              "razorpay_is_configured": lambda: False,
-             "upi_settings": {"autopay_upi_5": "fifth@upi"},
+             "upi_settings": {"autopay_upi_5": "fifth@upi", "autopay_upi_6": "sixth@upi"},
              "InlineKeyboardMarkup": lambda rows: rows,
              "InlineKeyboardButton": lambda text, callback_data: {
                  "text": text, "callback_data": callback_data},
@@ -193,19 +193,27 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertEqual(ns["_autopay_api_key_env"](5), "NOBELOTS_API_KEY_5")
         self.assertEqual(ns["get_autopay_upi_id"](5), "fifth@upi")
         self.assertTrue(ns["autopay_account_available"](5))
+        self.assertEqual(ns["_normalize_autopay_account"](6), 6)
+        self.assertEqual(ns["_autopay_api_key_env"](6), "NOBELOTS_API_KEY_6")
+        self.assertEqual(ns["get_autopay_upi_id"](6), "sixth@upi")
+        self.assertTrue(ns["autopay_account_available"](6))
         with self.assertRaises(ValueError):
-            ns["_normalize_autopay_account"](6)
+            ns["_normalize_autopay_account"](7)
 
         admin_panel = next(node for node in TREE.body
                            if isinstance(node, ast.AsyncFunctionDef)
                            and node.name == "render_admin_panel_ui")
         admin_source = ast.get_source_segment(SOURCE, admin_panel)
         self.assertIn('callback_data="admin_set_autopay_upi_5"', admin_source)
+        self.assertIn('callback_data="admin_set_autopay_upi_6"', admin_source)
         self.assertIn('os.getenv(\'NOBELOTS_API_KEY_5\'', admin_source)
+        self.assertIn('os.getenv(\'NOBELOTS_API_KEY_6\'', admin_source)
         self.assertIn('"waiting_set_autopay_upi_5": 5', SOURCE)
+        self.assertIn('"waiting_set_autopay_upi_6": 6', SOURCE)
         keyboard = ns["build_autopay_account_keyboard"]("points")
-        self.assertEqual(keyboard[0][0]["callback_data"], "autopay_select_5")
-        self.assertEqual(keyboard[0][0]["text"], "UPI 5")
+        self.assertEqual([row[0]["callback_data"] for row in keyboard[:2]],
+                         ["autopay_select_5", "autopay_select_6"])
+        self.assertEqual(keyboard[1][0]["text"], "UPI 6")
 
     def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
         grant = next(node for node in TREE.body

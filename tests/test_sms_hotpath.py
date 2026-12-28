@@ -114,6 +114,25 @@ class ScanHotPathTests(unittest.TestCase):
         self.assertEqual(module_constant("FIREBASE_STARTUP_SCAN_WORKER_LIMIT"), 10)
         self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 3)
 
+    def test_normal_and_replacement_scan_worker_counts_are_honored(self):
+        self.assertEqual(module_constant("FIREBASE_SCAN_MAX_CONCURRENCY"), 10)
+        self.assertEqual(module_constant("ZERO_POOL_RESCAN_WORKERS"), 25)
+        self.assertEqual(module_constant("FIREBASE_PING_SCAN_WORKER_LIMIT"), 25)
+        self.assertEqual(module_constant("FIREBASE_SCAN_HTTP_LIMIT"), 25)
+        self.assertEqual(module_constant("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT"), 25)
+
+        namespace = load_isolated(
+            ("effective_firebase_scan_worker_count",),
+            {"Optional": Optional,
+             "FIREBASE_SCAN_MAX_CONCURRENCY": 10,
+             "FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY": 3},
+        )
+        workers = namespace["effective_firebase_scan_worker_count"]
+        self.assertEqual(workers(None, 4), 10)
+        self.assertEqual(workers(10, 4), 10)
+        self.assertEqual(workers(25, 4), 25)
+        self.assertEqual(workers(25, 4, cap_workers_during_otp=True), 3)
+
     def test_recent_pool_rebuild_interval_is_bounded(self):
         self.assertEqual(module_constant("RECENT_POOL_CACHE_SECONDS"), 15.0)
 

@@ -299,14 +299,10 @@ LEGACY_SPLIT_USER_FIELDS = LEGACY_OTP_USER_FIELDS + LEGACY_GIFT_USER_FIELDS
 GIFT_CLAIM_LEDGER_REF_PREFIX = "gift_claim"
 
 # Keep discovery traffic in its own connector so scan requests do not consume
-# live OTP-poller HTTP slots.
-FIREBASE_SCAN_HTTP_LIMIT = min(16, _bounded_env_int(
-    "FIREBASE_SCAN_HTTP_LIMIT", 16, 1, 64))
-FIREBASE_SCAN_HTTP_PER_HOST_LIMIT = min(
-    3,
-    FIREBASE_SCAN_HTTP_LIMIT,
-    _bounded_env_int("FIREBASE_SCAN_HTTP_PER_HOST_LIMIT", 3, 1, 16),
-)
+# live OTP-poller HTTP slots. Its bounds must support the explicit 25-worker
+# replacement scan instead of silently serializing requests at 3 per host.
+FIREBASE_SCAN_HTTP_LIMIT = 25
+FIREBASE_SCAN_HTTP_PER_HOST_LIMIT = 25
 FIREBASE_CHECKER_MAX_CONCURRENCY = 25
 BOT_MAX_CONCURRENT_UPDATES = _bounded_env_int(
     "BOT_MAX_CONCURRENT_UPDATES", 64, 32, 192)
@@ -321,13 +317,11 @@ FIREBASE_MESSAGES_REQUEST_TIMEOUT = 8.0
 # eligibility; do not require a minimum history length.
 FIREBASE_MIN_DEVICE_MESSAGES = 0
 REPEATED_NON_OTP_SPAM_MIN_COUNT = 5
-FIREBASE_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_SCAN_WORKER_LIMIT", 10, 1, 32)
-# When users have live OTP sessions, keep Firebase discovery to three workers
-# so JSON parsing/TLS work cannot starve live OTP polling or the event loop.
-# Idle scans still use the fixed 10-worker startup default below.
+FIREBASE_SCAN_MAX_CONCURRENCY = 10
+# Optional background-scan throttle. Operator-requested 10/25-worker scans do
+# not opt into this cap and therefore honor their selected worker count.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 3
-FIREBASE_PING_SCAN_WORKER_LIMIT = 5
+FIREBASE_PING_SCAN_WORKER_LIMIT = 25
 FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
     "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
 # Startup and interrupted-scan resume use a fixed 10-worker default;
@@ -335,8 +329,7 @@ FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 10
 FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
     "FIREBASE_FAST_SCAN_WORKER_LIMIT", 2, 1, 20)
-ZERO_POOL_RESCAN_WORKERS = _bounded_env_int(
-    "ZERO_POOL_RESCAN_WORKERS", 25, 1, 25)
+ZERO_POOL_RESCAN_WORKERS = 25
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
 FIREBASE_AUTO_SCAN_COOLDOWN_SECONDS = _bounded_env_float(
@@ -11836,6 +11829,18 @@ async def inspect_firebase_for_node(
     }
 
 
+def effective_firebase_scan_worker_count(
+    scan_concurrency: Optional[int], live_otp_session_count: int,
+    cap_workers_during_otp: bool = False,
+) -> int:
+    """Resolve the requested bounded scan pool; OTP throttling is opt-in."""
+    requested = max(
+        1, min(25, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
+    if cap_workers_during_otp and live_otp_session_count:
+        return min(requested, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
+    return requested
+
+
 async def _execute_full_cumulative_scan_unlocked(
     bot_inst: Optional[Any] = None,
     scan_concurrency: Optional[int] = None,
@@ -11869,8 +11874,6 @@ async def _execute_full_cumulative_scan_unlocked(
         return
 
     session = await get_firebase_scan_session()
-    scan_worker_limit = max(
-        1, min(25, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
     if broadcast_active:
         scan_telemetry_status["is_scanning"] = False
         scan_telemetry_status["current_pass"] = (
@@ -11881,10 +11884,9 @@ async def _execute_full_cumulative_scan_unlocked(
     live_otp_session_count = len(user_active_number) + sum(
         len(items) for items in user_multiple_numbers.values()
         if isinstance(items, list))
-    if live_otp_session_count:
-        scan_worker_limit = min(
-            scan_worker_limit, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
-    # Keep live OTP reads ahead of bulk scans when active sessions exist.
+    scan_worker_limit = effective_firebase_scan_worker_count(
+        scan_concurrency, live_otp_session_count,
+        cap_workers_during_otp=cap_workers_during_otp)
     scan_telemetry_status["active_scan_workers"] = scan_worker_limit
     existing_scan_nodes: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
     for server, pool in cached_servers_pool.items():
@@ -12200,9 +12202,10 @@ async def _execute_full_cumulative_scan_unlocked(
                     active_otp_now = bool(
                         user_active_number or any(user_multiple_numbers.values()))
                     batch_limit = (
-                        min(scan_worker_limit, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
-                        if active_otp_now else scan_worker_limit
-                    )
+                        min(scan_worker_limit,
+                            FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
+                        if cap_workers_during_otp and active_otp_now
+                        else scan_worker_limit)
                     batch = list(itertools.islice(
                         client_items, batch_limit))
                     if not batch:

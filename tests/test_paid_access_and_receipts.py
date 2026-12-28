@@ -117,6 +117,67 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertIn("time.time() + SINGLE_OTP_SESSION_SECONDS", SOURCE)
         self.assertIn("time.time() + MULTIPLE_OTP_SESSION_SECONDS", SOURCE)
 
+    def test_expired_single_and_multiple_sessions_do_not_reserve_numbers(self):
+        now = time.time()
+        active = {1: {"sim": "111"}, 2: {"sim": "222"}}
+        multiple = {3: [{"sim": "333"}]}
+        expiry = {1: now + 60, 2: now - 1, 3: now - 1}
+        ns = load_functions(
+            ("_user_has_live_number_session", "_active_session_number_owners",
+             "get_unreserved_session_devices"),
+            {"Any": Any, "Optional": Optional, "List": __import__("typing").List,
+             "Dict": __import__("typing").Dict,
+             "time": time, "user_active_number": active,
+             "user_multiple_numbers": multiple, "user_session_expiry": expiry,
+             "session_allocation_lock": __import__("asyncio").Lock(),
+             "exact_source_clean_number": lambda value: str(value or "").strip()},
+        )
+        self.assertEqual(ns["_active_session_number_owners"](), {"111": 1})
+
+        async def available_items():
+            return await ns["get_unreserved_session_devices"](
+                9, [{"sim": "222"}, {"sim": "333"}, {"sim": "444"}])
+
+        self.assertEqual(
+            [item["sim"] for item in __import__("asyncio").run(available_items())],
+            ["222", "333", "444"],
+        )
+
+    def test_reservation_collision_skips_to_next_live_candidate(self):
+        async def validate(_session, batch, required, batch_size):
+            return list(batch), 0
+
+        attempts = []
+
+        async def reserve(_user_id, items, allow_existing_session=False):
+            key = items[0]["key"]
+            attempts.append(key)
+            if key == "taken-during-validation":
+                return False, "number_in_use"
+            return True, "ok"
+
+        ns = load_functions(
+            ("find_and_reserve_number_candidate",),
+            {"Any": Any, "Optional": Optional, "List": __import__("typing").List,
+             "Dict": __import__("typing").Dict,
+             "validate_number_candidates": validate,
+             "reserve_session_devices": reserve},
+        )
+
+        async def allocate():
+            candidates = [
+                {"key": "taken-during-validation", "sim": "111"},
+                {"key": "next-eligible", "sim": "222"},
+            ]
+            return await ns["find_and_reserve_number_candidate"](
+                None, 8, candidates, batch_size=2)
+
+        item, failed, reason = __import__("asyncio").run(allocate())
+        self.assertEqual(item["key"], "next-eligible")
+        self.assertEqual(attempts, ["taken-during-validation", "next-eligible"])
+        self.assertEqual(failed, 1)
+        self.assertEqual(reason, "ok")
+
     def test_charge_failure_returns_before_any_otp_reveal(self):
         handler = next(node for node in TREE.body
                        if isinstance(node, ast.AsyncFunctionDef)
@@ -246,6 +307,28 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertEqual(merged_pool["Server 2"][0]["key"], "c")
         with self.assertRaises(ValueError):
             ns["build_merged_server_state"](servers, pool, "Primary", "Primary")
+
+    def test_broadcast_preserves_edited_post_entities_with_send_fallback(self):
+        intake = next(node for node in TREE.body
+                      if isinstance(node, ast.AsyncFunctionDef)
+                      and node.name == "handle_incoming_text_or_file")
+        worker = next(node for node in TREE.body
+                      if isinstance(node, ast.AsyncFunctionDef)
+                      and node.name == "run_broadcast_background")
+        confirm = next(node for node in TREE.body
+                       if isinstance(node, ast.AsyncFunctionDef)
+                       and node.name == "button_handler")
+        intake_source = ast.get_source_segment(SOURCE, intake)
+        worker_source = ast.get_source_segment(SOURCE, worker)
+        confirm_source = ast.get_source_segment(SOURCE, confirm)
+        self.assertIn('"source_fallback_text": message.text or message.caption', intake_source)
+        self.assertIn('"source_fallback_entities": [entity.to_dict()', intake_source)
+        self.assertIn("MessageEntity.de_json(item, bot)", worker_source)
+        self.assertIn("entities=source_entities or None", worker_source)
+        self.assertIn("await bot.send_message(", worker_source)
+        self.assertIn('"source_fallback_text": source_fallback_text', confirm_source)
+        self.assertIn('"source_fallback_entities": source_fallback_entities', confirm_source)
+        self.assertIn("logger.warning(\"Broadcast delivery failed", worker_source)
 
     def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
         grant = next(node for node in TREE.body

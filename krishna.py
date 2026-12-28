@@ -43,7 +43,7 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update, BotCommand
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update, BotCommand, MessageEntity
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest
 
@@ -1729,15 +1729,31 @@ async def get_user_available_device_pool(user_id: int, server: str) -> List[Dict
     return available
 
 
+def _user_has_live_number_session(user_id: int, now: Optional[float] = None) -> bool:
+    """Whether this user owns at least one number inside an unexpired session."""
+    if not (user_active_number.get(user_id) or user_multiple_numbers.get(user_id)):
+        return False
+    try:
+        expires_at = float(user_session_expiry.get(user_id, 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return expires_at > (time.time() if now is None else now)
+
+
 def _active_session_number_owners() -> Dict[str, int]:
-    """Return every number currently displayed in an open user session."""
+    """Return numbers owned by unexpired sessions; stale map entries are not locks."""
     owners: Dict[str, int] = {}
+    current_time = time.time()
     for owner_id, active in user_active_number.items():
+        if not _user_has_live_number_session(owner_id, current_time):
+            continue
         if isinstance(active, dict):
             number = exact_source_clean_number(active.get("sim"))
             if number:
                 owners[number] = int(owner_id)
     for owner_id, items in user_multiple_numbers.items():
+        if not _user_has_live_number_session(owner_id, current_time):
+            continue
         for active in items or []:
             if isinstance(active, dict):
                 number = exact_source_clean_number(active.get("sim"))
@@ -1758,8 +1774,7 @@ async def reserve_session_devices(
     if len(keys) != len(items) or len(numbers) != len(items) or len(set(keys)) != len(keys):
         return False, "invalid_number"
     async with session_allocation_lock:
-        has_existing = bool(user_active_number.get(user_id)
-                            or user_multiple_numbers.get(user_id))
+        has_existing = _user_has_live_number_session(user_id)
         if has_existing and not allow_existing_session:
             return False, "user_session_active"
         owners = _active_session_number_owners()
@@ -11403,6 +11418,33 @@ async def validate_number_candidates(
     return selected, failed
 
 
+async def find_and_reserve_number_candidate(
+    session: Any, user_id: int, candidates: List[Dict[str, Any]],
+    allow_existing_session: bool = False, batch_size: int = 5,
+) -> tuple[Optional[Dict[str, Any]], int, str]:
+    """Validate candidates in bounded batches, skipping reservation race losers."""
+    failed_checks = 0
+    had_live_candidate = False
+    step = max(1, int(batch_size))
+    for offset in range(0, len(candidates), step):
+        batch = candidates[offset:offset + step]
+        live_candidates, batch_failures = await validate_number_candidates(
+            session, batch, len(batch), batch_size=len(batch))
+        failed_checks += batch_failures
+        had_live_candidate = had_live_candidate or bool(live_candidates)
+        for candidate in live_candidates:
+            allocation_ok, allocation_reason = await reserve_session_devices(
+                user_id, [candidate],
+                allow_existing_session=allow_existing_session)
+            if allocation_ok:
+                return candidate, failed_checks, "ok"
+            if allocation_reason != "number_in_use":
+                return None, failed_checks, allocation_reason
+            failed_checks += 1
+    return (None, failed_checks,
+            "number_in_use" if had_live_candidate else "no_valid_candidate")
+
+
 async def check_device_ping(
     session: aiohttp.ClientSession, url: str, dev_id: str) -> Optional[float]:
     """Return latency for a healthy heartbeat, inf for confirmed offline, None if indeterminate."""
@@ -13509,6 +13551,14 @@ async def _live_ticker_background_job_impl(
                         and user_id in user_multiple_numbers
                         and user_id in user_session_expiry):
                     if current_time > user_session_expiry[user_id]:
+                        user_active_number.pop(user_id, None)
+                        user_multiple_numbers.pop(user_id, None)
+                        user_session_expiry.pop(user_id, None)
+                        user_active_index.pop(user_id, None)
+                        user_active_server_name.pop(user_id, None)
+                        user_custom_app_session.pop(user_id, None)
+                        user_current_screen[user_id] = "menu"
+                        await clear_user_previous_messages(context, user_id)
                         return
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
@@ -13565,6 +13615,13 @@ async def _live_ticker_background_job_impl(
                     return
                 if user_id in user_active_number and user_id in user_session_expiry:
                     if current_time > user_session_expiry[user_id]:
+                        user_active_number.pop(user_id, None)
+                        user_session_expiry.pop(user_id, None)
+                        user_active_index.pop(user_id, None)
+                        user_active_server_name.pop(user_id, None)
+                        user_custom_app_session.pop(user_id, None)
+                        user_current_screen[user_id] = "menu"
+                        await clear_user_previous_messages(context, user_id)
                         return
 
                     active_obj = user_active_number[user_id]
@@ -16689,6 +16746,9 @@ async def handle_incoming_text_or_file(
                 message.reply_markup.to_dict()
                 if message.reply_markup and getattr(message.reply_markup, "inline_keyboard", None)
                 else None),
+            "source_fallback_text": message.text or message.caption,
+            "source_fallback_entities": [entity.to_dict() for entity in (
+                message.entities if message.text else message.caption_entities or [])],
             "created_at": time.time(),
         }
         user_search_state[user_id] = "waiting_broadcast_confirmation"
@@ -17823,7 +17883,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         lock_text, lock_markup = build_access_locked_prompt()
         await safe_edit_message_html(query, lock_text, lock_markup)
         return
-    if ((user_active_number.get(user_id) or user_multiple_numbers.get(user_id))
+    if (_user_has_live_number_session(user_id)
             and not allow_existing_session):
         await safe_query_answer(
             query, session_allocation_message("user_session_active"), show_alert=True)
@@ -18020,8 +18080,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         return
 
     if (not preserve_current and not allow_existing_session
-            and (user_active_number.get(user_id)
-                 or user_multiple_numbers.get(user_id))):
+            and _user_has_live_number_session(user_id)):
         await safe_query_answer(
             query, session_allocation_message("user_session_active"), show_alert=True)
         return
@@ -18116,22 +18175,21 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     if not preserve_current:
         validation_session = await get_http_session()
         candidates = candidate_items or ([item] if item is not None else [])
-        selected_candidates, failed_checks = await validate_number_candidates(
-            validation_session, candidates, 1,
-            batch_size=1 if selected_idx is not None else 5)
-        if not selected_candidates:
-            logger.info("Single-number selection exhausted candidates before assignment: user=%s failed=%s",
-                        user_id, failed_checks)
+        item, failed_checks, allocation_reason = await find_and_reserve_number_candidate(
+            validation_session, user_id, candidates,
+            allow_existing_session=allow_existing_session, batch_size=5)
+        if item is None:
+            logger.info(
+                "Single-number selection exhausted candidates before assignment: user=%s failed=%s last_allocation=%s",
+                user_id, failed_checks, allocation_reason)
+            if allocation_reason == "number_in_use" and failed_checks:
+                failure_text = session_allocation_message(allocation_reason)
+            elif allocation_reason == "user_session_active":
+                failure_text = session_allocation_message(allocation_reason)
+            else:
+                failure_text = "Current candidates ka live check pass nahi hua."
             await show_number_search_failure(
-                query, "Current candidates ka live check pass nahi hua.", srv_name,
-                retry_callback="next_dev")
-            return
-        item = selected_candidates[0]
-        allocation_ok, allocation_reason = await reserve_session_devices(
-            user_id, [item], allow_existing_session=allow_existing_session)
-        if not allocation_ok:
-            await show_number_search_failure(
-                query, session_allocation_message(allocation_reason), srv_name)
+                query, failure_text, srv_name, retry_callback="next_dev")
             return
     user_seen_devices[user_id].add(item["key"])
     idx = server_pool.index(item)
@@ -21637,6 +21695,10 @@ async def run_broadcast_background(
     source_reply_markup = (
         InlineKeyboardMarkup.de_json(source_markup_data, bot)
         if isinstance(source_markup_data, dict) else None)
+    source_fallback_text = job_state.get("source_fallback_text")
+    source_entity_data = job_state.get("source_fallback_entities") or []
+    source_entities = [MessageEntity.de_json(item, bot) for item in source_entity_data
+                       if isinstance(item, dict)]
     total_users = len(all_users)
     message_weight = max(1, len(source_message_ids))
     try:
@@ -21696,38 +21758,67 @@ async def run_broadcast_background(
                 if int(uid_str) in blocked_user_ids:
                     sent_count += 1
                     return True
-                try:
+                async def copy_source(include_markup: bool = True) -> None:
                     if len(source_message_ids) == 1:
+                        kwargs = ({"reply_markup": source_reply_markup}
+                                  if include_markup and source_reply_markup else {})
                         await bot.copy_message(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_id=source_message_ids[0],
-                            **({"reply_markup": source_reply_markup}
-                               if source_reply_markup else {}))
+                            message_id=source_message_ids[0], **kwargs)
                     else:
                         await bot.copy_messages(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
                             message_ids=source_message_ids)
+
+                try:
+                    await copy_source()
                 except RetryAfter as exc:
                     retry_after = exc.retry_after
                     if isinstance(retry_after, timedelta):
                         retry_after = retry_after.total_seconds()
                     await asyncio.sleep(max(0.0, float(retry_after)))
                     await wait_for_broadcast_send_slot(message_weight)
-                    if len(source_message_ids) == 1:
-                        await bot.copy_message(
-                            chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_id=source_message_ids[0],
-                            **({"reply_markup": source_reply_markup}
-                               if source_reply_markup else {}))
-                    else:
-                        await bot.copy_messages(
-                            chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_ids=source_message_ids)
+                    await copy_source()
+                except Exception as copy_exc:
+                    delivered = False
+                    # A stale/unsupported source inline keyboard must not block
+                    # delivery of the actual edited post.
+                    if source_reply_markup and len(source_message_ids) == 1:
+                        try:
+                            await bot.copy_message(
+                                chat_id=int(uid_str), from_chat_id=source_chat_id,
+                                message_id=source_message_ids[0])
+                            delivered = True
+                        except Exception as markup_exc:
+                            copy_exc = markup_exc
+                    # copyMessage can reject some Telegram-native edited posts.
+                    # Re-send the original text and entities without parsing or
+                    # altering them (including link, custom-emoji and blockquote entities).
+                    if not delivered and isinstance(source_fallback_text, str) and source_fallback_text:
+                        try:
+                            await bot.send_message(
+                                chat_id=int(uid_str), text=source_fallback_text,
+                                entities=source_entities or None,
+                                reply_markup=source_reply_markup)
+                            delivered = True
+                        except Exception as text_exc:
+                            copy_exc = text_exc
+                            if source_reply_markup:
+                                try:
+                                    await bot.send_message(
+                                        chat_id=int(uid_str), text=source_fallback_text,
+                                        entities=source_entities or None)
+                                    delivered = True
+                                except Exception as plain_text_exc:
+                                    copy_exc = plain_text_exc
+                    if not delivered:
+                        raise copy_exc
             sent_count += 1
             return True
         except Exception as exc:
             fail_count += 1
-            logger.debug("Broadcast delivery failed (%s)", type(exc).__name__)
+            logger.warning("Broadcast delivery failed (%s): %s",
+                           type(exc).__name__, str(exc)[:300])
             return False
 
     async def send_indexed(index: int, uid_str: str) -> tuple[int, bool]:
@@ -24698,6 +24789,8 @@ async def button_handler(
                 "message_ids", [source_message_id])
         ]
         source_reply_markup = pending.get("source_reply_markup")
+        source_fallback_text = pending.get("source_fallback_text")
+        source_fallback_entities = pending.get("source_fallback_entities", [])
         if not source_message_ids:
             source_message_ids = [source_message_id]
         context.user_data.pop("pending_broadcast", None)
@@ -24712,6 +24805,8 @@ async def button_handler(
             "source_chat_id": source_chat_id,
             "source_message_ids": source_message_ids,
             "source_reply_markup": source_reply_markup,
+            "source_fallback_text": source_fallback_text,
+            "source_fallback_entities": source_fallback_entities,
             "all_users": all_users,
             "next_index": 0,
             "sent_count": 0,

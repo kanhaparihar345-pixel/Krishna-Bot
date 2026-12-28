@@ -1270,26 +1270,40 @@ async def toggle_official_pinned_app(app_key: str) -> bool:
 
 async def append_user_number_history(user_id: int, number: str,
                                     received_at: str, service_name: str,
-                                    otp: str = "") -> None:
+                                    otp: str = "", event_id: str = "") -> bool:
+    if application_stopping:
+        return False
     try:
         doc_id = str(user_id)
-        current_doc = await col_user_number_history.find_one({"_id": doc_id})
-        history = current_doc.get("data", []) if isinstance(current_doc, dict) else []
-        if not isinstance(history, list):
-            history = []
-        history.append({
+        entry = {
             "number": str(number),
             "received_at": str(received_at),
             "service": str(service_name),
-            "otp": str(otp),
-        })
-        # Keep a bounded history so user pagination can traverse far beyond
-        # the old 10-item display while remaining safe for a single Mongo doc.
-        if not await db_save_doc(col_user_number_history, doc_id, history[-1000:]):
-            logger.warning("Could not save OTP number history for user %s", user_id)
+            # Do not persist OTPs here; number history is not a second reveal path.
+            "otp": "",
+        }
+        event_id = str(event_id or "").strip()
+        if event_id:
+            entry["event_id"] = event_id
+
+        # Initialize once, then use Mongo's atomic array append. A delivery ID
+        # guard makes the write safe to retry if polling stops before advancing
+        # its cursor; $slice keeps the per-user document bounded.
+        await col_user_number_history.update_one(
+            {"_id": doc_id}, {"$setOnInsert": {"data": []}}, upsert=True)
+        history_filter = {"_id": doc_id}
+        if event_id:
+            history_filter["data.event_id"] = {"$ne": event_id}
+        result = await col_user_number_history.update_one(
+            history_filter,
+            {"$push": {"data": {"$each": [entry], "$slice": -1000}}},
+        )
+        # A non-matching event guard means this delivery was already recorded.
+        return bool(getattr(result, "matched_count", 0) or event_id)
     except Exception as exc:
         logger.warning("Could not update OTP number history for user %s (%s)",
                        user_id, type(exc).__name__)
+        return False
 
 
 async def render_user_number_history(query: Any, user_id: int, page: int = 0) -> None:
@@ -1313,10 +1327,9 @@ async def render_user_number_history(query: Any, user_id: int, page: int = 0) ->
             number = html.escape(str(entry.get("number", "N/A")))
             received_at = html.escape(str(entry.get("received_at", "N/A")))
             service = html.escape(str(entry.get("service", "General")))
-            otp = html.escape(str(entry.get("otp") or "Unavailable (older history)"))
             history_text += (
                 f"{index}. <code>{number}</code> ({service})\n"
-                f"   OTP: <code>{otp}</code> · <code>{received_at}</code>\n"
+                f"   <code>{received_at}</code>\n"
             )
         history_text += (
             '\n<tg-emoji emoji-id="6220012341472270844">✅</tg-emoji> '
@@ -17720,11 +17733,19 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32], str(latest_key)[:32])
                             return
 
-                        # Points are charged only by the Unmask OTP callback.
+                        # Save the number record only after successful delivery.
+                        # Delivery ID makes this safe to retry without duplicating
+                        # history; the OTP itself is intentionally never stored.
+                        if not await append_user_number_history(
+                                user_id, str(active_obj.get("sim", "")),
+                                str(time_str), service_name, "",
+                                event_id=delivery_key):
+                            logger.warning(
+                                "Number history persistence failed for user %s/device %s; holding poll cursor for retry",
+                                user_id, str(num_key)[:32])
+                            return
 
-                        # Do not add newly delivered OTPs to user number history.
-                        # The history view must not become a second place where
-                        # users can retrieve an OTP after the notification.
+                        # Points are charged only by the Unmask OTP callback.
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
                         advance_otp_poll_cursor(cache_key, latest_key, latest_token)

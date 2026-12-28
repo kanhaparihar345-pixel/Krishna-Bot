@@ -178,6 +178,65 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
         self.assertEqual(failed, 1)
         self.assertEqual(reason, "ok")
 
+    def test_number_history_is_written_idempotently_without_storing_otp(self):
+        class Result:
+            matched_count = 1
+
+        class HistoryCollection:
+            def __init__(self):
+                self.calls = []
+
+            async def update_one(self, query, update, upsert=False):
+                self.calls.append((query, update, upsert))
+                return Result()
+
+        collection = HistoryCollection()
+        ns = load_functions(
+            ("append_user_number_history",),
+            {"Any": Any, "application_stopping": False,
+             "col_user_number_history": collection,
+             "logger": __import__("types").SimpleNamespace(
+                 warning=lambda *args, **kwargs: None)},
+        )
+
+        async def append_twice():
+            first = await ns["append_user_number_history"](
+                55, "+15551234567", "2026-12-28 20:00:00", "WhatsApp",
+                "secret-otp", event_id="delivered-event-1")
+            second = await ns["append_user_number_history"](
+                55, "+15551234567", "2026-12-28 20:00:00", "WhatsApp",
+                "secret-otp", event_id="delivered-event-1")
+            return first, second
+
+        self.assertEqual(__import__("asyncio").run(append_twice()), (True, True))
+        pushes = [call for call in collection.calls if "$push" in call[1]]
+        self.assertEqual(len(pushes), 2)
+        self.assertEqual(pushes[0][0]["data.event_id"], {"$ne": "delivered-event-1"})
+        entry = pushes[0][1]["$push"]["data"]["$each"][0]
+        self.assertEqual(entry["number"], "+15551234567")
+        self.assertEqual(entry["service"], "WhatsApp")
+        self.assertEqual(entry["otp"], "")
+        self.assertEqual(entry["event_id"], "delivered-event-1")
+        self.assertEqual(pushes[0][1]["$push"]["data"]["$slice"], -1000)
+
+    def test_number_history_write_runs_after_delivery_before_cursor_advance(self):
+        worker = next(node for node in TREE.body
+                      if isinstance(node, ast.AsyncFunctionDef)
+                      and node.name == "background_sms_checker")
+        source = ast.get_source_segment(SOURCE, worker)
+        delivered_guard = source.index("if not delivered:")
+        history_write = source.index("if not await append_user_number_history")
+        cursor_advance = source.index("advance_otp_poll_cursor", history_write)
+        self.assertLess(delivered_guard, history_write)
+        self.assertLess(history_write, cursor_advance)
+        self.assertIn("event_id=delivery_key", source[history_write:cursor_advance])
+
+        renderer = next(node for node in TREE.body
+                        if isinstance(node, ast.AsyncFunctionDef)
+                        and node.name == "render_user_number_history")
+        renderer_source = ast.get_source_segment(SOURCE, renderer)
+        self.assertNotIn('entry.get("otp")', renderer_source)
+
     def test_charge_failure_returns_before_any_otp_reveal(self):
         handler = next(node for node in TREE.body
                        if isinstance(node, ast.AsyncFunctionDef)

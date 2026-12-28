@@ -322,8 +322,8 @@ FIREBASE_SCAN_MAX_CONCURRENCY = 10
 # not opt into this cap and therefore honor their selected worker count.
 FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY = 3
 FIREBASE_PING_SCAN_WORKER_LIMIT = 25
-FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = _bounded_env_int(
-    "FIREBASE_AUTO_SCAN_WORKER_LIMIT", 10, 1, 32)
+FIREBASE_AUTO_SCAN_MAX_CONCURRENCY = 10
+FIREBASE_AUTO_SCAN_WORKER_PATTERN = (3, 5, 10, 5)
 # Startup and interrupted-scan resume use a fixed 10-worker default;
 # intentionally not configurable through environment variables.
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 10
@@ -396,6 +396,7 @@ scan_telemetry_status = {
     "number_review": {"counts": {}, "records": {}},
     "text_filter_rule_counts": {},
 }
+automatic_scan_cycle_number = 0
 owner_zero_online_cleanup_pending: Dict[str, Any] = {}
 
 OPERATOR_REGEXES = [
@@ -26792,6 +26793,7 @@ def build_automatic_firebase_cycle_report(
     before_devices: set,
     after_devices: set,
     started_at: float,
+    scan_workers: int,
 ) -> str:
     """Build the owner TXT report for one completed automatic full cycle."""
     added = after_devices - before_devices
@@ -26812,7 +26814,7 @@ def build_automatic_firebase_cycle_report(
         f"Devices removed: {len(removed)}",
         f"Current cached device pool: {len(after_devices)}",
         "Next automatic scan: continuously queued",
-        f"Live scan workers: {FIREBASE_AUTO_SCAN_MAX_CONCURRENCY}",
+        f"Live scan workers: {scan_workers}",
         f"Full cycle duration seconds: {round(time.monotonic() - started_at, 1)}",
         "",
         "Targets in this full cycle:",
@@ -26825,10 +26827,13 @@ def build_automatic_firebase_cycle_report(
     return "\n".join(lines) + "\n"
 
 
-def adaptive_automatic_scan_workers() -> int:
-    """Keep automatic scans within the configured hard maximum despite overrides."""
-    configured = max(1, int(FIREBASE_AUTO_SCAN_MAX_CONCURRENCY))
-    return min(15, configured)
+def automatic_scan_workers_for_cycle(cycle_number: int) -> int:
+    """Return the automatic scan worker count in a repeating zig-zag pattern."""
+    pattern = FIREBASE_AUTO_SCAN_WORKER_PATTERN
+    if not pattern:
+        return FIREBASE_AUTO_SCAN_MAX_CONCURRENCY
+    cycle_index = max(1, int(cycle_number)) - 1
+    return int(pattern[cycle_index % len(pattern)])
 
 
 async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -26858,10 +26863,10 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     cycle_number = automatic_scan_cycle_number
     before_devices = cached_device_identity_snapshot()
     cycle_started = time.monotonic()
-    scan_workers = adaptive_automatic_scan_workers()
+    scan_workers = automatic_scan_workers_for_cycle(cycle_number)
     logger.info(
-        "Automatic Firebase scan starting with %s workers (configured=%s)",
-        scan_workers, FIREBASE_AUTO_SCAN_MAX_CONCURRENCY)
+        "Automatic Firebase scan cycle %s starting with %s workers (zig-zag 3/5/10)",
+        cycle_number, scan_workers)
     try:
         await execute_full_cumulative_scan(
             context.bot,
@@ -26884,7 +26889,8 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         # only when the pool or Firebase configuration actually changed.
         if added or removed or detected:
             report = build_automatic_firebase_cycle_report(
-                cycle_number, targets, before_devices, after_devices, cycle_started)
+                cycle_number, targets, before_devices, after_devices,
+                cycle_started, scan_workers)
             report_bytes = BytesIO(report.encode("utf-8"))
             report_bytes.name = f"firebase_full_cycle_{cycle_number:06d}_{time.strftime('%Y%m%d_%H%M%S')}.txt"
             try:
@@ -26912,8 +26918,8 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Continuously discover Firebase devices without a fixed scan interval.
 
-    Active OTP sessions apply the configured overlap cap so bulk scans share
-    Firebase capacity with the live OTP poller.
+    The worker count follows the repeating 3, 5, 10, 5 zig-zag schedule;
+    startup discovery runs separately at 10 workers.
     """
     global automatic_scan_cycle_number, automatic_scan_next_run_at
     automatic_scan_next_run_at = None
@@ -26933,10 +26939,7 @@ async def continuous_firebase_scan_job(context: ContextTypes.DEFAULT_TYPE) -> No
         automatic_scan_cycle_number += 1
         cycle_number = automatic_scan_cycle_number
         cycle_started = time.monotonic()
-        scan_workers = min(
-            FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
-            max(1, adaptive_automatic_scan_workers()),
-        )
+        scan_workers = automatic_scan_workers_for_cycle(cycle_number)
         try:
             await execute_full_cumulative_scan(
                 context.application.bot,

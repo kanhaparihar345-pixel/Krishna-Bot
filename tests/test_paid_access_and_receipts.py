@@ -215,6 +215,38 @@ class PaidAccessAndReceiptTests(unittest.TestCase):
                          ["autopay_select_5", "autopay_select_6"])
         self.assertEqual(keyboard[1][0]["text"], "UPI 6")
 
+    def test_server_merge_combines_unique_urls_and_renumbers_in_order(self):
+        ns = load_functions(
+            ("build_merged_server_state",),
+            {"Dict": __import__("typing").Dict,
+             "List": __import__("typing").List,
+             "Any": Any,
+             "normalize_firebase_database_url": lambda value: value.rstrip("/") if isinstance(value, str) and value.startswith("https://") else None},
+        )
+        servers = {
+            "Primary": ["https://one.firebaseio.com", "https://shared.firebaseio.com/"],
+            "Backup": ["https://shared.firebaseio.com", "https://two.firebaseio.com"],
+            "Third": ["https://three.firebaseio.com"],
+        }
+        pool = {
+            "Primary": [{"key": "a", "server": "Primary"}],
+            "Backup": [{"key": "b", "server": "Backup"}],
+            "Third": [{"key": "c", "server": "Third"}],
+        }
+        merged, merged_pool, name_map, merged_name = ns["build_merged_server_state"](
+            servers, pool, "Primary", "Backup")
+        self.assertEqual(list(merged), ["Server 1", "Server 2"])
+        self.assertEqual(merged["Server 1"], [
+            "https://one.firebaseio.com", "https://shared.firebaseio.com",
+            "https://two.firebaseio.com"])
+        self.assertEqual(merged["Server 2"], ["https://three.firebaseio.com"])
+        self.assertEqual(merged_name, "Server 1")
+        self.assertEqual(name_map, {"Primary": "Server 1", "Backup": "Server 1", "Third": "Server 2"})
+        self.assertEqual([n["server"] for n in merged_pool["Server 1"]], ["Server 1", "Server 1"])
+        self.assertEqual(merged_pool["Server 2"][0]["key"], "c")
+        with self.assertRaises(ValueError):
+            ns["build_merged_server_state"](servers, pool, "Primary", "Primary")
+
     def test_verification_referral_grant_does_not_wait_for_otp_maintenance_lock(self):
         grant = next(node for node in TREE.body
                      if isinstance(node, ast.AsyncFunctionDef)

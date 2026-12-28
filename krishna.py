@@ -3321,6 +3321,57 @@ async def replace_server_firebase_urls(
     return result
 
 
+def build_merged_server_state(
+    server_config: Dict[str, Any], cached_pool: Dict[str, Any],
+    first_name: str, second_name: str,
+) -> tuple[Dict[str, List[str]], Dict[str, List[Dict[str, Any]]], Dict[str, str], str]:
+    """Merge two ordered server configs and remap all cached nodes to Server N names."""
+    old_names = list(server_config)
+    if (first_name not in server_config or second_name not in server_config
+            or first_name == second_name):
+        raise ValueError("invalid server selection")
+    first_index, second_index = old_names.index(first_name), old_names.index(second_name)
+    destination_index = min(first_index, second_index)
+    merge_names = {first_name, second_name}
+    merged_urls, seen_urls = [], set()
+    for name in old_names:
+        if name not in merge_names:
+            continue
+        urls = server_config.get(name, [])
+        for raw_url in urls if isinstance(urls, (list, tuple)) else []:
+            normalized = normalize_firebase_database_url(raw_url)
+            if normalized and normalized not in seen_urls:
+                merged_urls.append(normalized)
+                seen_urls.add(normalized)
+    ordered_groups = []
+    for old_index, name in enumerate(old_names):
+        if old_index == destination_index:
+            ordered_groups.append(("merged", merged_urls))
+        if name in merge_names:
+            continue
+        urls = server_config.get(name, [])
+        ordered_groups.append((name, list(urls) if isinstance(urls, (list, tuple)) else []))
+    new_servers = {f"Server {i + 1}": urls
+                   for i, (_, urls) in enumerate(ordered_groups)}
+    name_map = {old_name: f"Server {i + 1}"
+                for i, (old_name, _) in enumerate(ordered_groups)
+                if old_name != "merged"}
+    merged_server_name = f"Server {destination_index + 1}"
+    name_map[first_name] = merged_server_name
+    name_map[second_name] = merged_server_name
+    new_pool = {name: [] for name in new_servers}
+    for old_name, nodes in (cached_pool or {}).items():
+        if old_name not in name_map or not isinstance(nodes, list):
+            continue
+        destination = name_map[old_name]
+        for node in nodes:
+            if isinstance(node, dict):
+                updated_node = dict(node)
+                updated_node["server"] = destination
+                new_pool[destination].append(updated_node)
+    return new_servers, new_pool, name_map, merged_server_name
+
+
 def configured_firebase_servers_for_url(raw_url: Any) -> List[str]:
     """Return every configured server containing the same canonical Firebase URL."""
     normalized = normalize_firebase_database_url(raw_url)
@@ -16634,6 +16685,10 @@ async def handle_incoming_text_or_file(
             "chat_id": int(message.chat_id),
             "message_id": int(message.message_id),
             "message_ids": [int(message.message_id)],
+            "source_reply_markup": (
+                message.reply_markup.to_dict()
+                if message.reply_markup and getattr(message.reply_markup, "inline_keyboard", None)
+                else None),
             "created_at": time.time(),
         }
         user_search_state[user_id] = "waiting_broadcast_confirmation"
@@ -21578,6 +21633,10 @@ async def run_broadcast_background(
     all_users = job_state.get("all_users", [])
     source_chat_id = int(job_state["source_chat_id"])
     source_message_ids = [int(item) for item in job_state.get("source_message_ids", [])]
+    source_markup_data = job_state.get("source_reply_markup")
+    source_reply_markup = (
+        InlineKeyboardMarkup.de_json(source_markup_data, bot)
+        if isinstance(source_markup_data, dict) else None)
     total_users = len(all_users)
     message_weight = max(1, len(source_message_ids))
     try:
@@ -21641,7 +21700,9 @@ async def run_broadcast_background(
                     if len(source_message_ids) == 1:
                         await bot.copy_message(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_id=source_message_ids[0])
+                            message_id=source_message_ids[0],
+                            **({"reply_markup": source_reply_markup}
+                               if source_reply_markup else {}))
                     else:
                         await bot.copy_messages(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
@@ -21655,7 +21716,9 @@ async def run_broadcast_background(
                     if len(source_message_ids) == 1:
                         await bot.copy_message(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_id=source_message_ids[0])
+                            message_id=source_message_ids[0],
+                            **({"reply_markup": source_reply_markup}
+                               if source_reply_markup else {}))
                     else:
                         await bot.copy_messages(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
@@ -24634,6 +24697,7 @@ async def button_handler(
             int(message_id) for message_id in pending.get(
                 "message_ids", [source_message_id])
         ]
+        source_reply_markup = pending.get("source_reply_markup")
         if not source_message_ids:
             source_message_ids = [source_message_id]
         context.user_data.pop("pending_broadcast", None)
@@ -24647,6 +24711,7 @@ async def button_handler(
             "created_at": time.time(),
             "source_chat_id": source_chat_id,
             "source_message_ids": source_message_ids,
+            "source_reply_markup": source_reply_markup,
             "all_users": all_users,
             "next_index": 0,
             "sent_count": 0,
@@ -25474,6 +25539,8 @@ async def button_handler(
                 ),
             ])
             keyboard.append([InlineKeyboardButton(btn_fancy(f"🗑 Delete {srv_name}"), callback_data=f"del_srv_{srv_name}")])
+        if len(servers_data) >= 2:
+            keyboard.append([InlineKeyboardButton(btn_fancy("🔀 Merge Servers"), callback_data="admin_merge_servers")])
         keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Create New Server")), callback_data="admin_create_server")])
         keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
         await safe_edit_message_html(query, srv_text, InlineKeyboardMarkup(keyboard))
@@ -25552,6 +25619,125 @@ async def button_handler(
             "Naye Firebase root URLs bhejein—har line par ek. Submit ki gayi valid, unique URLs is server ki poori current list ki jagah le lengi.\n"
             "⚠️ Dusre servers ki list nahi badlegi. Purane URLs ke cached devices hata jayenge. Agar koi valid URL nahi mila, purani list unchanged rahegi.",
             InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+
+    elif data == "admin_merge_servers":
+        if not is_admin(user_id):
+            return
+        if len(servers_data) < 2:
+            await safe_query_answer(query, "Merge ke liye kam se kam 2 servers chahiye.", show_alert=True)
+            return
+        keyboard = []
+        for index, srv_name in enumerate(servers_data):
+            token = hashlib.sha256(str(srv_name).encode()).hexdigest()[:8]
+            keyboard.append([InlineKeyboardButton(
+                btn_fancy(f"{index + 1}. {srv_name}"),
+                callback_data=f"merge_srv_first_{index}_{token}")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_servers")])
+        await safe_edit_message_html(
+            query, "🔀 <b>Merge Servers</b>\n\nPehla server chunein. Dono ki Firebase list combine hogi; merged server earliest position par rahega, aur baaki servers order mein Server 1, Server 2… renumber honge.",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
+
+    elif data.startswith("merge_srv_first_"):
+        if not is_admin(user_id):
+            return
+        try:
+            index_text, token = data.removeprefix("merge_srv_first_").rsplit("_", 1)
+            index = int(index_text)
+            names = list(servers_data)
+            first_name = names[index]
+            if token != hashlib.sha256(str(first_name).encode()).hexdigest()[:8]:
+                raise ValueError("stale server")
+        except (ValueError, IndexError):
+            await safe_query_answer(query, "Server list purani hai; dobara kholein.", show_alert=True)
+            return
+        context.user_data["server_merge_first"] = first_name
+        keyboard = []
+        for second_index, srv_name in enumerate(names):
+            if srv_name == first_name:
+                continue
+            second_token = hashlib.sha256(str(srv_name).encode()).hexdigest()[:8]
+            keyboard.append([InlineKeyboardButton(
+                btn_fancy(f"{second_index + 1}. {srv_name}"),
+                callback_data=f"merge_srv_second_{second_index}_{second_token}")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_manage_servers")])
+        await safe_edit_message_html(
+            query, f"🔀 <b>Merge {html.escape(str(first_name))} with…</b>\n\nDoosra server chunein:",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
+
+    elif data.startswith("merge_srv_second_"):
+        if not is_admin(user_id):
+            return
+        try:
+            index_text, token = data.removeprefix("merge_srv_second_").rsplit("_", 1)
+            index = int(index_text)
+            names = list(servers_data)
+            second_name = names[index]
+            first_name = context.user_data.get("server_merge_first")
+            if (token != hashlib.sha256(str(second_name).encode()).hexdigest()[:8]
+                    or first_name not in names or first_name == second_name):
+                raise ValueError("stale selection")
+        except (ValueError, IndexError, TypeError):
+            context.user_data.pop("server_merge_first", None)
+            await safe_query_answer(query, "Server selection purani hai; merge dobara start karein.", show_alert=True)
+            return
+        context.user_data.pop("server_merge_first", None)
+        async with json_lock:
+            try:
+                authoritative_servers = await db_load_authoritative_doc(col_servers, "servers_config")
+                authoritative_pool = await db_load_authoritative_doc(
+                    col_servers, "cached_device_pool", allow_missing=True)
+            except Exception as exc:
+                await safe_query_answer(query, "Server merge blocked: database state nahi padh saka.", show_alert=True)
+                logger.error("Server merge blocked; authoritative read failed (%s)", type(exc).__name__)
+                return
+            if (not isinstance(authoritative_servers, dict)
+                    or first_name not in authoritative_servers
+                    or second_name not in authoritative_servers):
+                await safe_query_answer(query, "Selected server ab maujood nahi; list refresh karein.", show_alert=True)
+                return
+            source_pool = authoritative_pool if isinstance(authoritative_pool, dict) else {}
+            try:
+                new_servers, new_pool, name_map, merged_server_name = build_merged_server_state(
+                    authoritative_servers, source_pool, first_name, second_name)
+            except ValueError:
+                await safe_query_answer(query, "Server selection invalid; merge dobara start karein.", show_alert=True)
+                return
+            original_servers = copy.deepcopy(authoritative_servers)
+            original_pool = copy.deepcopy(source_pool)
+            servers_data.clear(); servers_data.update(new_servers)
+            cached_servers_pool.clear(); cached_servers_pool.update(new_pool)
+            config_saved = await db_save_doc(col_servers, "servers_config", new_servers)
+            pool_saved = config_saved and await db_save_doc(col_servers, "cached_device_pool", new_pool)
+            if not config_saved or not pool_saved:
+                servers_data.clear(); servers_data.update(original_servers)
+                cached_servers_pool.clear(); cached_servers_pool.update(original_pool)
+                await asyncio.gather(
+                    db_save_doc(col_servers, "servers_config", original_servers),
+                    db_save_doc(col_servers, "cached_device_pool", original_pool),
+                    return_exceptions=True)
+                await safe_query_answer(query, "Server merge save nahi hua; purana setup restore kiya.", show_alert=True)
+                return
+            for active_uid, active_server in list(user_active_server_name.items()):
+                if active_server in name_map:
+                    user_active_server_name[active_uid] = name_map[active_server]
+        await safe_query_answer(query, f"Merged as {merged_server_name}; servers renumbered by order.", show_alert=True)
+        srv_text = f"🌐 <b>{fancy('Manage Servers')}</b>\n\n"
+        keyboard = []
+        for server_index, (srv_name, urls) in enumerate(servers_data.items()):
+            srv_text += f"🔹 <b>{html.escape(srv_name)}</b> (<code>{len(urls)} URLs</code>)\n"
+            keyboard.append([
+                InlineKeyboardButton(btn_fancy(f"➕ Add URL · {srv_name}"), callback_data=f"add_db_to_{srv_name}"),
+                InlineKeyboardButton(btn_fancy(f"🔁 Replace URLs · {srv_name}"), callback_data=f"replace_db_server_{srv_name}"),
+                InlineKeyboardButton(btn_fancy("📄 Upload .txt"), callback_data=f"upload_db_txt_{server_index}_{hashlib.sha256(srv_name.encode()).hexdigest()[:8]}")])
+            keyboard.append([InlineKeyboardButton(btn_fancy(f"🗑 Delete {srv_name}"), callback_data=f"del_srv_{srv_name}")])
+        if len(servers_data) >= 2:
+            keyboard.append([InlineKeyboardButton(btn_fancy("🔀 Merge Servers"), callback_data="admin_merge_servers")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Create New Server")), callback_data="admin_create_server")])
+        keyboard.append([InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")])
+        await safe_edit_message_html(query, srv_text, InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+        return
 
     elif data.startswith("del_srv_"):
         if not is_admin(user_id):
@@ -25675,8 +25861,8 @@ async def button_handler(
         keyboard = [[InlineKeyboardButton("⬅ Broadcast Controls", callback_data="admin_broadcast_menu")]]
         await safe_edit_message_html(
             query,
-            "Kripya woh message, photo album (multiple photos), audio ya video bhejein "
-            "jo sabhi users ko broadcast karni hai:",
+            "Kripya text ya channel se forwarded post bhejein—formatted text, photo/album, video, audio, document ya sticker bhi supported hain. "
+            "Bot us message ko preview karke confirm ke baad users ko copy karega:",
             InlineKeyboardMarkup(keyboard))
 
     elif data in {"admin_add_access_time", "admin_reduce_access_time"}:

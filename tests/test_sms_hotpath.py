@@ -165,7 +165,8 @@ class ScanHotPathTests(unittest.TestCase):
              "warnings": warnings, "date_parser": date_parser, "re": re,
              "lru_cache": lru_cache,
              "_parse_firebase_ping_ms": lambda value: value},
-            ("_EXPLICIT_TIMESTAMP_YEAR_PATTERN",),
+            ("_EXPLICIT_TIMESTAMP_YEAR_PATTERN", "_TIMESTAMP_YEAR_TOKEN_PATTERN",
+             "_SMS_TIMESTAMP_FORMATS", "_SMS_TIMESTAMP_YEARLESS_FORMATS"),
         )
         parse_timestamp = namespace["_parse_sms_timestamp_ms"]
         cached_parser = namespace["_parse_sms_timestamp_ms_cached"]
@@ -184,6 +185,37 @@ class ScanHotPathTests(unittest.TestCase):
 
         self.assertIsNotNone(parse_timestamp("Jan 2 03:04 PM"))
         self.assertEqual(cached_parser.cache_info().currsize, 1)
+
+    def test_yearless_timestamp_skips_year_formats_but_explicit_year_keeps_full_path(self):
+        calls = []
+
+        class CountingDateTime(datetime):
+            @classmethod
+            def strptime(cls, value, fmt):
+                calls.append(fmt)
+                return datetime.strptime(value, fmt)
+
+        namespace = load_isolated(
+            ("_parse_sms_timestamp_ms", "_parse_sms_timestamp_ms_cached",
+             "_parse_sms_timestamp_ms_uncached"),
+            {"Any": Any, "Optional": Optional, "datetime": CountingDateTime,
+             "timedelta": timedelta, "timezone": timezone, "time": time,
+             "warnings": warnings, "date_parser": date_parser, "re": re,
+             "lru_cache": lru_cache,
+             "_parse_firebase_ping_ms": lambda value: value},
+            ("_EXPLICIT_TIMESTAMP_YEAR_PATTERN", "_TIMESTAMP_YEAR_TOKEN_PATTERN",
+             "_SMS_TIMESTAMP_FORMATS", "_SMS_TIMESTAMP_YEARLESS_FORMATS"),
+        )
+        parse_timestamp = namespace["_parse_sms_timestamp_ms"]
+
+        self.assertIsNotNone(parse_timestamp("Jan 2 03:04 PM"))
+        yearless_attempts = len(calls)
+        self.assertEqual(yearless_attempts, 2)
+        self.assertEqual(calls, ["%b %d, %I:%M %p %Y", "%b %d %I:%M %p %Y"])
+
+        calls.clear()
+        self.assertIsNotNone(parse_timestamp("02/01/2025 03:04 PM"))
+        self.assertGreater(len(calls), yearless_attempts)
 
     def test_scan_timestamp_helper_reuses_parsed_value_for_same_snapshot_row(self):
         calls = []
@@ -239,6 +271,19 @@ class ScanHotPathTests(unittest.TestCase):
         ):
             with self.subTest(config=config):
                 self.assertIn(config, referenced_names)
+
+    def test_node_pinned_message_records_are_excluded_from_sms_history(self):
+        namespace = load_isolated(
+            ("is_firebase_pinned_message", "firebase_message_text"),
+            {"Any": Any, "re": re},
+        )
+        is_pinned = namespace["is_firebase_pinned_message"]
+        self.assertTrue(is_pinned({"message": "hello", "isPinned": True}))
+        self.assertTrue(is_pinned({"event": "message_pinned", "message": "hello"}))
+        self.assertTrue(is_pinned({"message": "Pinned a message"}))
+        self.assertFalse(is_pinned({"message": "A pinned code is not a pin event"}))
+        self.assertFalse(is_pinned({"message": "Regular SMS", "isPinned": False}))
+        self.assertFalse(is_pinned({"message": "Regular SMS", "isPinned": "FALSE"}))
 
 
 if __name__ == "__main__":

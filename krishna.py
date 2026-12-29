@@ -4277,6 +4277,40 @@ def firebase_message_text(message: Any) -> str:
     return ""
 
 
+def is_firebase_pinned_message(message: Any) -> bool:
+    """Identify node pin metadata/system notices, not ordinary SMS mentioning pins."""
+    if not isinstance(message, dict):
+        return False
+    pin_flag_keys = {
+        "pinned", "ispinned", "pinnedmessage", "ispinnedmessage",
+        "messagepinned", "pinnedat", "pinnedmessageid",
+    }
+    for key, value in message.items():
+        normalized_key = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+        if normalized_key in pin_flag_keys:
+            if isinstance(value, bool):
+                if value:
+                    return True
+            elif value is not None:
+                if isinstance(value, (int, float)):
+                    if value != 0:
+                        return True
+                elif str(value).strip().casefold() not in {
+                        "", "0", "false", "no", "none", "null"}:
+                    return True
+        if normalized_key in {"type", "event", "action", "messagetype", "eventtype"}:
+            event = re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+            if event in {"pin", "pinned", "pin message", "pinned message",
+                         "message pinned", "message pin"}:
+                return True
+    body = re.sub(r"[^a-z0-9]+", " ", firebase_message_text(message).casefold()).strip()
+    return bool(re.match(
+        r"^(?:(?:you|admin|node)\s+)?(?:pinned\s+(?:a\s+|the\s+)?message|"
+        r"message\s+pinned|pin\s+message)\b",
+        body,
+    ))
+
+
 def clean_sms_notification_body(body: Any) -> str:
     """Remove a forwarded Live SMS header while preserving the actual SMS."""
     text = str(body or "")
@@ -4545,6 +4579,22 @@ def extract_reward_code_from_message(message: Any) -> Optional[str]:
 
 
 _EXPLICIT_TIMESTAMP_YEAR_PATTERN = re.compile(r"\b(?:19|20)\d{2}\b")
+_TIMESTAMP_YEAR_TOKEN_PATTERN = re.compile(r"\b\d{4}\b")
+_SMS_TIMESTAMP_FORMATS = (
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%d %I:%M:%S %p", "%Y-%m-%d %I:%M %p",
+    "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M:%S %p",
+    "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y %I:%M:%S %p",
+    "%d/%m/%Y, %I:%M:%S %p", "%d/%m/%Y, %I:%M %p",
+    "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p",
+    "%b %d, %Y, %I:%M:%S %p", "%b %d, %Y, %I:%M %p",
+    "%b %d, %Y %I:%M:%S %p", "%b %d, %Y %I:%M %p",
+    "%d %b %Y %I:%M:%S %p", "%d %b %Y %I:%M %p",
+    "%b %d, %I:%M %p", "%b %d %I:%M %p", "%d %b, %I:%M %p",
+    "%d %b %I:%M %p", "%m/%d %I:%M %p",
+)
+_SMS_TIMESTAMP_YEARLESS_FORMATS = tuple(
+    fmt for fmt in _SMS_TIMESTAMP_FORMATS if "%Y" not in fmt)
 
 
 def _parse_sms_timestamp_ms(value: Any) -> Optional[float]:
@@ -4581,19 +4631,9 @@ def _parse_sms_timestamp_ms_uncached(raw: str) -> Optional[float]:
         return iso_dt.timestamp() * 1000
     except (ValueError, TypeError, OverflowError):
         pass
-    formats = (
-        "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S",
-        "%Y-%m-%d %I:%M:%S %p", "%Y-%m-%d %I:%M %p",
-        "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d-%m-%Y %I:%M:%S %p",
-        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y %I:%M:%S %p",
-        "%d/%m/%Y, %I:%M:%S %p", "%d/%m/%Y, %I:%M %p",
-        "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p",
-        "%b %d, %Y, %I:%M:%S %p", "%b %d, %Y, %I:%M %p",
-        "%b %d, %Y %I:%M:%S %p", "%b %d, %Y %I:%M %p",
-        "%d %b %Y %I:%M:%S %p", "%d %b %Y %I:%M %p",
-        "%b %d, %I:%M %p", "%b %d %I:%M %p", "%d %b, %I:%M %p",
-        "%d %b %I:%M %p", "%m/%d %I:%M %p",
-    )
+    has_year_token = _TIMESTAMP_YEAR_TOKEN_PATTERN.search(raw) is not None
+    formats = (_SMS_TIMESTAMP_FORMATS if has_year_token
+               else _SMS_TIMESTAMP_YEARLESS_FORMATS)
     for fmt in formats:
         try:
             if "%Y" not in fmt:
@@ -26554,6 +26594,12 @@ async def button_handler(
                             if isinstance(message, dict)]
         else:
             all_msg_rows = []
+
+        # Node pin/unpin notices are metadata, not received SMS messages.
+        all_msg_rows = [
+            (key, message) for key, message in all_msg_rows
+            if not is_firebase_pinned_message(message)
+        ]
 
         # Hide newly delivered OTP messages until the owner presses Unmask OTP.
         # SMS History reads Firebase directly, so this filter is required even

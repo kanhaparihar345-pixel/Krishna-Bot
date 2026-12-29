@@ -687,6 +687,11 @@ otp_dm_send_semaphore = asyncio.Semaphore(32)
 # Alert sends remain bounded, but must not serialize every user's DM behind a
 # single slow group request during a busy OTP poll cycle.
 otp_alert_send_semaphore = asyncio.Semaphore(8)
+# Older-message edits are background work; cap them globally so simultaneous
+# Unmask clicks cannot multiply a per-session burst into hundreds of edits.
+OTP_UNMASK_EDIT_MAX_CONCURRENCY = _bounded_env_int(
+    "OTP_UNMASK_EDIT_MAX_CONCURRENCY", 8, 2, 16)
+otp_unmask_edit_semaphore = asyncio.Semaphore(OTP_UNMASK_EDIT_MAX_CONCURRENCY)
 broadcast_rate_lock = asyncio.Lock()
 broadcast_active = False
 broadcast_next_send_at = 0.0
@@ -741,7 +746,7 @@ async def send_gift_claim_reply(message: Any, text: str, **kwargs: Any) -> bool:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 32, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 48, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
@@ -17845,9 +17850,9 @@ async def background_sms_checker(
 
         poll_cycle_started = time.monotonic()
         metrics_telemetry["sms_poller_last_session_count"] = len(active_sessions)
-        # Keep the polling fan-out bounded: 32 workers covers the normal pool
-        # while avoiding a task/HTTP/Mongo burst that makes each OTP slower
-        # under load. The HTTP cache and fair drain limit handle larger pools.
+        # Keep polling fan-out bounded: 48 workers improve progress across large
+        # active pools while staying below the default live HTTP per-host limit.
+        # The HTTP cache and fair drain limit reduce duplicate and burst work.
         metrics_telemetry["sms_poller_active_workers"] = min(
             len(active_sessions), SMS_POLL_MAX_CONCURRENCY)
 
@@ -22221,40 +22226,56 @@ async def button_handler(
             return
         session_key = str(pending.get("session_key") or "")
         await mark_otp_session_unmasked(session_key)
-        session_rows = await col_pending_otp_reveals.find(
-            {"user_id": int(user_id), "session_key": session_key,
-             "status": {"$in": ["pending", "revealed"]}},
-            {"_id": 1, "usage_id": 1, "message_id": 1, "full_text": 1},
-        ).to_list(length=None)
         revealed_at = time.time()
-        await col_pending_otp_reveals.update_many(
-            {"user_id": int(user_id), "session_key": session_key, "status": "pending"},
+        await col_pending_otp_reveals.update_one(
+            {"_id": token, "user_id": int(user_id), "status": "pending"},
             {"$set": {"status": "revealed", "revealed_at": revealed_at}},
         )
-        usage_ids = list({
-            str(row.get("usage_id")) for row in session_rows if row.get("usage_id")
-        })
-        if usage_ids:
-            await col_user_otp_number_usage.update_many(
-                {"_id": {"$in": usage_ids}},
-                {"$set": {"otp_unmasked": True, "otp_unmasked_at": revealed_at}},
-            )
 
-        other_messages = [
-            row for row in session_rows
-            if str(row.get("_id") or "") != token and row.get("message_id")
-        ]
+        async def finish_session_unmask() -> None:
+            try:
+                session_rows = await col_pending_otp_reveals.find(
+                    {"user_id": int(user_id), "session_key": session_key,
+                     "status": {"$in": ["pending", "revealed"]}},
+                    {"_id": 1, "usage_id": 1, "message_id": 1, "full_text": 1},
+                ).to_list(length=None)
+                await col_pending_otp_reveals.update_many(
+                    {"user_id": int(user_id), "session_key": session_key,
+                     "status": "pending"},
+                    {"$set": {"status": "revealed", "revealed_at": revealed_at}},
+                )
+                usage_ids = list({
+                    str(row.get("usage_id")) for row in session_rows
+                    if row.get("usage_id")
+                })
+                if usage_ids:
+                    await col_user_otp_number_usage.update_many(
+                        {"_id": {"$in": usage_ids}},
+                        {"$set": {
+                            "otp_unmasked": True,
+                            "otp_unmasked_at": revealed_at,
+                        }},
+                    )
+                other_messages = [
+                    row for row in session_rows
+                    if str(row.get("_id") or "") != token and row.get("message_id")
+                ]
+            except Exception as exc:
+                logger.warning(
+                    "Could not finish OTP session unmask for user %s (%s)",
+                    user_id, type(exc).__name__)
+                return
 
-        async def auto_unmask_older_messages() -> None:
             semaphore = asyncio.Semaphore(3)
 
             async def edit_one(session_row: Dict[str, Any]) -> None:
                 message_id = session_row.get("message_id")
                 async with semaphore:
                     try:
-                        await context.bot.edit_message_text(
-                            chat_id=int(user_id), message_id=int(message_id),
-                            text=session_row.get("full_text", ""), parse_mode="HTML")
+                        async with otp_unmask_edit_semaphore:
+                            await context.bot.edit_message_text(
+                                chat_id=int(user_id), message_id=int(message_id),
+                                text=session_row.get("full_text", ""), parse_mode="HTML")
                     except BadRequest as exc:
                         if "message is not modified" not in str(exc).casefold():
                             logger.warning("Could not auto-unmask OTP message %s (%s)",
@@ -22265,9 +22286,10 @@ async def button_handler(
                             retry_after = retry_after.total_seconds()
                         await asyncio.sleep(min(30.0, max(0.2, float(retry_after))))
                         try:
-                            await context.bot.edit_message_text(
-                                chat_id=int(user_id), message_id=int(message_id),
-                                text=session_row.get("full_text", ""), parse_mode="HTML")
+                            async with otp_unmask_edit_semaphore:
+                                await context.bot.edit_message_text(
+                                    chat_id=int(user_id), message_id=int(message_id),
+                                    text=session_row.get("full_text", ""), parse_mode="HTML")
                         except Exception as retry_exc:
                             logger.warning("Could not retry auto-unmask for message %s (%s)",
                                            message_id, type(retry_exc).__name__)
@@ -22277,17 +22299,16 @@ async def button_handler(
 
             await asyncio.gather(*(edit_one(row) for row in other_messages))
 
+        create_background_task(
+            context, finish_session_unmask(),
+            name=f"unmask-session-messages-{str(user_id)}",
+        )
         try:
             await query.edit_message_text(
                 text=pending.get("full_text", ""), parse_mode="HTML")
         except BadRequest as exc:
             if "message is not modified" not in str(exc).casefold():
                 raise
-        if other_messages:
-            create_background_task(
-                context, auto_unmask_older_messages(),
-                name=f"unmask-session-messages-{str(user_id)}",
-            )
         schedule_user_dashboard_refresh(context, user_id)
         await safe_query_answer(query, "OTP unmasked ho gaya.")
         return

@@ -114,6 +114,49 @@ class ScanHotPathTests(unittest.TestCase):
         self.assertEqual(module_constant("FIREBASE_STARTUP_SCAN_WORKER_LIMIT"), 10)
         self.assertEqual(module_constant("FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY"), 3)
 
+    def test_live_otp_poll_workers_are_increased_but_bounded(self):
+        assignments = {
+            target.id: node.value
+            for node in TREE.body if isinstance(node, ast.Assign)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        poll_config = assignments["SMS_POLL_MAX_CONCURRENCY"]
+        self.assertEqual(ast.literal_eval(poll_config.args[1]), 48)
+        self.assertEqual(ast.literal_eval(poll_config.args[2]), 8)
+        self.assertEqual(ast.literal_eval(poll_config.args[3]), 192)
+
+        edit_config = assignments["OTP_UNMASK_EDIT_MAX_CONCURRENCY"]
+        self.assertEqual(ast.literal_eval(edit_config.args[1]), 8)
+        self.assertEqual(ast.literal_eval(edit_config.args[2]), 2)
+        self.assertEqual(ast.literal_eval(edit_config.args[3]), 16)
+
+    def test_unmask_edits_visible_otp_before_waiting_for_session_reconciliation(self):
+        handler = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "button_handler"
+        )
+        unmask_branch = next(
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Call)
+            and isinstance(node.test.func, ast.Attribute)
+            and node.test.func.attr == "startswith"
+            and isinstance(node.test.args[0], ast.Constant)
+            and node.test.args[0].value == "unmask_otp:"
+        )
+        source = ast.get_source_segment(SOURCE_TEXT, unmask_branch)
+        background_fn = source.index("async def finish_session_unmask")
+        schedule = source.index("create_background_task(", background_fn)
+        visible_edit = source.index("await query.edit_message_text(", schedule)
+        self.assertLess(background_fn, schedule)
+        self.assertLess(schedule, visible_edit)
+        self.assertIn(
+            "session_rows = await col_pending_otp_reveals.find(",
+            source[background_fn:schedule],
+        )
+        self.assertIn("otp_unmask_edit_semaphore", source)
+
     def test_normal_and_replacement_scan_worker_counts_are_honored(self):
         self.assertEqual(module_constant("FIREBASE_SCAN_MAX_CONCURRENCY"), 10)
         self.assertEqual(module_constant("ZERO_POOL_RESCAN_WORKERS"), 25)

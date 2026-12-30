@@ -11438,9 +11438,27 @@ async def validate_device_for_number_selection(
         return False, "messages_unverified"
     if not result.get("success"):
         return False, "messages_unverified"
-    if not isinstance(result.get("data"), (dict, list)):
+    messages_data = result.get("data")
+    if not isinstance(messages_data, (dict, list)) or not messages_data:
         return False, "messages_node_missing"
-    return True, "ok"
+
+    expected_number = exact_source_clean_number(item.get("sim"))
+    if not expected_number:
+        return False, "candidate_number_missing"
+    message_entries = (messages_data.values() if isinstance(messages_data, dict)
+                       else messages_data)
+    number_pattern = re.compile(
+        r"(?<!\d)(?:\+?91[\s().-]*)?"
+        + r"[\s().-]*".join(re.escape(digit) for digit in expected_number)
+        + r"(?!\d)"
+    )
+    for message in message_entries:
+        if not isinstance(message, dict):
+            continue
+        body = firebase_message_text(message)
+        if number_pattern.search(str(body or "")):
+            return True, "ok"
+    return False, "number_not_in_live_messages"
 
 
 async def validate_number_candidates(

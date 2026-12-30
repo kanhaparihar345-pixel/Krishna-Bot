@@ -121,7 +121,7 @@ class ScanHotPathTests(unittest.TestCase):
             for target in node.targets if isinstance(target, ast.Name)
         }
         poll_config = assignments["SMS_POLL_MAX_CONCURRENCY"]
-        self.assertEqual(ast.literal_eval(poll_config.args[1]), 48)
+        self.assertEqual(ast.literal_eval(poll_config.args[1]), 96)
         self.assertEqual(ast.literal_eval(poll_config.args[2]), 8)
         self.assertEqual(ast.literal_eval(poll_config.args[3]), 192)
 

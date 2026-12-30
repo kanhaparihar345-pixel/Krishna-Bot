@@ -746,7 +746,7 @@ async def send_gift_claim_reply(message: Any, text: str, **kwargs: Any) -> bool:
 # Keep enough live workers for large active pools without creating an
 # unbounded Firebase request burst. These remain environment-configurable.
 SMS_POLL_MAX_CONCURRENCY = _bounded_env_int(
-    "SMS_POLL_MAX_CONCURRENCY", 48, 8, 192)
+    "SMS_POLL_MAX_CONCURRENCY", 96, 8, 192)
 DASHBOARD_TICKER_MAX_CONCURRENCY = _bounded_env_int(
     "DASHBOARD_TICKER_MAX_CONCURRENCY", 8, 2, 96)
 DASHBOARD_TICKER_INTERVAL_SECONDS = _bounded_env_float(
@@ -3775,9 +3775,9 @@ async def get_http_session() -> aiohttp.ClientSession:
         async with http_session_init_lock:
             if global_http_session is None or global_http_session.closed:
                 connector = aiohttp.TCPConnector(
-                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 96, 16, 192),
+                    limit=_bounded_env_int("LIVE_HTTP_LIMIT", 192, 16, 256),
                     limit_per_host=_bounded_env_int(
-                        "LIVE_HTTP_PER_HOST_LIMIT", 64, 8, 128),
+                        "LIVE_HTTP_PER_HOST_LIMIT", 128, 8, 192),
                     ssl=False,
                     force_close=False,
                     ttl_dns_cache=600

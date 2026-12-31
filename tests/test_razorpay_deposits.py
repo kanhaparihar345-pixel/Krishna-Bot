@@ -30,7 +30,7 @@ class TelegramNotificationPayloadTests(unittest.TestCase):
             42, "Payment received: ₹50 & ready", keyboard)
         self.assertEqual(method, "sendRichMessage")
         self.assertEqual(payload["rich_message"]["html"],
-                         "<table bordered><tr><td colspan=\"2\">Payment received: ₹50 &amp; ready</td></tr></table>")
+                         "<table bordered compact><tr><td colspan=\"2\">Payment received: ₹50 &amp; ready</td></tr></table>")
         self.assertIs(payload["reply_markup"], keyboard)
 
     def test_notification_without_keyboard_keeps_send_message_contract(self):

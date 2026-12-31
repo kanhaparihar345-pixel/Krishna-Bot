@@ -158,6 +158,7 @@ def telegram_rich_grid_html(
     else:
         content = html.escape(raw, quote=False)
 
+    single_cell = False
     if parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}:
         # Tags spanning source lines must remain in one cell to keep the original
         # HTML valid and its formatting intact.
@@ -166,17 +167,28 @@ def telegram_rich_grid_html(
                 opens = re.findall(r"<([a-zA-Z][\w-]*)\b[^>]*?(?<!/)>", line)
                 closes = re.findall(r"</([a-zA-Z][\w-]*)\s*>", line)
                 if any(opens.count(tag) != closes.count(tag) for tag in set(opens + closes)):
-                    return f"<table bordered><tr><td colspan=\"2\">{content}</td></tr></table>"
+                    single_cell = True
+                    break
+
+    border_glyphs = str.maketrans("", "", "┌┐└┘├┤┬┴┼┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬─━═│┃║╭╮╰╯╴╶╸╺")
+    lines = []
+    for original_line in content.splitlines():
+        line = original_line.translate(border_glyphs).strip()
+        # Ignore empty lines and standalone ASCII/Unicode divider strings.
+        visible = re.sub(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler|span)\b[^>]*>", "", line)
+        if not visible.strip() or re.fullmatch(r"[\s._=+*~\-‐‑‒–—―·•▪▫◦]+", visible):
+            continue
+        lines.append(line)
 
     rows = []
-    for line in content.splitlines() or [""]:
-        if not line:
-            rows.append("<tr><td colspan=\"2\">&nbsp;</td></tr>")
-            continue
-        # Keep existing heading/separator lines merged. Label/value lines get
-        # two native cells; all other content spans the table width unchanged.
+    if single_cell:
+        cell_content = "\n".join(lines)
+        rows.append(f"<tr><td colspan=\"2\">{cell_content}</td></tr>")
+    for line in ([] if single_cell else lines):
+        # Label/value lines get two native cells; all other content spans the
+        # table width unchanged. Decorative separators were removed above.
         if (line.startswith(("<b>", "<strong>", "<tg-emoji", "<code>"))
-                or set(line.replace(" ", "")) <= {"━", "─", "-", "="}):
+                ):
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
             continue
         separator = ": " if ": " in line else (" — " if " — " in line else None)
@@ -185,7 +197,9 @@ def telegram_rich_grid_html(
             rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
         else:
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
-    return "<table bordered>" + "".join(rows) + "</table>"
+    if not rows:
+        rows.append("<tr><td colspan=\"2\"></td></tr>")
+    return "<table bordered compact>" + "".join(rows) + "</table>"
 
 
 class RichGridBot(ExtBot):

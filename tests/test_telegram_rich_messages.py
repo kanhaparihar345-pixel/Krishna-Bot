@@ -46,7 +46,7 @@ class RichMessagePresentationTests(unittest.TestCase):
             '<tg-emoji emoji-id="123">🎁</tg-emoji> User: <code>{user_id}</code>'
         )
         result = telegram_rich_grid_html(source, "HTML")
-        self.assertIn("<table bordered>", result)
+        self.assertIn("<table bordered compact>", result)
         self.assertIn('<a href="https://example.test/?code=abc&amp;x=1">Open</a>', result)
         self.assertIn('<tg-emoji emoji-id="123">🎁</tg-emoji>', result)
         self.assertIn("{user_id}", result)
@@ -57,6 +57,38 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("<td>Status</td><td>Active</td>", result)
         self.assertIn("<td>Balance</td><td>₹25</td>", result)
         self.assertEqual(result.count("<tr>"), 2)
+
+    def test_unicode_borders_dividers_and_blank_lines_are_removed(self):
+        source = (
+            "┌──────────────────────┐\n\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            "┃ 👉 𝐘ᴏᴜʀ 𝐍ᴜᴍʙᴇʀ ┃ ✅\n\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+        )
+        result = telegram_rich_grid_html(source, None)
+        self.assertEqual(result.count("<table"), 1)
+        self.assertEqual(result.count("<tr>"), 1)
+        self.assertIn("👉 𝐘ᴏᴜʀ 𝐍ᴜᴍʙᴇʀ  ✅", result)
+        for divider in ("┌", "┐", "┃", "━", "&nbsp;"):
+            self.assertNotIn(divider, result)
+
+    def test_framed_search_heading_keeps_only_the_inner_title(self):
+        source = "╭━━━「 𝐒ᴇᴀʀᴄʜ 🛡 𝐑ᴇǫᴜᴇꜱᴛ 」━━━╮\n╰━━━━━━━━━━━━━━━━━━━━╯"
+        result = telegram_rich_grid_html(source, None)
+        self.assertIn("「 𝐒ᴇᴀʀᴄʜ 🛡 𝐑ᴇǫᴜᴇꜱᴛ 」", result)
+        self.assertNotIn("╭", result)
+        self.assertNotIn("╯", result)
+        self.assertNotIn("━", result)
+        self.assertEqual(result.count("<tr>"), 1)
+
+    def test_multiline_html_keeps_formatting_without_blank_or_separator_rows(self):
+        result = telegram_rich_grid_html(
+            "<b>Title\n━━━━━━━━━━━━\nBody</b>", "HTML")
+        self.assertEqual(result.count("<table"), 1)
+        self.assertEqual(result.count("<tr>"), 1)
+        self.assertIn("<b>Title\nBody</b>", result)
+        self.assertNotIn("━", result)
+        self.assertIn("<table bordered compact>", result)
 
     def test_plain_dynamic_text_is_escaped_without_losing_value(self):
         result = telegram_rich_grid_html("Value < 5 & user={id}", None)
@@ -105,7 +137,7 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(endpoint, "editMessageText")
         self.assertEqual(result, True)
         self.assertEqual(data["reply_markup"], markup)
-        self.assertEqual(data["rich_message"]["html"], "<table bordered><tr><td>Balance</td><td>9</td></tr></table>")
+        self.assertEqual(data["rich_message"]["html"], "<table bordered compact><tr><td>Balance</td><td>9</td></tr></table>")
 
     def test_send_without_inline_keyboard_keeps_existing_standard_path(self):
         bot = RichGridBot("123456:TEST")

@@ -182,7 +182,7 @@ def _telegram_notification_request(
             "chat_id": user_id,
             "rich_message": {
                 "html": (
-                    "<table bordered><tr><td colspan=\"2\">"
+                    "<table bordered compact><tr><td colspan=\"2\">"
                     f"{html.escape(text, quote=False)}"
                     "</td></tr></table>"
                 )

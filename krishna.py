@@ -137,7 +137,7 @@ from telegram.ext import ExtBot
 
 
 def telegram_copy_text_button(value: Any) -> Optional[str]:
-    """Build an inline native copy button for a short Number or SMS value."""
+    """Build an inline native copy button for a short phone-number or OTP value."""
     raw_value = str(value if value is not None else "")
     plain_value = html.unescape(re.sub(r"<[^>]*>", "", raw_value))
     if not plain_value or len(plain_value) > 256:
@@ -215,6 +215,8 @@ def telegram_rich_html_copy_buttons(rich_html: str) -> str:
                         if (has_unlabelled_phone and not has_labeled_number
                                 and not has_number_icon
                                 and not is_phone_value(code_match.group(1))):
+                            return code_match.group(0)
+                        if is_number_row and not is_phone_value(code_match.group(1)):
                             return code_match.group(0)
                         button = telegram_copy_text_button(code_match.group(1))
                         return button if button is not None else code_match.group(0)
@@ -424,12 +426,18 @@ class RichGridBot(ExtBot):
     async def send_message(self, *args, **kwargs):
         params = self._bound(ExtBot.send_message, self, args, kwargs)
         markup = params.get("reply_markup")
-        if not isinstance(markup, InlineKeyboardMarkup):
+        text = params.get("text", "")
+        has_copy_text_markup = isinstance(text, str) and bool(re.search(
+            r"<tg-button\b[^>]*\btype\s*=\s*['\"]copy_text['\"]",
+            text, flags=re.IGNORECASE))
+        if not isinstance(markup, InlineKeyboardMarkup) and not has_copy_text_markup:
             return await super().send_message(*args, **kwargs)
 
-        text = params["text"]
         rich_message = {"html": telegram_rich_grid_html(
-            text, params.get("parse_mode"), params.get("entities"))}
+            text,
+            "HTML" if has_copy_text_markup else params.get("parse_mode"),
+            None if has_copy_text_markup else params.get("entities"),
+        )}
         data = {
             key: params.get(key) for key in (
                 "chat_id", "business_connection_id", "message_thread_id",
@@ -9683,7 +9691,6 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
     keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
-    welcome_name = html.escape(str(user_first_name or "User"), quote=False)
     menu_cell_padding = "&nbsp;&nbsp;"
 
     text_content = (
@@ -9694,7 +9701,6 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
         fancy("Stats:") + "</b> " + menu_cell_padding + fancy("Active") +
         " <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Welcome:')}</b> {menu_cell_padding}{welcome_name}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {menu_cell_padding}{access_time_display}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {menu_cell_padding}{current_bal}\n"
         f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {menu_cell_padding}{refs_count}\n"

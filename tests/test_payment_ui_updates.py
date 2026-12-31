@@ -127,8 +127,8 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
 
     def test_main_menu_is_widened_and_qr_instruction_is_compact(self):
         main_menu = function_source("show_main_menu")
-        self.assertIn("fancy('Welcome:')", main_menu)
-        self.assertIn("{welcome_name}", main_menu)
+        self.assertNotIn("fancy('Welcome:')", main_menu)
+        self.assertNotIn("welcome_name", main_menu)
         self.assertIn('menu_cell_padding = "&nbsp;&nbsp;"', main_menu)
         for builder_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
             builder = function_source(builder_name)

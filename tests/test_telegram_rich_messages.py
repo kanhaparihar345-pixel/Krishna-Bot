@@ -187,6 +187,14 @@ class RichMessagePresentationTests(unittest.TestCase):
             '<tg-button type="copy_text" text="123456">123456</tg-button>', result)
         self.assertEqual(result.count('type="copy_text"'), 2)
 
+    def test_non_number_value_in_number_row_does_not_get_copy_button(self):
+        result = telegram_rich_grid_html(
+            "<b>Number:</b> <code>NODE-12345</code>\n"
+            "<b>Balance:</b> <code>123456789</code>", "HTML")
+        self.assertIn("<code>NODE-12345</code>", result)
+        self.assertIn("<code>123456789</code>", result)
+        self.assertNotIn('type="copy_text"', result)
+
     def test_your_number_screen_copies_number_but_not_number_id(self):
         result = telegram_rich_grid_html(
             "👉 <b>𝐘ᴏᴜʀ 𝐍ᴜᴍʙᴇʀ</b>\n"
@@ -256,7 +264,7 @@ class RichMessagePresentationTests(unittest.TestCase):
 
     def test_copy_value_is_escaped_and_only_original_value_is_copied(self):
         result = telegram_rich_grid_html(
-            '<b>Number:</b> <code>A&amp;B"&lt;tag&gt;</code>', "HTML")
+            '<b>OTP:</b> <code>A&amp;B"&lt;tag&gt;</code>', "HTML")
         self.assertIn(
             '<tg-button type="copy_text" text="A&amp;B&quot;&lt;tag&gt;">'
             'A&amp;B"&lt;tag&gt;</tg-button>', result)
@@ -423,6 +431,21 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn(
             '<tg-button type="copy_text" text="+1 (234) 567-8901">'
             '+1 (234) 567-8901</tg-button>', data["rich_message"]["html"])
+
+    def test_copy_button_without_inline_keyboard_uses_rich_message_api(self):
+        bot = RichGridBot("123456:TEST")
+        bot._post = AsyncMock(return_value={
+            "message_id": 7, "date": 1700000000,
+            "chat": {"id": 42, "type": "private"},
+        })
+        asyncio.run(bot.send_message(
+            42, '<b>OTP:</b> <tg-button type="copy_text" text="123456">123456</tg-button>',
+            parse_mode="HTML"))
+        bot._post.assert_awaited_once()
+        endpoint, data = bot._post.await_args.args[:2]
+        self.assertEqual(endpoint, "sendRichMessage")
+        self.assertIn('<tg-button type="copy_text" text="123456">123456</tg-button>',
+                      data["rich_message"]["html"])
 
     def test_native_rich_html_can_be_extracted_for_broadcast_fallback(self):
         message = type("Incoming", (), {

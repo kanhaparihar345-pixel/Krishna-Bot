@@ -33,10 +33,14 @@ class TelegramNotificationPayloadTests(unittest.TestCase):
                          "<table bordered compact><tr><td colspan=\"2\">Payment received: ₹50 &amp; ready</td></tr></table>")
         self.assertIs(payload["reply_markup"], keyboard)
 
-    def test_notification_without_keyboard_keeps_send_message_contract(self):
+    def test_notification_without_keyboard_still_uses_rich_table(self):
         method, payload = _telegram_notification_request(42, "Balance updated", None)
-        self.assertEqual(method, "sendMessage")
-        self.assertEqual(payload, {"chat_id": 42, "text": "Balance updated"})
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(payload["chat_id"], 42)
+        self.assertEqual(
+            payload["rich_message"]["html"],
+            '<table bordered compact><tr><td colspan="2">Balance updated</td></tr></table>')
+        self.assertNotIn("reply_markup", payload)
 
 
 class _DuplicateKey(Exception):
@@ -218,6 +222,17 @@ class RazorpayWebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["payment_provider"], "razorpay")
         self.assertEqual(self.db["razorpay_payments"].docs["pay_Example123"]["status"], "credited")
         self.assertIn("evt_1", self.db["razorpay_webhook_events"].docs)
+
+    async def test_successful_payment_persists_provider_utr_when_available(self):
+        event = _event()
+        event["payload"]["payment"]["entity"]["acquirer_data"] = {
+            "rrn": "123456789012",
+        }
+        response = await self._post(event)
+        self.assertEqual((await response.json())["result"], "credited")
+        record = self.db["razorpay_deposits"].docs["A" * 32]
+        self.assertEqual(record["utr"], "123456789012")
+        self.assertEqual(record["payment_reference"], "123456789012")
 
     async def test_invalid_signature_is_rejected_without_credit(self):
         response = await self._post(_event(), signature_secret="wrong-secret")

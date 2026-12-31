@@ -176,21 +176,20 @@ async def _record_event(events: Any, event_id: str, outcome: str,
 def _telegram_notification_request(
     user_id: int, text: str, markup: dict[str, Any] | None,
 ) -> tuple[str, dict[str, Any]]:
-    """Build a send payload, using Rich Messages only when a keyboard is present."""
+    """Build a native rich-table payment notice with optional inline buttons."""
+    payload: dict[str, Any] = {
+        "chat_id": user_id,
+        "rich_message": {
+            "html": (
+                "<table bordered compact><tr><td colspan=\"2\">"
+                f"{html.escape(text, quote=False)}"
+                "</td></tr></table>"
+            )
+        },
+    }
     if markup:
-        payload: dict[str, Any] = {
-            "chat_id": user_id,
-            "rich_message": {
-                "html": (
-                    "<table bordered compact><tr><td colspan=\"2\">"
-                    f"{html.escape(text, quote=False)}"
-                    "</td></tr></table>"
-                )
-            },
-            "reply_markup": markup,
-        }
-        return "sendRichMessage", payload
-    return "sendMessage", {"chat_id": user_id, "text": text}
+        payload["reply_markup"] = markup
+    return "sendRichMessage", payload
 
 
 async def _notify_wallet_credit(db: Any, request_id: str) -> bool:
@@ -209,15 +208,17 @@ async def _notify_wallet_credit(db: Any, request_id: str) -> bool:
     time_minutes = _int(record.get("time_minutes", 0), 0)
     new_balance = _int(record.get("new_balance"), 0)
     payment_id = str(record.get("payment_id", ""))
+    utr = str(record.get("utr") or record.get("payment_reference") or "").strip()
+    reference_line = f" UTR: {utr}." if utr else f" Payment ID: {payment_id}."
     if user_id <= 0 or amount <= 0 or topup_type not in {"points", "time"}:
         return False
     if topup_type == "time":
         text = (f"Payment received: ₹{amount}. Your {time_minutes} minutes of access are ready. "
-                "The timer starts only when you tap Start Access.")
+                f"The timer starts only when you tap Start Access.{reference_line}")
         buttons = [[{"text": "Start Access", "callback_data": f"paid_access_start_{request_id}"}]]
     else:
         text = (f"Payment received: ₹{amount}. Added {amount} points to your wallet. "
-                f"Current balance: {new_balance}.")
+                f"Current balance: {new_balance}.{reference_line}")
         buttons = []
     markup = {"inline_keyboard": buttons} if buttons else None
     api_method, payload = _telegram_notification_request(user_id, text, markup)
@@ -270,6 +271,12 @@ async def process_qr_credited_event(db: Any, event_id: str,
         await _record_event(events, event_id, "incomplete_payload")
         return "incomplete_payload"
     qr_id, payment_id = qr.get("id"), payment.get("id")
+    acquirer_data = payment.get("acquirer_data")
+    acquirer_data = acquirer_data if isinstance(acquirer_data, dict) else {}
+    utr = str(
+        payment.get("utr") or payment.get("upi_transaction_id")
+        or acquirer_data.get("upi_transaction_id") or acquirer_data.get("rrn") or ""
+    ).strip()
     notes = qr.get("notes") if isinstance(qr.get("notes"), dict) else {}
     request_id = str(notes.get("deposit_request_id", ""))
     if (not isinstance(qr_id, str) or not re.fullmatch(r"qr_[A-Za-z0-9]+", qr_id)
@@ -354,9 +361,12 @@ async def process_qr_credited_event(db: Any, event_id: str,
     )
     await deposits.update_one(
         {"_id": request_id, "qr_id": qr_id},
-        {"$set": {"status": "paid", "payment_id": payment_id,
-                   "paid_at": time.time(), "new_balance": ledger.get("new_balance", 0),
-                   "payment_provider": "razorpay"}},
+        {"$set": {
+            "status": "paid", "payment_id": payment_id,
+            "paid_at": time.time(), "new_balance": ledger.get("new_balance", 0),
+            "payment_provider": "razorpay",
+            **({"utr": utr, "payment_reference": utr} if utr else {}),
+        }},
     )
     # Patch the legacy request map for existing bot reporting/recovery. This is
     # a dotted-field update; the bot's wallet credit guard remains authoritative.
@@ -365,10 +375,11 @@ async def process_qr_credited_event(db: Any, event_id: str,
         {"$set": {
             f"data.{request_id}.status": "paid",
             f"data.{request_id}.transaction_id": payment_id,
-            f"data.{request_id}.payment_reference": payment_id,
+            f"data.{request_id}.payment_reference": utr or payment_id,
             f"data.{request_id}.payment_provider": "razorpay",
             f"data.{request_id}.new_balance": ledger.get("new_balance", 0),
             f"data.{request_id}.paid_at": time.time(),
+            **({f"data.{request_id}.utr": utr} if utr else {}),
         }},
         upsert=True,
     )

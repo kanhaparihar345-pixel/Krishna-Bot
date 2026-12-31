@@ -10722,7 +10722,7 @@ async def firebasestatus_command(
     live_discovered_nodes = int(
         scan_telemetry_status.get("live_discovered_nodes", 0) or 0)
     status_report = (
-        f"🔥 <b>{fancy('Firebase Control Center')}</b>\n"
+        f"🔥 <b>{fancy('Firebase Center')}</b>\n"
         f"<i>{fancy('Real-time discovery and OTP operations dashboard')}</i>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"⚙️ <b>{scan_state}</b>  ·  <code>{scan_duration_text}</code>\n"
@@ -21181,11 +21181,17 @@ async def _finish_deposit(context: ContextTypes.DEFAULT_TYPE, request_id: str,
             if topup_type == "time" else
             payment_premium_emoji("transaction") + ' '
         )
+        reference_row = (
+            f'{payment_premium_emoji("transaction")} '
+            f"<b>{fancy('UTR / Payment Reference')}:</b> "
+            f"<code>{html.escape(payment_reference)}</code>\n"
+        )
         await context.bot.send_message(
             chat_id=chat_id,
             text=(f'{payment_premium_emoji("payment_received")} '
                   f"<b>{fancy('Payment Received')} · ₹{amount}</b>\n\n"
                   f"{reward_message}"
+                  f"{reference_row}"
                   f"{transaction_emoji}"
                   f"<b>{fancy('Transaction ID')}:</b> "
                   f"<code>{html.escape(transaction_id)}</code>"),
@@ -26955,7 +26961,23 @@ async def button_handler(
     elif data == "refer_menu":
         user_current_screen[user_id] = "other"
         refer_msg, refer_markup = build_referral_choice_prompt(user_id)
-        await safe_edit_message_html(query, refer_msg, refer_markup)
+        await safe_query_answer(query)
+        try:
+            await context.bot.send_photo(
+                chat_id=user_id,
+                photo="https://i.ibb.co/6JrDM3kD/file-1830.jpg",
+                caption=refer_msg,
+                parse_mode="HTML",
+                reply_markup=refer_markup,
+            )
+        except Exception as exc:
+            logger.warning("Referral photo menu failed (%s)", type(exc).__name__)
+            await safe_edit_message_html(query, refer_msg, refer_markup)
+            return
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
 
     elif data == "server_menu":
         current_bal = get_user_balance(user_id)
@@ -27411,7 +27433,16 @@ async def button_handler(
         context.user_data.pop("deposit_amt", None)
         context.user_data.pop("deposit_utr", None)
 
-        await show_main_menu(query, context, user_id, user_first_name, is_callback=True)
+        if getattr(query.message, "photo", None):
+            menu_sent = await show_main_menu(
+                query, context, user_id, user_first_name, is_callback=False)
+            if menu_sent:
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+        else:
+            await show_main_menu(query, context, user_id, user_first_name, is_callback=True)
         # Keep OTP/dashboard message deletion off the menu's response path.
         asyncio.create_task(clear_user_previous_messages(context, user_id))
     else:

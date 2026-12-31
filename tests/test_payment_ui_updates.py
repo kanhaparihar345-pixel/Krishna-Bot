@@ -46,6 +46,29 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         self.assertIn('fancy(referral_label)', prompt)
         self.assertIn('"Successful Referral" if successful_referral_count == 1', prompt)
 
+    def test_referral_menu_uses_photo_caption_and_back_returns_to_main_menu(self):
+        handler = function_source("button_handler")
+        referral_branch = handler.split('elif data == "refer_menu":', 1)[1].split(
+            'elif data == "server_menu":', 1)[0]
+        self.assertIn('photo="https://i.ibb.co/6JrDM3kD/file-1830.jpg"', referral_branch)
+        self.assertIn("caption=refer_msg", referral_branch)
+        self.assertIn("reply_markup=refer_markup", referral_branch)
+        self.assertIn("await query.message.delete()", referral_branch)
+        self.assertIn('if getattr(query.message, "photo", None):', handler)
+        self.assertIn("is_callback=False", handler)
+
+    def test_auto_payment_success_message_includes_verified_utr_reference(self):
+        finish = function_source("_finish_deposit")
+        self.assertIn("fancy('UTR / Payment Reference')", finish)
+        self.assertIn("html.escape(payment_reference)", finish)
+
+    def test_firebase_control_center_title_is_compact_without_copy_buttons(self):
+        report = SOURCE.split("status_report = (", 1)[1].split(
+            "\n    )\n    try:\n        keyboard", 1)[0]
+        self.assertIn("fancy('Firebase Center')", report)
+        self.assertNotIn('type="copy_text"', report)
+        self.assertNotIn("type='copy_text'", report)
+
     def test_main_app_otp_and_stats_screens_keep_separate_stat_rows(self):
         main_menu = function_source("show_main_menu")
         apps_menu = function_source("render_apps_otp_menu")

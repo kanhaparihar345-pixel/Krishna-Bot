@@ -133,34 +133,72 @@ from telegram.ext import ExtBot
 
 
 def telegram_copy_text_button(value: Any) -> Optional[str]:
-    """Build an inline native copy button for a short monospace cell value."""
+    """Build an inline native copy button for a short Number or SMS value."""
     raw_value = str(value if value is not None else "")
     plain_value = html.unescape(re.sub(r"<[^>]*>", "", raw_value))
     if not plain_value or len(plain_value) > 256:
         return None
     copy_text = html.escape(plain_value, quote=True)
     display_text = html.escape(plain_value, quote=False)
-    return (
-        f'<tg-button type="copy_text" text="{copy_text}">'
-        f'📋 {display_text}</tg-button>'
-    )
+    return f'<tg-button type="copy_text" text="{copy_text}">{display_text}</tg-button>'
 
 
 def telegram_rich_html_copy_buttons(rich_html: str) -> str:
-    """Replace short code values only inside existing Rich Table cells."""
-    def convert_cell(match: re.Match) -> str:
-        def convert_code(code_match: re.Match) -> str:
-            button = telegram_copy_text_button(code_match.group(1))
-            return button if button is not None else code_match.group(0)
+    """Copy only Number and SMS code values inside their existing table cells."""
+    message_label = re.compile(r"(?:message|sms|𝐌ᴇssᴀɢᴇ)\s*:?", re.IGNORECASE)
+    number_label = re.compile(r"(?:number|𝐍ᴜᴍʙᴇʀ)\s*:?", re.IGNORECASE)
 
-        cell_html = re.sub(
-            r"<code(?:\s[^>]*)?>(.*?)</code>", convert_code, match.group(2),
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        return match.group(1) + cell_html + match.group(3)
+    def visible(fragment: str) -> str:
+        return html.unescape(re.sub(r"<[^>]*>", "", fragment))
+
+    def convert_table(table_match: re.Match) -> str:
+        previous_row_is_message = False
+
+        def convert_row(row_match: re.Match) -> str:
+            nonlocal previous_row_is_message
+            row = row_match.group(0)
+            cells = list(re.finditer(
+                r"(<td\b[^>]*>)(.*?)(</td>)", row,
+                flags=re.IGNORECASE | re.DOTALL))
+            cell_texts = [visible(cell.group(2)) for cell in cells]
+            row_text = " ".join(cell_texts)
+            is_number_row = bool(number_label.search(row_text)) or (
+                len(cells) == 1 and "🚨" in row_text)
+            is_message_row = bool(message_label.search(row_text)) or (
+                len(cells) == 1 and any(icon in row_text for icon in ("💬", "😀")))
+
+            rebuilt = []
+            for index, cell in enumerate(cells):
+                cell_html = cell.group(2)
+                should_copy = (
+                    (is_number_row and (index > 0 or len(cells) == 1))
+                    or (is_message_row and (index > 0 or len(cells) == 1))
+                    or (previous_row_is_message and "<code" in cell_html.casefold())
+                )
+                if should_copy:
+                    def convert_code(code_match: re.Match) -> str:
+                        button = telegram_copy_text_button(code_match.group(1))
+                        return button if button is not None else code_match.group(0)
+
+                    cell_html = re.sub(
+                        r"<code(?:\s[^>]*)?>(.*?)</code>", convert_code, cell_html,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                rebuilt.append(cell.group(1) + cell_html + cell.group(3))
+
+            previous_row_is_message = (
+                is_message_row and not re.search(r"<code\b", row, re.IGNORECASE))
+            iterator = iter(rebuilt)
+            return re.sub(
+                r"<td\b[^>]*>.*?</td>", lambda _: next(iterator), row,
+                count=len(rebuilt), flags=re.IGNORECASE | re.DOTALL)
+
+        return re.sub(
+            r"<tr\b[^>]*>.*?</tr>", convert_row, table_match.group(0),
+            flags=re.IGNORECASE | re.DOTALL)
 
     return re.sub(
-        r"(<td\b[^>]*>)(.*?)(</td>)", convert_cell, str(rich_html or ""),
+        r"<table\b[^>]*>.*?</table>", convert_table, str(rich_html or ""),
         flags=re.IGNORECASE | re.DOTALL,
     )
 

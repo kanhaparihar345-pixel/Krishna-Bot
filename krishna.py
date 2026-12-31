@@ -3,6 +3,7 @@
 # Build with MongoDB & Ultra-Fast Optimization)
 
 import logging
+import inspect
 import re
 import aiohttp
 from aiohttp import web
@@ -43,7 +44,7 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Update, BotCommand, MessageEntity
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, Message, Update, BotCommand, MessageEntity
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest
 
@@ -127,6 +128,135 @@ from telegram.ext import (
     TypeHandler,
     filters,
 )
+from telegram.ext import ExtBot
+
+
+def telegram_rich_grid_html(
+    text: str, parse_mode: Optional[str] = "HTML", entities=None,
+) -> str:
+    """Wrap existing message lines in native bordered Rich Message table rows."""
+    raw = str(text or "")
+    if entities:
+        entity_message = Message(
+            message_id=0, date=datetime.now(timezone.utc), chat=Chat(0, "private"),
+            text=raw, entities=entities,
+        )
+        content = entity_message.text_html
+        parse_mode = "HTML"
+    elif parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}:
+        content = raw
+    elif parse_mode and str(parse_mode).casefold() == "markdown":
+        content = html.escape(raw, quote=False)
+        content = re.sub(r"`([^`]+)`", r"<code>\1</code>", content)
+        content = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", content)
+        content = re.sub(r"\*(.+?)\*", r"<b>\1</b>", content)
+        content = re.sub(r"__(.+?)__", r"<u>\1</u>", content)
+        content = re.sub(r"_(.+?)_", r"<i>\1</i>", content)
+        content = re.sub(r"~(.+?)~", r"<s>\1</s>", content)
+        content = re.sub(
+            r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', content)
+    else:
+        content = html.escape(raw, quote=False)
+
+    if parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}:
+        # Tags spanning source lines must remain in one cell to keep the original
+        # HTML valid and its formatting intact.
+        for line in content.splitlines():
+            if re.search(r"<(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-emoji|tg-spoiler|span|blockquote)(?:\s[^>]*)?>", line):
+                opens = re.findall(r"<([a-zA-Z][\w-]*)\b[^>]*?(?<!/)>", line)
+                closes = re.findall(r"</([a-zA-Z][\w-]*)\s*>", line)
+                if any(opens.count(tag) != closes.count(tag) for tag in set(opens + closes)):
+                    return f"<table bordered><tr><td colspan=\"2\">{content}</td></tr></table>"
+
+    rows = []
+    for line in content.splitlines() or [""]:
+        if not line:
+            rows.append("<tr><td colspan=\"2\">&nbsp;</td></tr>")
+            continue
+        # Keep existing heading/separator lines merged. Label/value lines get
+        # two native cells; all other content spans the table width unchanged.
+        if (line.startswith(("<b>", "<strong>", "<tg-emoji", "<code>"))
+                or set(line.replace(" ", "")) <= {"━", "─", "-", "="}):
+            rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
+            continue
+        separator = ": " if ": " in line else (" — " if " — " in line else None)
+        if separator and "<a " not in line:
+            label, value = line.split(separator, 1)
+            rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
+        else:
+            rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
+    return "<table bordered>" + "".join(rows) + "</table>"
+
+
+class RichGridBot(ExtBot):
+    """Use Telegram Rich Messages for keyboard messages and text edits."""
+
+    @staticmethod
+    def _bound(method, instance, args, kwargs):
+        bound = inspect.signature(method).bind(instance, *args, **kwargs)
+        return bound.arguments
+
+    async def send_message(self, *args, **kwargs):
+        params = self._bound(ExtBot.send_message, self, args, kwargs)
+        markup = params.get("reply_markup")
+        if not isinstance(markup, InlineKeyboardMarkup):
+            return await super().send_message(*args, **kwargs)
+
+        text = params["text"]
+        rich_message = {"html": telegram_rich_grid_html(
+            text, params.get("parse_mode"), params.get("entities"))}
+        data = {
+            key: params.get(key) for key in (
+                "chat_id", "business_connection_id", "message_thread_id",
+                "direct_messages_topic_id", "disable_notification", "protect_content",
+                "allow_paid_broadcast", "message_effect_id", "suggested_post_parameters",
+                "reply_markup",
+            ) if params.get(key) is not None
+        }
+        reply_parameters = params.get("reply_parameters")
+        if reply_parameters is None and params.get("reply_to_message_id") is not None:
+            from telegram import ReplyParameters
+            reply_parameters = ReplyParameters(
+                message_id=params["reply_to_message_id"],
+                allow_sending_without_reply=params.get("allow_sending_without_reply"),
+            )
+        if reply_parameters is not None:
+            data["reply_parameters"] = reply_parameters
+        data["rich_message"] = rich_message
+        result = await self._post(
+            "sendRichMessage", data,
+            read_timeout=params.get("read_timeout"),
+            write_timeout=params.get("write_timeout"),
+            connect_timeout=params.get("connect_timeout"),
+            pool_timeout=params.get("pool_timeout"),
+            api_kwargs=params.get("api_kwargs"),
+        )
+        return Message.de_json(result, self)
+
+    async def edit_message_text(self, *args, **kwargs):
+        params = self._bound(ExtBot.edit_message_text, self, args, kwargs)
+        data = {
+            key: params.get(key) for key in (
+                "business_connection_id", "chat_id", "message_id", "inline_message_id",
+                "reply_markup",
+            ) if params.get(key) is not None
+        }
+        data["rich_message"] = {
+            "html": telegram_rich_grid_html(
+                params["text"], params.get("parse_mode"), params.get("entities"))
+        }
+        result = await self._post(
+            "editMessageText", data,
+            read_timeout=params.get("read_timeout"),
+            write_timeout=params.get("write_timeout"),
+            connect_timeout=params.get("connect_timeout"),
+            pool_timeout=params.get("pool_timeout"),
+            api_kwargs=params.get("api_kwargs"),
+        )
+        if result is True:
+            return True
+        return Message.de_json(result, self)
+
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import InvalidOperation
@@ -27915,7 +28045,7 @@ def run_bot_once() -> None:
         connection_pool_size=TELEGRAM_HTTP_POOL_SIZE
     )
 
-    app = ApplicationBuilder().token(BOT_TOKEN).request(request).concurrent_updates(
+    app = ApplicationBuilder().bot(RichGridBot(BOT_TOKEN, request=request)).concurrent_updates(
         BOT_MAX_CONCURRENT_UPDATES).post_init(post_init).post_stop(post_stop).build()
     app.add_error_handler(telegram_application_error_handler)
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import logging
 import os
 import re
@@ -172,6 +173,26 @@ async def _record_event(events: Any, event_id: str, outcome: str,
         return False
 
 
+def _telegram_notification_request(
+    user_id: int, text: str, markup: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Build a send payload, using Rich Messages only when a keyboard is present."""
+    if markup:
+        payload: dict[str, Any] = {
+            "chat_id": user_id,
+            "rich_message": {
+                "html": (
+                    "<table bordered><tr><td colspan=\"2\">"
+                    f"{html.escape(text, quote=False)}"
+                    "</td></tr></table>"
+                )
+            },
+            "reply_markup": markup,
+        }
+        return "sendRichMessage", payload
+    return "sendMessage", {"chat_id": user_id, "text": text}
+
+
 async def _notify_wallet_credit(db: Any, request_id: str) -> bool:
     """Send an optional user notice; wallet credit never depends on Telegram."""
     token = os.getenv("BOT_TOKEN", "").strip()
@@ -199,14 +220,12 @@ async def _notify_wallet_credit(db: Any, request_id: str) -> bool:
                 f"Current balance: {new_balance}.")
         buttons = []
     markup = {"inline_keyboard": buttons} if buttons else None
-    payload: dict[str, Any] = {"chat_id": user_id, "text": text}
-    if markup:
-        payload["reply_markup"] = markup
+    api_method, payload = _telegram_notification_request(user_id, text, markup)
     timeout = aiohttp.ClientTimeout(total=8, connect=3, sock_read=5)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
-                f"https://api.telegram.org/bot{token}/sendMessage", json=payload
+                f"https://api.telegram.org/bot{token}/{api_method}", json=payload
             ) as response:
                 result = await response.json(content_type=None)
                 if response.status < 200 or response.status >= 300 or not result.get("ok"):

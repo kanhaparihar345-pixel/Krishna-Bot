@@ -1,0 +1,119 @@
+"""Regression tests for native Telegram Rich Message presentation routing."""
+
+import ast
+import asyncio
+import html
+import inspect
+import re
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity
+from telegram.ext import ExtBot
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "krishna.py"
+TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
+NODES = [
+    node for node in TREE.body
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    and node.name in {"telegram_rich_grid_html", "RichGridBot"}
+]
+NAMESPACE = {
+    "Optional": __import__("typing").Optional,
+    "html": html,
+    "inspect": inspect,
+    "re": re,
+    "datetime": datetime,
+    "timezone": timezone,
+    "InlineKeyboardMarkup": InlineKeyboardMarkup,
+    "Chat": Chat,
+    "Message": Message,
+    "ExtBot": ExtBot,
+}
+exec(compile(ast.Module(body=NODES, type_ignores=[]), str(SOURCE), "exec"), NAMESPACE)
+RichGridBot = NAMESPACE["RichGridBot"]
+telegram_rich_grid_html = NAMESPACE["telegram_rich_grid_html"]
+
+
+class RichMessagePresentationTests(unittest.TestCase):
+    def test_html_content_links_custom_emoji_and_variables_are_preserved(self):
+        source = (
+            '<b>ᴍᴀɪɴ ᴍᴇɴᴜ</b>\n'
+            '🔗 <a href="https://example.test/?code=abc&amp;x=1">Open</a>\n'
+            '<tg-emoji emoji-id="123">🎁</tg-emoji> User: <code>{user_id}</code>'
+        )
+        result = telegram_rich_grid_html(source, "HTML")
+        self.assertIn("<table bordered>", result)
+        self.assertIn('<a href="https://example.test/?code=abc&amp;x=1">Open</a>', result)
+        self.assertIn('<tg-emoji emoji-id="123">🎁</tg-emoji>', result)
+        self.assertIn("{user_id}", result)
+        self.assertIn("colspan=\"2\"", result)
+
+    def test_label_value_content_becomes_native_two_cell_rows(self):
+        result = telegram_rich_grid_html("Status: Active\nBalance: ₹25", "HTML")
+        self.assertIn("<td>Status</td><td>Active</td>", result)
+        self.assertIn("<td>Balance</td><td>₹25</td>", result)
+        self.assertEqual(result.count("<tr>"), 2)
+
+    def test_plain_dynamic_text_is_escaped_without_losing_value(self):
+        result = telegram_rich_grid_html("Value < 5 & user={id}", None)
+        self.assertIn("Value &lt; 5 &amp; user={id}", result)
+
+    def test_legacy_markdown_formatting_is_converted(self):
+        result = telegram_rich_grid_html("*Title* [Open](https://example.test)", "Markdown")
+        self.assertIn("<b>Title</b>", result)
+        self.assertIn('<a href="https://example.test">Open</a>', result)
+
+    def test_message_entities_keep_bold_and_clickable_url_formatting(self):
+        text = "Bold Open"
+        entities = [
+            MessageEntity("bold", offset=0, length=4),
+            MessageEntity("text_link", offset=5, length=4, url="https://example.test"),
+        ]
+        result = telegram_rich_grid_html(text, None, entities)
+        self.assertIn("<b>Bold</b>", result)
+        self.assertIn('<a href="https://example.test">Open</a>', result)
+
+    def test_send_rich_payload_keeps_original_inline_keyboard_object(self):
+        bot = RichGridBot("123456:TEST")
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Keep", callback_data="keep")]])
+        bot._post = AsyncMock(return_value={
+            "message_id": 5, "date": 1700000000,
+            "chat": {"id": 42, "type": "private"},
+        })
+        message = asyncio.run(bot.send_message(
+            42, "<b>Menu</b>\nBalance: 9", parse_mode="HTML", reply_markup=markup))
+        bot._post.assert_awaited_once()
+        endpoint, data = bot._post.await_args.args[:2]
+        self.assertEqual(endpoint, "sendRichMessage")
+        self.assertEqual(data["reply_markup"], markup)
+        self.assertEqual(data["rich_message"]["html"], telegram_rich_grid_html(
+            "<b>Menu</b>\nBalance: 9", "HTML"))
+        self.assertEqual(message.message_id, 5)
+
+    def test_edit_uses_rich_message_and_preserves_keyboard(self):
+        bot = RichGridBot("123456:TEST")
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Keep", callback_data="keep")]])
+        bot._post = AsyncMock(return_value=True)
+        result = asyncio.run(bot.edit_message_text(
+            "Balance: 9", chat_id=42, message_id=7, parse_mode="HTML",
+            reply_markup=markup))
+        endpoint, data = bot._post.await_args.args[:2]
+        self.assertEqual(endpoint, "editMessageText")
+        self.assertEqual(result, True)
+        self.assertEqual(data["reply_markup"], markup)
+        self.assertEqual(data["rich_message"]["html"], "<table bordered><tr><td>Balance</td><td>9</td></tr></table>")
+
+    def test_send_without_inline_keyboard_keeps_existing_standard_path(self):
+        bot = RichGridBot("123456:TEST")
+        with patch.object(ExtBot, "send_message", new=AsyncMock(return_value="unchanged")) as send:
+            result = asyncio.run(bot.send_message(42, "plain text"))
+        self.assertEqual(result, "unchanged")
+        send.assert_awaited_once_with(42, "plain text")
+
+
+if __name__ == "__main__":
+    unittest.main()

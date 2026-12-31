@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from deposit_server import create_app, payment_ledger_key
+from deposit_server import create_app, payment_ledger_key, _telegram_notification_request
 from razorpay_integration import is_captured_upi_payment
 
 
@@ -19,6 +19,24 @@ class _Result:
     def __init__(self, matched_count=0):
         self.matched_count = matched_count
         self.acknowledged = True
+
+
+class TelegramNotificationPayloadTests(unittest.TestCase):
+    def test_keyboard_notification_uses_native_table_without_changing_buttons(self):
+        keyboard = {"inline_keyboard": [[{
+            "text": "Start Access", "callback_data": "paid_access_start_abc",
+        }]]}
+        method, payload = _telegram_notification_request(
+            42, "Payment received: ₹50 & ready", keyboard)
+        self.assertEqual(method, "sendRichMessage")
+        self.assertEqual(payload["rich_message"]["html"],
+                         "<table bordered><tr><td colspan=\"2\">Payment received: ₹50 &amp; ready</td></tr></table>")
+        self.assertIs(payload["reply_markup"], keyboard)
+
+    def test_notification_without_keyboard_keeps_send_message_contract(self):
+        method, payload = _telegram_notification_request(42, "Balance updated", None)
+        self.assertEqual(method, "sendMessage")
+        self.assertEqual(payload, {"chat_id": 42, "text": "Balance updated"})
 
 
 class _DuplicateKey(Exception):

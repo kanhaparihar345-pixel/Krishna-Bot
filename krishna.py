@@ -263,32 +263,31 @@ def telegram_rich_grid_html(
     else:
         content = html.escape(raw, quote=False)
 
-    single_cell = False
-    if parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}:
-        # Tags spanning source lines must remain in one cell to keep the original
-        # HTML valid and its formatting intact.
-        for line in content.splitlines():
-            if re.search(r"<(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-emoji|tg-spoiler|span|blockquote)(?:\s[^>]*)?>", line):
-                opens = re.findall(r"<([a-zA-Z][\w-]*)\b[^>]*?(?<!/)>", line)
-                closes = re.findall(r"</([a-zA-Z][\w-]*)\s*>", line)
-                if any(opens.count(tag) != closes.count(tag) for tag in set(opens + closes)):
-                    single_cell = True
-                    break
-
     border_glyphs = str.maketrans("", "", "┌┐└┘├┤┬┴┼┏┓┗┛┣┫┳┻╋╔╗╚╝╠╣╦╩╬─━═│┃║╭╮╰╯╴╶╸╺")
     lines = []
+    pending_lines = []
+    pending_tag_balance = {}
     for original_line in content.splitlines():
         line = original_line.translate(border_glyphs).strip()
         # Ignore empty lines and standalone ASCII/Unicode divider strings.
         visible = re.sub(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler|span)\b[^>]*>", "", line)
         if not visible.strip() or re.fullmatch(r"[\s._=+*~\-‐‑‒–—―·•▪▫◦]+", visible):
             continue
-        lines.append(line)
+        pending_lines.append(line)
+        for closing, tag, attributes in re.findall(
+                r"<(\/)?([a-zA-Z][\w-]*)\b([^>]*)>", line):
+            if not closing and attributes.rstrip().endswith("/"):
+                continue
+            pending_tag_balance[tag] = pending_tag_balance.get(tag, 0) + (
+                -1 if closing else 1)
+        if all(balance == 0 for balance in pending_tag_balance.values()):
+            lines.append("\n".join(pending_lines))
+            pending_lines = []
+            pending_tag_balance = {}
+    if pending_lines:
+        lines.append("\n".join(pending_lines))
 
     rows = []
-    if single_cell:
-        cell_content = "\n".join(lines)
-        rows.append(f"<tr><td colspan=\"2\">{cell_content}</td></tr>")
 
     def fragment_tags_are_balanced(fragment: str) -> bool:
         opens = re.findall(r"<([a-zA-Z][\w-]*)\b[^>]*?(?<!/)>", fragment)
@@ -316,7 +315,7 @@ def telegram_rich_grid_html(
         )
 
     consumed_value_lines = set()
-    for line_index, line in enumerate([] if single_cell else lines):
+    for line_index, line in enumerate(lines):
         if line_index in consumed_value_lines:
             continue
         # Label/value lines get two native cells; all other content spans the
@@ -1299,6 +1298,31 @@ async def db_save_doc(collection, doc_id: str, data: Any) -> bool:
         return True
     except Exception as e:
         log_error_metric(f"DB Save Error [{doc_id}]: {e}")
+        return False
+
+
+async def persist_payment_request_cancellation(
+    request_id: str, user_id: int, cancelled_at: float,
+) -> bool:
+    """Atomically cancel one pending deposit without serializing the full cache."""
+    request_id = str(request_id)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request_id):
+        return False
+    request_path = f"data.{request_id}"
+    try:
+        result = await col_deposits.update_one(
+            {"_id": "deposit_requests",
+             f"{request_path}.user_id": int(user_id),
+             f"{request_path}.status": "pending"},
+            {"$set": {
+                f"{request_path}.status": "cancelled",
+                f"{request_path}.cancelled_at": float(cancelled_at),
+            }},
+        )
+        return bool(getattr(result, "matched_count", 0))
+    except Exception as exc:
+        log_error_metric(
+            f"Payment cancellation save error [{request_id}]: {exc}")
         return False
 
 
@@ -9612,9 +9636,9 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         fancy("Stats: Active") +
         "</b> <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal} | "
+        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
 
@@ -9685,7 +9709,7 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     )
     if apps:
         menu_text = (
-            f"{menu_header}<b>{fancy('Select an App to Receive OTP')}</b> 👇\n"
+            f"{menu_header}<b>{fancy('Select an App to Receive OTP')}</b> 👇 | "
             f"<i>Page:</i> <i>{page_idx + 1}/{total_pages}</i>"
         )
     else:
@@ -14041,6 +14065,7 @@ async def _live_ticker_background_job_impl(
                         return
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
+                    excess_time = format_referral_access_remaining(user_id) or "0m"
                     srv_display = html.escape(str(user_active_server_name.get(user_id, "Server 1")), quote=False)
                     number_lines = []
                     for position, multiple_obj in enumerate(user_multiple_numbers[user_id], 1):
@@ -14062,7 +14087,9 @@ async def _live_ticker_background_job_impl(
                         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> '
                         f'<b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {rem_time}\n'
                         f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> '
-                        f'<b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal} '
+                        f'<b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal}\n'
+                        f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> '
+                        f'<b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time} '
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     multiple_keyboard = InlineKeyboardMarkup([
@@ -14131,6 +14158,7 @@ async def _live_ticker_background_job_impl(
 
                     rem_time = get_remaining_session_time(user_id)
                     current_bal = get_user_balance(user_id)
+                    excess_time = format_referral_access_remaining(user_id) or "0m"
                     sim_clean = exact_source_clean_number(active_obj['sim']) or active_obj['sim']
                     dev_key = active_obj['key']
                     battery_lvl = active_obj.get('battery', 'N/A')
@@ -14182,7 +14210,8 @@ async def _live_ticker_background_job_impl(
                         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
                         "━━━━━━━━━━━━━━━━━━━━━━ \n"
                         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-                        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} "
+                        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal}\n"
+                        f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Access Time:')}</b> {excess_time} "
                         "━━━━━━━━━━━━━━━━━━━━━━"
                     )
                     try:
@@ -17578,6 +17607,7 @@ async def search_and_connect_device(
 
         sim_clean = exact_source_clean_number(real_sim_found) or real_sim_found
         rem_time = get_remaining_session_time(user_id)
+        excess_time = format_referral_access_remaining(user_id) or "0m"
         updated_bal = get_user_balance(user_id)
         dev_key = found_item['key']
         battery_lvl = found_item.get('battery', 'N/A')
@@ -17602,7 +17632,8 @@ async def search_and_connect_device(
             f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
             "━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()}) "
+            f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {updated_bal} (First OTP/session: -{get_otp_cost()})\n"
+            f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Access Time:')}</b> {excess_time} "
             "━━━━━━━━━━━━━━━━━━━━━━"
         )
         try:
@@ -18530,6 +18561,7 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
             f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> '
             f'<b>{fancy(f"{index}{ordinal}")}:</b> <code>{html.escape(str(sim), quote=False)}</code>')
     rem_time = get_remaining_session_time(user_id)
+    excess_time = format_referral_access_remaining(user_id) or "0m"
     current_bal = get_user_balance(user_id)
     safe_server = html.escape(str(srv_name), quote=False)
     text = (
@@ -18541,7 +18573,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         f'<tg-emoji emoji-id="6260359487589192449">➡️</tg-emoji> <b>sᴇʀᴠᴇʀ:</b> <code>{safe_server}</code>\n'
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> <b>ᴛɪᴍᴇ ʀᴇᴍᴀɪɴɪɴɢ:</b> {rem_time}\n'
-        f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal} '
+        f'<tg-emoji emoji-id="6262491371915973196">🚨</tg-emoji> <b>ʏᴏᴜʀ ʙᴀʟᴀɴᴄᴇ:</b> {current_bal}\n'
+        f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> <b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time} '
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
@@ -18798,6 +18831,7 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
 
     sim_clean = exact_source_clean_number(item['sim']) or item['sim']
     rem_time = get_remaining_session_time(user_id)
+    excess_time = format_referral_access_remaining(user_id) or "0m"
     current_bal = get_user_balance(user_id)
     dev_key = item['key']
     battery_lvl = item.get('battery', 'N/A')
@@ -18822,7 +18856,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         f"<tg-emoji emoji-id=\"6260359487589192449\">➡️</tg-emoji> <b>{fancy('Battery:')}</b> <code>{battery_lvl}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━ \n"
         f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Time Remaining:')}</b> {rem_time}\n"
-        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()}) "
+        f"<tg-emoji emoji-id=\"6262491371915973196\">🚨</tg-emoji> <b>{fancy('Your Balance:')}</b> {current_bal} (First OTP/session: -{get_otp_cost()})\n"
+        f"<tg-emoji emoji-id=\"5386367538735104399\">⌛</tg-emoji> <b>{fancy('Access Time:')}</b> {excess_time} "
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
     if not preserve_current:
@@ -19467,6 +19502,7 @@ def _render_leaderboard(snapshot: Dict[str, Any], user_id: int) -> str:
             f"{LEADERBOARD_EMOJIS['reward']} <b>{period_name} {LEADERBOARD_FONT['rewards']}</b>\n\n")
     for index, reward in enumerate(rewards, 1):
         text += f"{_leaderboard_rank_icon(index)} <b>{index}st</b> — ₹{reward:,}\n" if index == 1 else f"{_leaderboard_rank_icon(index)} <b>{index}nd</b> — ₹{reward:,}\n" if index == 2 else f"{_leaderboard_rank_icon(index)} <b>3rd</b> — ₹{reward:,}\n"
+    text += "<b>Live Participate</b>\n"
     text += "\n━━━━━━━━━━━━━━━━━━━━━━\n"
     for row in snapshot["rows"][:3]:
         name = html.escape(str(_leaderboard_display_name(row["user_id"])))
@@ -19487,7 +19523,6 @@ def _render_leaderboard(snapshot: Dict[str, Any], user_id: int) -> str:
              f"{LEADERBOARD_EMOJIS['standing']} <b>{LEADERBOARD_FONT['your']} {LEADERBOARD_FONT['standing']}</b>\n"
              f"{LEADERBOARD_EMOJIS['standing']} <b>{LEADERBOARD_FONT['rank']}:</b> {rank}\n"
              f"{LEADERBOARD_EMOJIS['standing']} <b>{LEADERBOARD_FONT['your']} {period_name} {LEADERBOARD_FONT['recharge']}:</b> ₹{recharge:,}\n\n"
-             f"{LEADERBOARD_EMOJIS['spark']} <b>Any Recharge Puts You On The Board!</b> {LEADERBOARD_EMOJIS['spark']}\n\n"
              f"{LEADERBOARD_EMOJIS['reset']} <b>{LEADERBOARD_FONT['resets']}:</b> {date_fmt(bounds['end'])} 00:00 IST")
     return text
 
@@ -21409,7 +21444,6 @@ async def send_manual_deposit_prompt(
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi_id)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
         f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
-        f'{payment_premium_emoji("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>\n'
         f'<i>Payment ke baad Enter UTR dabayein aur receipt ka screenshot submit karein.</i>')
     markup = InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Enter UTR"), callback_data=f"manual_utr_{request_id}")],
                                    [InlineKeyboardButton(deposit_button_label("Cancel Payment"), callback_data=f"cancel_payment_{request_id}")]])
@@ -21657,9 +21691,7 @@ async def send_deposit_qr_prompt(
         f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Auto (UPI {provider_account})\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(configured_upi)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
-        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
-        f'{payment_premium_emoji("warning")} <b>𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐄ɴᴛᴇʀ 𝐔𝐓𝐑 𝐃ᴀʙᴀʏᴇɪɴ.</b>\n'
-        f'{payment_premium_emoji("warning")} <b>𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ.</b>'
+        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>'
     )
     payment_keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
@@ -23588,25 +23620,16 @@ async def button_handler(
                 await safe_query_answer(query, fancy("Yeh payment session ab cancel nahi ho sakta."), show_alert=True)
                 return
             previous_info = dict(info)
-            info.update({"status": "cancelled", "cancelled_at": time.time()})
-            if not await db_save_doc(col_deposits, "deposit_requests", deposit_requests):
-                info.clear()
-                info.update(previous_info)
+            cancelled_at = time.time()
+            if not await persist_payment_request_cancellation(
+                    request_id, user_id, cancelled_at):
                 await safe_query_answer(query, fancy("Cancel save nahi hua. Thodi der baad try karein."), show_alert=True)
                 return
-
-        if previous_info.get("mode") == "razorpay" and previous_info.get("provider_qr_id"):
-            try:
-                await close_qr(str(previous_info["provider_qr_id"]))
-            except Exception as exc:
-                logger.warning("Razorpay QR cancel close failed (%s)", type(exc).__name__)
-            try:
-                await db["razorpay_deposits"].update_one(
-                    {"_id": request_id, "status": "pending"},
-                    {"$set": {"status": "cancelled", "cancelled_at": time.time()}},
-                )
-            except Exception as exc:
-                logger.warning("Razorpay cancel status save failed (%s)", type(exc).__name__)
+            info.update({"status": "cancelled", "cancelled_at": cancelled_at})
+        try:
+            await safe_query_answer(query, fancy("Payment session cancel ho gaya."))
+        except Exception:
+            pass
 
         if (user_search_state.get(user_id) == "waiting_deposit_utr"
                 and context.user_data.get("deposit_request_id") == request_id):
@@ -23621,10 +23644,6 @@ async def button_handler(
             f"{fancy('Request ID:')} <code>{html.escape(request_id)}</code>\n"
             f"{fancy('Aapne payment session cancel kar diya hai.')}"
         )
-        try:
-            await safe_query_answer(query, fancy("Payment session cancel ho gaya."))
-        except Exception:
-            pass
         clicked_qr_message = bool(
             query.message
             and str(query.message.message_id) == str(previous_info.get("message_id", ""))
@@ -23650,6 +23669,18 @@ async def button_handler(
                 )
             except Exception as exc:
                 logger.warning("Canceled QR message update failed (%s)", type(exc).__name__)
+        if previous_info.get("mode") == "razorpay" and previous_info.get("provider_qr_id"):
+            try:
+                await close_qr(str(previous_info["provider_qr_id"]))
+            except Exception as exc:
+                logger.warning("Razorpay QR cancel close failed (%s)", type(exc).__name__)
+            try:
+                await db["razorpay_deposits"].update_one(
+                    {"_id": request_id, "status": "pending"},
+                    {"$set": {"status": "cancelled", "cancelled_at": time.time()}},
+                )
+            except Exception as exc:
+                logger.warning("Razorpay cancel status save failed (%s)", type(exc).__name__)
         return
 
     if data == "referral_access_start":
@@ -24771,9 +24802,9 @@ async def button_handler(
 
         stats_msg = (
             f"<tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> <b>{fancy('Krishna X Otps Stats')}</b> <tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> ━━━━━━━━━━━━━━━━━━━━━━ \n"
-            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Total Users:')}</b> {total_users_count}\n"
+            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Total Users:')}</b> {total_users_count} | "
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Your OTPs:')}</b> {user_otps_val}\n"
-            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Uptime:')}</b> 99.99% \n"
+            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Uptime:')}</b> 99.99% | "
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Live Numbers:')}</b> {total_live_numbers}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━"
         )

@@ -1,0 +1,103 @@
+"""Regression tests for requested payment and UI follow-up changes."""
+
+import ast
+import asyncio
+import re
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+
+SOURCE_PATH = Path(__file__).resolve().parents[1] / "krishna.py"
+SOURCE = SOURCE_PATH.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+def function_node(name):
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    raise AssertionError(f"Missing function {name}")
+
+
+def function_source(name):
+    return ast.get_source_segment(SOURCE, function_node(name))
+
+
+class PaymentAndUiFollowUpTests(unittest.TestCase):
+    def test_requested_payment_warnings_are_removed_from_both_qr_builders(self):
+        manual = function_source("send_manual_deposit_prompt")
+        automatic = function_source("send_deposit_qr_prompt")
+        for builder in (manual, automatic):
+            with self.subTest(builder=builder[:40]):
+                self.assertNotIn("𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐄ɴᴛᴇʀ 𝐔𝐓𝐑", builder)
+                self.assertNotIn("𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐏ᴀʏᴍᴇɴᴛ 𝐖ɪᴛʜɪɴ 𝐓ʜᴇ 𝐓ɪᴍᴇ 𝐋ɪᴍɪᴛ", builder)
+
+    def test_number_dashboards_show_access_time_in_single_grid_and_multiple_modes(self):
+        self.assertGreaterEqual(
+            SOURCE.count('format_referral_access_remaining(user_id) or "0m"'), 6)
+        self.assertGreaterEqual(SOURCE.count("fancy('Access Time:')"), 2)
+        self.assertIn("<b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time}", SOURCE)
+
+    def test_main_app_otp_and_stats_screens_use_wider_paired_rows(self):
+        main_menu = function_source("show_main_menu")
+        apps_menu = function_source("render_apps_otp_menu")
+        button_handler = function_source("button_handler")
+        stats = button_handler.split('elif data == "show_stats":', 1)[1].split(
+            'elif data == "number_history":', 1)[0]
+        self.assertIn("{current_bal} | ", main_menu)
+        self.assertIn("👇 | ", apps_menu)
+        self.assertIn("{total_users_count} | ", stats)
+        self.assertIn("{total_live_numbers}", stats)
+
+    def test_leaderboard_has_live_participate_between_rewards_and_live_rows(self):
+        board = function_source("_render_leaderboard")
+        self.assertNotIn("Any Recharge Puts You On The Board!", board)
+        participate = board.index('text += "<b>Live Participate</b>\\n"')
+        live_rows = board.index('for row in snapshot["rows"][:3]:')
+        self.assertLess(participate, live_rows)
+
+    def test_cancellation_persists_only_the_owned_pending_request_atomically(self):
+        calls = []
+
+        class Collection:
+            async def update_one(self, query, update):
+                calls.append((query, update))
+                return SimpleNamespace(matched_count=1)
+
+        namespace = {
+            "re": re,
+            "col_deposits": Collection(),
+            "log_error_metric": lambda _message: None,
+        }
+        node = function_node("persist_payment_request_cancellation")
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE_PATH), "exec"), namespace)
+        self.assertTrue(asyncio.run(namespace["persist_payment_request_cancellation"](
+            "M123ABC", 55, 1234.5)))
+        query, update = calls[0]
+        self.assertEqual(query["_id"], "deposit_requests")
+        self.assertEqual(query["data.M123ABC.user_id"], 55)
+        self.assertEqual(query["data.M123ABC.status"], "pending")
+        self.assertEqual(update["$set"]["data.M123ABC.status"], "cancelled")
+        self.assertEqual(update["$set"]["data.M123ABC.cancelled_at"], 1234.5)
+        self.assertFalse(asyncio.run(namespace["persist_payment_request_cancellation"](
+            "bad.request.id", 55, 1234.5)))
+        self.assertEqual(len(calls), 1)
+
+    def test_cancel_callback_acknowledges_before_provider_close_and_uses_atomic_save(self):
+        handler = function_source("button_handler")
+        cancel_branch = handler.split('if data.startswith("cancel_payment_"):', 1)[1].split(
+            'if data == "referral_access_start":', 1)[0]
+        self.assertIn("persist_payment_request_cancellation(", cancel_branch)
+        self.assertNotIn('db_save_doc(col_deposits, "deposit_requests", deposit_requests)', cancel_branch)
+        self.assertLess(
+            cancel_branch.index('fancy("Payment session cancel ho gaya.")'),
+            cancel_branch.index("await close_qr("))
+        self.assertLess(
+            cancel_branch.index("await query.edit_message_caption("),
+            cancel_branch.index("await close_qr("))
+
+
+if __name__ == "__main__":
+    unittest.main()

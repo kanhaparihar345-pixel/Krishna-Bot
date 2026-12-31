@@ -318,6 +318,27 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("<table bordered>", result)
         self.assertNotIn("compact", result)
 
+    def test_multiline_sms_body_does_not_collapse_notification_rows(self):
+        source = (
+            "<b>🔔 New SMS Found 🔔</b>\n"
+            "<b>👉 User:</b> Nandan\n"
+            "<b>👉 ID:</b> <code>9084229702</code>\n"
+            "👉<b>Service:</b> <code>General</code>\n"
+            "<b>✅ Server Name</b> Server 8\n"
+            "🚨 <code>+919876543210</code>\n"
+            "✉️ <code>57273200</code>\n"
+            "🔜 <code>31-12-2026 11:13</code>\n"
+            "<b>➡️ OTP:</b> <code>123456</code>\n"
+            "💬 <code>first SMS line\nsecond SMS line</code>"
+        )
+        result = telegram_rich_grid_html(source, "HTML")
+        self.assertEqual(result.count("<tr>"), 10)
+        self.assertIn("<td><b>👉 User:</b></td><td>Nandan</td>", result)
+        self.assertIn("<td><b>✅ Server Name</b></td><td>Server 8</td>", result)
+        self.assertIn(
+            "<td colspan=\"2\">💬 <code>first SMS line\nsecond SMS line</code></td>",
+            result)
+
     def test_plain_dynamic_text_is_escaped_without_losing_value(self):
         result = telegram_rich_grid_html("Value < 5 & user={id}", None)
         self.assertIn("Value &lt; 5 &amp; user={id}", result)

@@ -4,14 +4,18 @@ import ast
 import asyncio
 import html
 import inspect
+import json
 import re
 import unittest
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, MessageEntity
 from telegram.ext import ExtBot
+from telegram.request import RequestData
+from telegram.request._requestparameter import RequestParameter
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "krishna.py"
@@ -29,6 +33,9 @@ NAMESPACE = {
     "datetime": datetime,
     "timezone": timezone,
     "InlineKeyboardMarkup": InlineKeyboardMarkup,
+    "InputMediaPhoto": InputMediaPhoto,
+    "RequestData": RequestData,
+    "RequestParameter": RequestParameter,
     "Chat": Chat,
     "Message": Message,
     "ExtBot": ExtBot,
@@ -46,7 +53,8 @@ class RichMessagePresentationTests(unittest.TestCase):
             '<tg-emoji emoji-id="123">🎁</tg-emoji> User: <code>{user_id}</code>'
         )
         result = telegram_rich_grid_html(source, "HTML")
-        self.assertIn("<table bordered compact>", result)
+        self.assertIn("<table bordered>", result)
+        self.assertNotIn("compact", result)
         self.assertIn('<a href="https://example.test/?code=abc&amp;x=1">Open</a>', result)
         self.assertIn('<tg-emoji emoji-id="123">🎁</tg-emoji>', result)
         self.assertIn("{user_id}", result)
@@ -114,6 +122,33 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn(f"<td colspan=\"2\">{long_line}</td>", result)
         self.assertNotIn("<td>This is</td>", result)
 
+    def test_centered_heading_and_compact_newline_label_value_rows(self):
+        result = telegram_rich_grid_html(
+            "<b>Centered heading</b>\n"
+            "<b>Balance:</b>\n170\n"
+            "✅ <b>Server Name</b> Server 8\n"
+            "👉 <b>Service:</b>General\n"
+            "👉 <b>User:</b> <b>Sujan</b>\n"
+            "<i>Page:</i>\n1/5",
+            "HTML",
+        )
+        self.assertIn(
+            '<td colspan="2" align="center"><b>Centered heading</b></td>', result)
+        self.assertIn("<td><b>Balance:</b></td><td>170</td>", result)
+        self.assertIn("<td>✅ <b>Server Name</b></td><td>Server 8</td>", result)
+        self.assertIn("<td>👉 <b>Service:</b></td><td>General</td>", result)
+        self.assertIn("<td>👉 <b>User:</b></td><td><b>Sujan</b></td>", result)
+        self.assertIn("<td><i>Page:</i></td><td>1/5</td>", result)
+
+    def test_number_and_leaderboard_screens_keep_compact_table_padding(self):
+        number_result = telegram_rich_grid_html(
+            '<tg-emoji emoji-id="6262736541534131955">👉</tg-emoji> '
+            "<b>Your Number</b>", "HTML")
+        leaderboard_result = telegram_rich_grid_html(
+            "<b>Weekly 𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ</b>", "HTML")
+        self.assertIn("<table bordered compact>", number_result)
+        self.assertIn("<table bordered compact>", leaderboard_result)
+
     def test_unicode_borders_dividers_and_blank_lines_are_removed(self):
         source = (
             "┌──────────────────────┐\n\n"
@@ -144,7 +179,8 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(result.count("<tr>"), 1)
         self.assertIn("<b>Title\nBody</b>", result)
         self.assertNotIn("━", result)
-        self.assertIn("<table bordered compact>", result)
+        self.assertIn("<table bordered>", result)
+        self.assertNotIn("compact", result)
 
     def test_plain_dynamic_text_is_escaped_without_losing_value(self):
         result = telegram_rich_grid_html("Value < 5 & user={id}", None)
@@ -182,6 +218,30 @@ class RichMessagePresentationTests(unittest.TestCase):
             "<b>Menu</b>\nBalance: 9", "HTML"))
         self.assertEqual(message.message_id, 5)
 
+    def test_qr_photo_caption_uses_native_table_and_keeps_keyboard(self):
+        bot = RichGridBot("123456:TEST")
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("Keep", callback_data="keep")]])
+        request_post = AsyncMock(return_value={
+            "message_id": 8, "date": 1700000000,
+            "chat": {"id": 42, "type": "private"},
+        })
+        bot._request[1].post = request_post
+        photo = BytesIO(b"qr-image-bytes")
+        photo.name = "qr.png"
+        message = asyncio.run(bot.send_photo(
+            42, photo=photo, caption="<b>UPI:</b> merchant@upi",
+            parse_mode="HTML", reply_markup=markup))
+        request_post.assert_awaited_once()
+        request = request_post.await_args.kwargs["request_data"]
+        rich_message = json.loads(request.json_parameters["rich_message"])
+        self.assertEqual(request_post.await_args.kwargs["url"].rsplit("/", 1)[-1], "sendRichMessage")
+        self.assertEqual(rich_message["media"][0]["id"], "qr_photo")
+        self.assertIn('<img src="tg://photo?id=qr_photo"/>', rich_message["html"])
+        self.assertIn("<td><b>UPI:</b></td><td>merchant@upi</td>", rich_message["html"])
+        self.assertEqual(request.parameters["reply_markup"], markup.to_dict())
+        self.assertTrue(request.multipart_data)
+        self.assertEqual(message.message_id, 8)
+
     def test_edit_uses_rich_message_and_preserves_keyboard(self):
         bot = RichGridBot("123456:TEST")
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("Keep", callback_data="keep")]])
@@ -193,7 +253,7 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(endpoint, "editMessageText")
         self.assertEqual(result, True)
         self.assertEqual(data["reply_markup"], markup)
-        self.assertEqual(data["rich_message"]["html"], "<table bordered compact><tr><td>Balance:</td><td>9</td></tr></table>")
+        self.assertEqual(data["rich_message"]["html"], "<table bordered><tr><td>Balance:</td><td>9</td></tr></table>")
 
     def test_send_without_inline_keyboard_keeps_existing_standard_path(self):
         bot = RichGridBot("123456:TEST")

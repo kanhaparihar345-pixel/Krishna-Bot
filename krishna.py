@@ -44,9 +44,10 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, Message, Update, BotCommand, MessageEntity
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, InputMediaPhoto, Message, Update, BotCommand, MessageEntity
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
-from telegram.request import HTTPXRequest
+from telegram.request import HTTPXRequest, RequestData
+from telegram.request._requestparameter import RequestParameter
 
 
 async def safe_query_answer(query: Any, text: str = "", **kwargs: Any) -> bool:
@@ -190,9 +191,26 @@ def telegram_rich_grid_html(
         closes = re.findall(r"</([a-zA-Z][\w-]*)\s*>", fragment)
         return all(opens.count(tag) == closes.count(tag) for tag in set(opens + closes))
 
-    for line in ([] if single_cell else lines):
+    def merged_row(line: str, centered: bool = False) -> str:
+        align = ' align="center"' if centered else ""
+        return f"<tr><td colspan=\"2\"{align}>{line}</td></tr>"
+
+    def is_label_only(fragment: str) -> bool:
+        visible = re.sub(r"<[^>]*>", "", fragment).rstrip()
+        return bool(re.search(r"(?::| [—-])$", visible))
+
+    consumed_value_lines = set()
+    for line_index, line in enumerate([] if single_cell else lines):
+        if line_index in consumed_value_lines:
+            continue
         # Label/value lines get two native cells; all other content spans the
         # table width unchanged. Decorative separators were removed above.
+        visible_text = re.sub(r"<[^>]*>", "", line)
+        headline = (
+            bool(re.search(r"<(?:b|strong)>", line))
+            and len(visible_text) <= 64
+            and not re.search(r"[:—-]", visible_text)
+        )
         if " | " in line and "<a " not in line:
             left, right = line.split(" | ", 1)
             if (len(re.sub(r"<[^>]*>", "", line)) <= 64
@@ -200,30 +218,58 @@ def telegram_rich_grid_html(
                     and fragment_tags_are_balanced(right.strip())):
                 rows.append(f"<tr><td>{left.strip()}</td><td>{right.strip()}</td></tr>")
             else:
-                rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
+                rows.append(merged_row(line, headline))
             continue
         visible_length = len(re.sub(r"<[^>]*>", "", line))
         label = value = None
         if "<a " not in line:
-            closing_tags = r"((?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*?)"
-            colon_match = re.search(r":" + closing_tags + r"\s+", line)
+            closing_tags = r"(?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*"
+            colon_match = re.search(
+                r":(" + closing_tags + r")[ \t]+(?=\S)|:(" + closing_tags
+                + r")(?=[^\s<])|:(?=[^ \t<])", line)
             dash_match = None if colon_match else re.search(
-                r"\s+([—-])" + closing_tags + r"\s+", line)
+                r"\s+([—-])(" + closing_tags + r")\s+", line)
+            bold_boundary = None if colon_match or dash_match else re.search(
+                r"</(?:b|strong)>\s+(?=\S)", line)
             if colon_match:
-                label = line[:colon_match.start()] + ":" + colon_match.group(1)
+                closing = colon_match.group(1) or colon_match.group(2) or ""
+                label = line[:colon_match.start()] + ":" + closing
                 value = line[colon_match.end():]
             elif dash_match:
                 label = line[:dash_match.start()] + " " + dash_match.group(1) + dash_match.group(2)
                 value = line[dash_match.end():]
+            elif bold_boundary:
+                candidate_label = line[:bold_boundary.end()].strip()
+                candidate_value = line[bold_boundary.end():].strip()
+                if (re.search(r"<(?:b|strong)>", candidate_label)
+                        and not candidate_value.startswith("<tg-emoji")
+                        and re.search(r"[\w]", re.sub(r"<[^>]*>", "", candidate_value))):
+                    label, value = candidate_label, candidate_value
+            if label is None:
+                if is_label_only(line) and line_index + 1 < len(lines):
+                    candidate = lines[line_index + 1]
+                    candidate_length = len(re.sub(r"<[^>]*>", "", candidate))
+                    if (0 < candidate_length <= 64 and not is_label_only(candidate)
+                            and fragment_tags_are_balanced(line)
+                            and fragment_tags_are_balanced(candidate)):
+                        rows.append(
+                            f"<tr><td>{line}</td><td>{candidate}</td></tr>")
+                        consumed_value_lines.add(line_index + 1)
+                        continue
         if (label is not None and visible_length <= 64
                 and fragment_tags_are_balanced(label)
                 and fragment_tags_are_balanced(value)):
             rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
         else:
-            rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
+            rows.append(merged_row(line, headline))
     if not rows:
         rows.append("<tr><td colspan=\"2\"></td></tr>")
-    return "<table bordered compact>" + "".join(rows) + "</table>"
+    preserve_compact = (
+        "6262736541534131955" in raw
+        or "𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ" in raw
+    )
+    table_attributes = " bordered compact" if preserve_compact else " bordered"
+    return f"<table{table_attributes}>" + "".join(rows) + "</table>"
 
 
 class RichGridBot(ExtBot):
@@ -268,6 +314,60 @@ class RichGridBot(ExtBot):
             connect_timeout=params.get("connect_timeout"),
             pool_timeout=params.get("pool_timeout"),
             api_kwargs=params.get("api_kwargs"),
+        )
+        return Message.de_json(result, self)
+
+    async def send_photo(self, *args, **kwargs):
+        params = self._bound(ExtBot.send_photo, self, args, kwargs)
+        markup = params.get("reply_markup")
+        caption = params.get("caption")
+        if not isinstance(markup, InlineKeyboardMarkup) or not caption:
+            return await super().send_photo(*args, **kwargs)
+
+        media = InputMediaPhoto(
+            media=params["photo"], has_spoiler=params.get("has_spoiler"),
+            show_caption_above_media=params.get("show_caption_above_media"),
+        )
+        media_payload, upload_files = RequestParameter._value_and_input_files_from_input(media)
+        rich_message = {
+            "html": '<img src="tg://photo?id=qr_photo"/>' + telegram_rich_grid_html(
+                caption, params.get("parse_mode"), params.get("caption_entities")),
+            "media": [{"id": "qr_photo", "media": media_payload}],
+        }
+        data = {
+            key: params.get(key) for key in (
+                "chat_id", "business_connection_id", "message_thread_id",
+                "direct_messages_topic_id", "disable_notification", "protect_content",
+                "allow_paid_broadcast", "message_effect_id", "suggested_post_parameters",
+                "reply_markup", "reply_parameters",
+            ) if params.get(key) is not None
+        }
+        reply_parameters = params.get("reply_parameters")
+        if reply_parameters is None and params.get("reply_to_message_id") is not None:
+            from telegram import ReplyParameters
+            reply_parameters = ReplyParameters(
+                message_id=params["reply_to_message_id"],
+                allow_sending_without_reply=params.get("allow_sending_without_reply"),
+            )
+            data["reply_parameters"] = reply_parameters
+        data["rich_message"] = rich_message
+        if params.get("api_kwargs"):
+            data.update(params["api_kwargs"])
+        self._insert_defaults(data)
+        parameters = [
+            RequestParameter.from_input(key, value)
+            for key, value in data.items() if value is not None
+        ]
+        if upload_files:
+            parameters.append(RequestParameter(
+                name="qr_photo_upload", value=None, input_files=upload_files))
+        request_data = RequestData(parameters=parameters)
+        result = await self._request[1].post(
+            url=f"{self._base_url}/sendRichMessage", request_data=request_data,
+            read_timeout=params.get("read_timeout"),
+            write_timeout=params.get("write_timeout"),
+            connect_timeout=params.get("connect_timeout"),
+            pool_timeout=params.get("pool_timeout"),
         )
         return Message.de_json(result, self)
 
@@ -9454,7 +9554,7 @@ async def render_apps_otp_menu(query: Any, context: ContextTypes.DEFAULT_TYPE,
     if apps:
         menu_text = (
             f"{menu_header}<b>{fancy('Select an App to Receive OTP')}</b> 👇\n"
-            f"<i>Page {page_idx + 1}/{total_pages} · ⭐ Official pins for everyone · 📌 Your personal pins · 8 apps per page</i>"
+            f"<i>Page:</i> <i>{page_idx + 1}/{total_pages}</i>"
         )
     else:
         menu_text = f"{menu_header}<b>No apps available yet.</b>"

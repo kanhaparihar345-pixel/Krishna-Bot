@@ -191,8 +191,16 @@ def telegram_rich_grid_html(
                 ):
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
             continue
+        if " | " in line and "<a " not in line:
+            left, right = line.split(" | ", 1)
+            if len(re.sub(r"<[^>]*>", "", line)) <= 64:
+                rows.append(f"<tr><td>{left.strip()}</td><td>{right.strip()}</td></tr>")
+            else:
+                rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
+            continue
         separator = ": " if ": " in line else (" — " if " — " in line else None)
-        if separator and "<a " not in line:
+        visible_length = len(re.sub(r"<[^>]*>", "", line))
+        if separator and visible_length <= 64 and "<a " not in line:
             label, value = line.split(separator, 1)
             rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
         else:

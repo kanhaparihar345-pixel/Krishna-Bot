@@ -58,6 +58,28 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("<td>Balance</td><td>₹25</td>", result)
         self.assertEqual(result.count("<tr>"), 2)
 
+    def test_side_by_side_balance_values_get_a_center_divider(self):
+        result = telegram_rich_grid_html("Balance: 120 | Balance: 80", "HTML")
+        self.assertIn("<td>Balance: 120</td><td>Balance: 80</td>", result)
+
+    def test_long_paired_text_remains_a_merged_full_width_row(self):
+        long_line = (
+            "This is a long explanatory sentence on the left side | and this is "
+            "another long explanatory sentence on the right side."
+        )
+        result = telegram_rich_grid_html(long_line, "HTML")
+        self.assertIn(f"<td colspan=\"2\">{long_line}</td>", result)
+        self.assertNotIn("<td>This is a long", result)
+
+    def test_long_label_sentence_remains_a_merged_full_width_row(self):
+        long_line = (
+            "This is a deliberately long explanatory status line that should remain "
+            "one full-width row: keep the entire description together."
+        )
+        result = telegram_rich_grid_html(long_line, "HTML")
+        self.assertIn(f"<td colspan=\"2\">{long_line}</td>", result)
+        self.assertNotIn("<td>This is</td>", result)
+
     def test_unicode_borders_dividers_and_blank_lines_are_removed(self):
         source = (
             "┌──────────────────────┐\n\n"

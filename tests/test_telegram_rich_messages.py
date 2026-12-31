@@ -32,6 +32,7 @@ NAMESPACE = {
     "Any": __import__("typing").Any,
     "Optional": __import__("typing").Optional,
     "html": html,
+    "json": json,
     "inspect": inspect,
     "re": re,
     "datetime": datetime,
@@ -430,6 +431,28 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(
             broadcast_message_rich_html(message),
             "<table bordered><tr><td>A</td></tr></table>")
+
+    def test_json_encoded_rich_message_html_is_extracted(self):
+        message = type("Incoming", (), {
+            "api_kwargs": {"rich_message": json.dumps({
+                "html": "<table bordered><tr><td>Rich</td></tr></table>"})}
+        })()
+        self.assertEqual(
+            broadcast_message_rich_html(message),
+            "<table bordered><tr><td>Rich</td></tr></table>")
+
+    def test_table_broadcast_uses_native_rich_sender_as_primary_path(self):
+        worker = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "run_broadcast_background")
+        worker_source = ast.get_source_segment(SOURCE.read_text(encoding="utf-8"), worker)
+        primary_sender = worker_source.split(
+            "async def send_primary() -> None:", 1)[1].split("\n\n                try:", 1)[0]
+        self.assertIn("re.search(r\"<table\\b\"", primary_sender)
+        self.assertIn("await bot.send_rich_message(", primary_sender)
+        self.assertIn("await send_primary()", worker_source)
+        self.assertIn("await copy_source()", primary_sender)
 
     def test_qr_photo_caption_uses_native_table_and_keeps_keyboard(self):
         bot = RichGridBot("123456:TEST")

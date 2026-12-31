@@ -14537,6 +14537,11 @@ def broadcast_message_rich_html(message: Any) -> Optional[str]:
     if not isinstance(rich, dict):
         api_kwargs = getattr(message, "api_kwargs", None)
         rich = api_kwargs.get("rich_message") if isinstance(api_kwargs, dict) else None
+    if isinstance(rich, str):
+        try:
+            rich = json.loads(rich)
+        except (TypeError, ValueError):
+            return None
     if isinstance(rich, dict):
         content = rich.get("html")
         return content if isinstance(content, str) and content.strip() else None
@@ -22345,15 +22350,25 @@ async def run_broadcast_background(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
                             message_ids=source_message_ids)
 
+                async def send_primary() -> None:
+                    if (isinstance(source_fallback_rich_html, str)
+                            and re.search(r"<table\b", source_fallback_rich_html,
+                                          flags=re.IGNORECASE)):
+                        await bot.send_rich_message(
+                            chat_id=int(uid_str), rich_html=source_fallback_rich_html,
+                            reply_markup=source_reply_markup)
+                    else:
+                        await copy_source()
+
                 try:
-                    await copy_source()
+                    await send_primary()
                 except RetryAfter as exc:
                     retry_after = exc.retry_after
                     if isinstance(retry_after, timedelta):
                         retry_after = retry_after.total_seconds()
                     await asyncio.sleep(max(0.0, float(retry_after)))
                     await wait_for_broadcast_send_slot(message_weight)
-                    await copy_source()
+                    await send_primary()
                 except Exception as copy_exc:
                     delivered = False
                     # A stale/unsupported source inline keyboard must not block

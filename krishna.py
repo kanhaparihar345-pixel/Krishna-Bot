@@ -7358,6 +7358,15 @@ def build_referral_choice_prompt(user_id: int) -> tuple[str, InlineKeyboardMarku
         "text": f"Join the bot with my link; I get +{time_reward} of access after a successful referral.",
     })
     refs_count = referral_data.get("users", {}).get(str(user_id), {}).get("refs", 0)
+    try:
+        successful_referral_count = max(0, int(refs_count or 0))
+    except (TypeError, ValueError, OverflowError):
+        successful_referral_count = 0
+    referral_count_text = str(successful_referral_count).translate(
+        str.maketrans("0123456789", "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"))
+    referral_label = (
+        "Successful Referral" if successful_referral_count == 1
+        else "Successful Referrals")
     text = (
         '<tg-emoji emoji-id="6066677568008887626">🚨</tg-emoji> '
         '<b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐑ᴇғᴇʀʀᴀʟ 𝐋ɪɴᴋ</b> '
@@ -7371,9 +7380,8 @@ def build_referral_choice_prompt(user_id: int) -> tuple[str, InlineKeyboardMarku
         f'<b>+{time_reward} 𝐓ɪᴍᴇ 𝐋ɪɴᴋ</b>\n'
         f'<code>{time_link}</code>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n'
-        f'<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji> '
-        f'<b>𝐒ᴜᴄᴄᴇssғᴜʟ 𝐑ᴇғᴇʀʀᴀʟs:</b> {refs_count} '
-        '<tg-emoji emoji-id="6266973397922616654">🏆</tg-emoji>\n'
+        f'<!-- rich-full-row -->➤ {referral_count_text} '
+        f'<b>{fancy(referral_label)}</b>\n'
         '━━━━━━━━━━━━━━━━━━━━━━\n'
         '<tg-emoji emoji-id="5042050649248760772">💎</tg-emoji> '
         '<b>𝐈ɴᴠɪᴛᴇ 𝐌ᴏʀᴇ. 𝐄ᴀʀɴ 𝐌ᴏʀᴇ!</b> '

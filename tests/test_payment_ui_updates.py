@@ -40,6 +40,12 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         self.assertGreaterEqual(SOURCE.count("fancy('Access Time:')"), 2)
         self.assertIn("<b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time}", SOURCE)
 
+    def test_successful_referral_count_is_a_standalone_full_width_row(self):
+        prompt = function_source("build_referral_choice_prompt")
+        self.assertIn('<!-- rich-full-row -->➤ {referral_count_text}', prompt)
+        self.assertIn('fancy(referral_label)', prompt)
+        self.assertIn('"Successful Referral" if successful_referral_count == 1', prompt)
+
     def test_main_app_otp_and_stats_screens_keep_separate_stat_rows(self):
         main_menu = function_source("show_main_menu")
         apps_menu = function_source("render_apps_otp_menu")

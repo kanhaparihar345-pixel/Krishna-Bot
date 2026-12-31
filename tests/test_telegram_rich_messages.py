@@ -378,6 +378,14 @@ class RichMessagePresentationTests(unittest.TestCase):
         )
         self.assertIn('<tr><td colspan="2">➡️ Points Access</td></tr>', result)
 
+    def test_successful_referral_count_uses_one_full_width_row(self):
+        source = '<!-- rich-full-row -->➤ 𝟏 <b>𝐒ᴜᴄᴄᴇꜱꜱғᴜʟ 𝐑ᴇғᴇʀʀᴀʟ</b>'
+        result = telegram_rich_grid_html(source, "HTML")
+        self.assertIn(
+            '<tr><td colspan="2">➤ 𝟏 <b>𝐒ᴜᴄᴄᴇꜱꜱғᴜʟ 𝐑ᴇғᴇʀʀᴀʟ</b></td></tr>',
+            result)
+        self.assertNotIn("<td>➤", result)
+
     def test_plain_dynamic_text_is_escaped_without_losing_value(self):
         result = telegram_rich_grid_html("Value < 5 & user={id}", None)
         self.assertIn("Value &lt; 5 &amp; user={id}", result)

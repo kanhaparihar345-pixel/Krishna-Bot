@@ -44,7 +44,7 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, InputMediaPhoto, Message, Update, BotCommand, MessageEntity
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, CopyTextButton, InputMediaPhoto, Message, Update, BotCommand, MessageEntity
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest, RequestData
 from telegram.request._requestparameter import RequestParameter
@@ -195,9 +195,21 @@ def telegram_rich_grid_html(
         align = ' align="center"' if centered else ""
         return f"<tr><td colspan=\"2\"{align}>{line}</td></tr>"
 
+    def split_bold_colon_line(line: str) -> Optional[tuple[str, str]]:
+        match = re.search(r"<b>([^<>:]+:)[ \t]*([^<>]+)</b>", line)
+        if not match or not match.group(2).strip()[:1].isalpha():
+            return None
+        label = line[:match.start()] + "<b>" + match.group(1) + "</b>"
+        value = "<b>" + match.group(2) + "</b>" + line[match.end():]
+        return label, value
+
     def is_label_only(fragment: str) -> bool:
         visible = re.sub(r"<[^>]*>", "", fragment).rstrip()
-        return bool(re.search(r"(?::| [—-])$", visible))
+        return bool(
+            re.search(r"(?::| [—-])$", visible)
+            or (len(visible) <= 64 and visible.casefold().endswith("link")
+                and re.search(r"<(?:b|strong)>", fragment))
+        )
 
     consumed_value_lines = set()
     for line_index, line in enumerate([] if single_cell else lines):
@@ -222,6 +234,13 @@ def telegram_rich_grid_html(
             continue
         visible_length = len(re.sub(r"<[^>]*>", "", line))
         label = value = None
+        bold_colon_parts = split_bold_colon_line(line)
+        if bold_colon_parts:
+            bold_label, bold_value = bold_colon_parts
+            if (len(visible_text) <= 64 and fragment_tags_are_balanced(bold_label)
+                    and fragment_tags_are_balanced(bold_value)):
+                rows.append(f"<tr><td>{bold_label}</td><td>{bold_value}</td></tr>")
+                continue
         if "<a " not in line:
             closing_tags = r"(?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*"
             colon_match = re.search(
@@ -280,6 +299,43 @@ class RichGridBot(ExtBot):
         bound = inspect.signature(method).bind(instance, *args, **kwargs)
         return bound.arguments
 
+    @staticmethod
+    def _with_number_copy_button(markup, text, parse_mode=None, entities=None):
+        if not isinstance(markup, InlineKeyboardMarkup):
+            return markup
+        source = str(text or "")
+        if entities:
+            source = Message(
+                message_id=0, date=datetime.now(timezone.utc), chat=Chat(0, "private"),
+                text=source, entities=entities,
+            ).text_html
+        elif not (parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}):
+            source = html.escape(source, quote=False)
+        match = re.search(
+            r"<b>\s*(?:𝐍ᴜᴍʙᴇʀ|Number):\s*</b>\s*<code>([^<]+)</code>",
+            source,
+        )
+        if not match:
+            return markup
+        number = html.unescape(match.group(1)).strip()
+        digits = re.sub(r"\D", "", number)
+        if not re.fullmatch(r"[+\d().\-\s]+", number) or not 5 <= len(digits) <= 20:
+            return markup
+        if any(getattr(button, "copy_text", None) for row in markup.inline_keyboard
+               for button in row):
+            return markup
+        rows = [list(row) for row in markup.inline_keyboard]
+        rows.append([TelegramInlineKeyboardButton(
+            "Copy Number", copy_text=CopyTextButton(text=number))])
+        return InlineKeyboardMarkup(rows)
+
+    async def send_rich_message(self, chat_id, rich_html, reply_markup=None):
+        data = {"chat_id": chat_id, "rich_message": {"html": rich_html}}
+        if reply_markup is not None:
+            data["reply_markup"] = reply_markup
+        result = await self._post("sendRichMessage", data)
+        return Message.de_json(result, self)
+
     async def send_message(self, *args, **kwargs):
         params = self._bound(ExtBot.send_message, self, args, kwargs)
         markup = params.get("reply_markup")
@@ -287,6 +343,9 @@ class RichGridBot(ExtBot):
             return await super().send_message(*args, **kwargs)
 
         text = params["text"]
+        markup = self._with_number_copy_button(
+            markup, text, params.get("parse_mode"), params.get("entities"))
+        params["reply_markup"] = markup
         rich_message = {"html": telegram_rich_grid_html(
             text, params.get("parse_mode"), params.get("entities"))}
         data = {
@@ -373,6 +432,10 @@ class RichGridBot(ExtBot):
 
     async def edit_message_text(self, *args, **kwargs):
         params = self._bound(ExtBot.edit_message_text, self, args, kwargs)
+        if params.get("reply_markup") is not None:
+            params["reply_markup"] = self._with_number_copy_button(
+                params["reply_markup"], params["text"],
+                params.get("parse_mode"), params.get("entities"))
         data = {
             key: params.get(key) for key in (
                 "business_connection_id", "chat_id", "message_id", "inline_message_id",
@@ -14339,6 +14402,18 @@ async def create_owner_support_ticket(
         "✅ Aapka categorized support request owner ko bhej diya gaya hai.")
 
 
+def broadcast_message_rich_html(message: Any) -> Optional[str]:
+    """Return native Rich Message HTML carried by a Telegram message, if present."""
+    rich = getattr(message, "rich_message", None)
+    if not isinstance(rich, dict):
+        api_kwargs = getattr(message, "api_kwargs", None)
+        rich = api_kwargs.get("rich_message") if isinstance(api_kwargs, dict) else None
+    if isinstance(rich, dict):
+        content = rich.get("html")
+        return content if isinstance(content, str) and content.strip() else None
+    return None
+
+
 async def handle_incoming_text_or_file(
     update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     global manual_scan_pending
@@ -17084,6 +17159,11 @@ async def handle_incoming_text_or_file(
             )
             return
         broadcast_id = uuid.uuid4().hex[:10]
+        fallback_rich_html = broadcast_message_rich_html(message)
+        fallback_text = message.text or message.caption
+        if not fallback_text and fallback_rich_html:
+            fallback_text = html.unescape(re.sub(r"<[^>]*>", " ", fallback_rich_html))
+            fallback_text = re.sub(r"\s+", " ", fallback_text).strip()
         context.user_data["pending_broadcast"] = {
             "broadcast_id": broadcast_id,
             "chat_id": int(message.chat_id),
@@ -17093,9 +17173,10 @@ async def handle_incoming_text_or_file(
                 message.reply_markup.to_dict()
                 if message.reply_markup and getattr(message.reply_markup, "inline_keyboard", None)
                 else None),
-            "source_fallback_text": message.text or message.caption,
+            "source_fallback_text": fallback_text,
             "source_fallback_entities": [entity.to_dict() for entity in (
                 message.entities if message.text else message.caption_entities or [])],
+            "source_fallback_rich_html": fallback_rich_html,
             "created_at": time.time(),
         }
         user_search_state[user_id] = "waiting_broadcast_confirmation"
@@ -22051,6 +22132,7 @@ async def run_broadcast_background(
         InlineKeyboardMarkup.de_json(source_markup_data, bot)
         if isinstance(source_markup_data, dict) else None)
     source_fallback_text = job_state.get("source_fallback_text")
+    source_fallback_rich_html = job_state.get("source_fallback_rich_html")
     source_entity_data = job_state.get("source_fallback_entities") or []
     source_entities = [MessageEntity.de_json(item, bot) for item in source_entity_data
                        if isinstance(item, dict)]
@@ -22150,22 +22232,31 @@ async def run_broadcast_background(
                     # Re-send the original text and entities without parsing or
                     # altering them (including link, custom-emoji and blockquote entities).
                     if not delivered and isinstance(source_fallback_text, str) and source_fallback_text:
-                        try:
-                            await bot.send_message(
-                                chat_id=int(uid_str), text=source_fallback_text,
-                                entities=source_entities or None,
-                                reply_markup=source_reply_markup)
-                            delivered = True
-                        except Exception as text_exc:
-                            copy_exc = text_exc
-                            if source_reply_markup:
-                                try:
-                                    await bot.send_message(
-                                        chat_id=int(uid_str), text=source_fallback_text,
-                                        entities=source_entities or None)
-                                    delivered = True
-                                except Exception as plain_text_exc:
-                                    copy_exc = plain_text_exc
+                        if isinstance(source_fallback_rich_html, str) and source_fallback_rich_html:
+                            try:
+                                await bot.send_rich_message(
+                                    chat_id=int(uid_str), rich_html=source_fallback_rich_html,
+                                    reply_markup=source_reply_markup)
+                                delivered = True
+                            except Exception as rich_exc:
+                                copy_exc = rich_exc
+                        if not delivered:
+                            try:
+                                await bot.send_message(
+                                    chat_id=int(uid_str), text=source_fallback_text,
+                                    entities=source_entities or None,
+                                    reply_markup=source_reply_markup)
+                                delivered = True
+                            except Exception as text_exc:
+                                copy_exc = text_exc
+                                if source_reply_markup:
+                                    try:
+                                        await bot.send_message(
+                                            chat_id=int(uid_str), text=source_fallback_text,
+                                            entities=source_entities or None)
+                                        delivered = True
+                                    except Exception as plain_text_exc:
+                                        copy_exc = plain_text_exc
                     if not delivered:
                         raise copy_exc
             sent_count += 1
@@ -25162,6 +25253,7 @@ async def button_handler(
         source_reply_markup = pending.get("source_reply_markup")
         source_fallback_text = pending.get("source_fallback_text")
         source_fallback_entities = pending.get("source_fallback_entities", [])
+        source_fallback_rich_html = pending.get("source_fallback_rich_html")
         if not source_message_ids:
             source_message_ids = [source_message_id]
         context.user_data.pop("pending_broadcast", None)
@@ -25178,6 +25270,7 @@ async def button_handler(
             "source_reply_markup": source_reply_markup,
             "source_fallback_text": source_fallback_text,
             "source_fallback_entities": source_fallback_entities,
+            "source_fallback_rich_html": source_fallback_rich_html,
             "all_users": all_users,
             "next_index": 0,
             "sent_count": 0,

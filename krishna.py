@@ -318,6 +318,9 @@ def telegram_rich_grid_html(
     for line_index, line in enumerate(lines):
         if line_index in consumed_value_lines:
             continue
+        if "<!-- rich-full-row -->" in line:
+            rows.append(merged_row(line.replace("<!-- rich-full-row -->", "").strip()))
+            continue
         # Label/value lines get two native cells; all other content spans the
         # table width unchanged. Decorative separators were removed above.
         visible_text = re.sub(r"<[^>]*>", "", line)
@@ -344,17 +347,20 @@ def telegram_rich_grid_html(
                     and fragment_tags_are_balanced(bold_value)):
                 rows.append(f"<tr><td>{bold_label}</td><td>{bold_value}</td></tr>")
                 continue
-        if "<a " not in line:
+        if ("<a " not in line
+                or re.search(r"<b>[^<>:]{1,64}:</b>", line)):
             closing_tags = r"(?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*"
             colon_match = re.search(
                 r":(" + closing_tags + r")[ \t]+(?=\S)|:(" + closing_tags
+                + r")(?=<code(?:\s|>))|:(" + closing_tags
                 + r")(?=[^\s<])|:(?=<code(?:\s|>))|:(?=[^ \t<])", line)
             dash_match = None if colon_match else re.search(
                 r"\s+([—-])(" + closing_tags + r")\s+", line)
             bold_boundary = None if colon_match or dash_match else re.search(
                 r"</(?:b|strong)>\s+(?=\S)", line)
             if colon_match:
-                closing = colon_match.group(1) or colon_match.group(2) or ""
+                closing = (colon_match.group(1) or colon_match.group(2)
+                           or colon_match.group(3) or "")
                 label = line[:colon_match.start()] + ":" + closing
                 value = line[colon_match.end():]
             elif dash_match:
@@ -4899,6 +4905,24 @@ OTP_LABEL_PATTERN = re.compile(
     r"confirm(?:ation)?|code|pin|ओटीपी|कोड|पासकोड|"
     r"सत्यापन(?:\s*कोड)?)"
 )
+ORDER_REFERENCE_PREFIX_PATTERN = re.compile(
+    r"\b(?:order(?:\s+(?:id|number|no\.?|ref(?:erence)?))?|"
+    r"purchase(?:\s+(?:id|number|no\.?))?|"
+    r"tracking(?:\s+(?:id|number|no\.?))?|"
+    r"transaction(?:\s+(?:id|number|no\.?))?|"
+    r"invoice(?:\s+(?:id|number|no\.?))?|reference)"
+    r"\s*(?:[#:=-]\s*)?(?:[A-Z]{1,6}[-/]?)?$",
+    re.IGNORECASE,
+)
+
+
+def is_order_reference_span(message: Any, start: int, end: int) -> bool:
+    """Reject digits immediately following an order or tracking reference label."""
+    text = str(message or "")
+    if start < 0 or end > len(text) or start >= end:
+        return False
+    prefix = text[max(0, start - 80):start]
+    return bool(ORDER_REFERENCE_PREFIX_PATTERN.search(prefix))
 
 
 def is_valid_otp_span(message: Any, start: int, end: int, digits: Any) -> bool:
@@ -4906,6 +4930,8 @@ def is_valid_otp_span(message: Any, start: int, end: int, digits: Any) -> bool:
     text = str(message or "")
     code = str(digits or "")
     if not re.fullmatch(r"\d{4,8}", code) or end - start != len(code):
+        return False
+    if is_order_reference_span(text, start, end):
         return False
     if (text[start:end] != code
             or (start > 0 and not (
@@ -4951,6 +4977,7 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
         )
         for start, end, code in candidates:
             if (4 <= len(code) <= 8
+                    and not is_order_reference_span(text, start, end)
                     and abs(start - whatsapp_match.start()) <= 220
                     and any(abs(start - label) <= 80
                             for label in labels_after_whatsapp)):
@@ -4985,7 +5012,10 @@ def extract_otp_from_message(message: Any) -> Optional[str]:
                     OTP_LABEL_PATTERN.pattern, following_text, re.IGNORECASE)):
             return code
     for match in OTP_TOKEN_PATTERN.finditer(text):
-        return match.group(1)
+        start, end = match.span(1)
+        code = match.group(1)
+        if is_valid_otp_span(text, start, end, code):
+            return code
     return None
 
 
@@ -9635,10 +9665,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
         fancy("Stats: Active") +
         "</b> <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg} | "
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal} | "
         f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n\n"
+        "\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
 
@@ -21443,7 +21474,7 @@ async def send_manual_deposit_prompt(
         f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Manual\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(upi_id)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
-        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>\n'
+        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.</b>'
         f'<i>Payment ke baad Enter UTR dabayein aur receipt ka screenshot submit karein.</i>')
     markup = InlineKeyboardMarkup([[InlineKeyboardButton(deposit_button_label("Enter UTR"), callback_data=f"manual_utr_{request_id}")],
                                    [InlineKeyboardButton(deposit_button_label("Cancel Payment"), callback_data=f"cancel_payment_{request_id}")]])
@@ -21691,7 +21722,7 @@ async def send_deposit_qr_prompt(
         f'{payment_premium_emoji("field")} <b>𝐌ᴇᴛʜᴏᴅ:</b> Auto (UPI {provider_account})\n'
         f'{payment_premium_emoji("field")} <b>𝐔𝐏𝐈:</b> <code>{html.escape(configured_upi)}</code>\n'
         f'{payment_premium_emoji("field")} <b>𝐓ɪᴍᴇ 𝐋ᴇꜰᴛ:</b> <b>05:00</b>\n\n'
-        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ 𝐂ᴏᴍᴘʟᴇᴛᴇ 𝐘ᴏᴜʀ 𝐏ᴀʏᴍᴇɴᴛ.</b>'
+        f'{payment_premium_emoji("scan")} <b>𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.</b>'
     )
     payment_keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton(
@@ -21704,40 +21735,46 @@ async def send_deposit_qr_prompt(
             callback_data=f"cancel_payment_{request_id}",
         )
     ]])
-    sent = await update.effective_message.reply_photo(
-        photo=qr_file,
-        caption=caption,
-        parse_mode="HTML",
-        reply_markup=payment_keyboard,
-    )
-    deposit_requests[request_id] = {
+    request_info = {
         "user_id": int(update.effective_user.id), "amount": amount,
         "status": "pending", "created_ms": created_ms,
         "expires_ms": created_ms + PAYMENT_SESSION_SECONDS * 1000,
-        "message_id": sent.message_id, "chat_id": int(update.effective_chat.id),
+        "message_id": None, "chat_id": int(update.effective_chat.id),
         "caption_template": caption,
         "provider_transaction_id": qr_result["transaction_id"],
         "provider_account": provider_account,
         "autopay_upi_id": configured_upi,
         "topup_type": topup_type, "time_minutes": time_minutes, "time_hours": time_hours,
     }
+    deposit_requests[request_id] = request_info
     try:
-        saved = await db_save_doc(col_deposits, "deposit_requests", deposit_requests)
+        saved = await _persist_deposit_request_patch(request_id, request_info)
     except Exception as exc:
-        logger.warning("Automatic deposit request save failed (%s)", type(exc).__name__)
+        logger.warning("Automatic deposit request pre-save failed (%s)", type(exc).__name__)
         saved = False
     if not saved:
         deposit_requests.pop(request_id, None)
-        try:
-            await context.bot.delete_message(
-                chat_id=int(update.effective_chat.id), message_id=sent.message_id
-            )
-        except Exception:
-            pass
         await update.effective_message.reply_text(
             fancy("❌ Payment session database mein save nahi hua. Balance safe rakhne ke liye QR session rok diya gaya hai. Dobara try karein.")
         )
         return False
+    try:
+        sent = await update.effective_message.reply_photo(
+            photo=qr_file,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=payment_keyboard,
+        )
+    except Exception as exc:
+        request_info.update({"status": "failed", "failed_at": time.time()})
+        await _persist_deposit_request_patch(request_id, request_info)
+        logger.warning("Automatic deposit QR delivery failed (%s)", type(exc).__name__)
+        await update.effective_message.reply_text(
+            fancy("❌ Payment QR deliver nahi ho saka. Dobara try karein."))
+        return False
+    request_info["message_id"] = sent.message_id
+    if not await _persist_deposit_request_patch(request_id, request_info):
+        logger.error("Automatic deposit message ID save failed for %s", request_id)
     context.job_queue.run_once(
         deposit_countdown_job, when=1.0,
         data=request_id, name=f"deposit_countdown_{request_id}",
@@ -23646,7 +23683,8 @@ async def button_handler(
         )
         clicked_qr_message = bool(
             query.message
-            and str(query.message.message_id) == str(previous_info.get("message_id", ""))
+            and (not previous_info.get("message_id")
+                 or str(query.message.message_id) == str(previous_info.get("message_id")))
         )
         if query.message:
             try:
@@ -23990,7 +24028,7 @@ async def button_handler(
         await safe_edit_message_html(
             query,
             f'{payment_premium_emoji("bonus_title")} <b>𝐒ᴇʟᴇᴄᴛ 𝐘ᴏᴜʀ 𝐃ᴇᴘᴏꜱɪᴛ 𝐁ᴏɴᴜꜱ ‼️</b>\n\n'
-            f'{payment_premium_emoji("bonus_type")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐁ᴏɴᴜꜱ 𝐓ʏᴘᴇ:</b>\n\n'
+            f'<!-- rich-full-row -->{payment_premium_emoji("bonus_type")} <b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐏ʀᴇғᴇʀʀᴇᴅ 𝐁ᴏɴᴜꜱ 𝐓ʏᴘᴇ:</b>\n\n'
             f'{payment_premium_emoji("bonus_option")} 𝐏ᴏɪɴᴛꜱ 𝐀ᴄᴄᴇꜱs\n'
             f'{payment_premium_emoji("bonus_option")} 𝐓ɪᴍᴇ 𝐀ᴄᴄᴇꜱs\n'
             '\n'
@@ -24023,8 +24061,8 @@ async def button_handler(
             '✦ 𝐂ʜᴏᴏꜱᴇ 𝐀ᴜᴛᴏ 𝐎ʀ 𝐌ᴀɴᴜᴀʟ 𝐏ᴀʏᴍᴇɴᴛ.\n\n'
             f'{payment_premium_emoji("minimum")} 𝐌ɪɴɪᴍᴜᴍ 𝐓ᴏᴘ-𝐔ᴘ: ₹{get_minimum_deposit_amount():,}',
             InlineKeyboardMarkup([
-                [InlineKeyboardButton(deposit_button_label("Fast Deposit"), callback_data="deposit_auto"),
-                 InlineKeyboardButton(deposit_button_label("Slow Deposit"), callback_data="deposit_manual")],
+                [InlineKeyboardButton(deposit_button_label("Fast Deposit"), callback_data="deposit_auto")],
+                [InlineKeyboardButton(deposit_button_label("Slow Deposit"), callback_data="deposit_manual")],
                 [InlineKeyboardButton(deposit_button_label(title_case("Back")), callback_data="deposit_menu")],
             ]),
         )
@@ -28243,7 +28281,7 @@ async def owner_number_history_command(
         f"Loading latest messages for {target_number}…")
     try:
         session = await get_http_session()
-        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 10})
+        history_query = urlencode({"orderBy": '"$key"', "limitToLast": 50})
         feed_url = (
             f"{str(matching_node['url']).rstrip('/')}/messages/"
             f"{quote(str(matching_node['key']), safe='')}.json?{history_query}"
@@ -28267,7 +28305,7 @@ async def owner_number_history_command(
 
     ordered_entries = [
         (key, entry) for key, entry in _lookup_message_items(messages)
-        if isinstance(entry, dict)
+        if isinstance(entry, dict) and not is_firebase_pinned_message(entry)
     ]
     def history_timestamp(entry: Dict[str, Any]) -> Optional[float]:
         return _parse_sms_timestamp_ms(

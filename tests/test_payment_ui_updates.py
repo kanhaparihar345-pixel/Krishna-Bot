@@ -98,6 +98,41 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
             cancel_branch.index("await query.edit_message_caption("),
             cancel_branch.index("await close_qr("))
 
+    def test_qr_request_is_durable_before_the_cancel_button_is_sent(self):
+        qr_builder = function_source("send_deposit_qr_prompt")
+        registration = qr_builder.index("deposit_requests[request_id] = request_info")
+        photo = qr_builder.index("await update.effective_message.reply_photo(")
+        first_persist = qr_builder.index(
+            "await _persist_deposit_request_patch(request_id, request_info)")
+        self.assertLess(registration, first_persist)
+        self.assertLess(first_persist, photo)
+        self.assertIn('"message_id": None', qr_builder)
+        self.assertIn("not previous_info.get(\"message_id\")", function_source("button_handler"))
+
+    def test_deposit_heading_is_separate_and_fast_slow_buttons_are_vertical(self):
+        handler = function_source("button_handler")
+        self.assertIn("<!-- rich-full-row -->", handler)
+        points_branch = handler.split('elif data == "deposit_points":', 1)[1].split(
+            'elif data == "deposit_time":', 1)[0]
+        self.assertIn(
+            '[InlineKeyboardButton(deposit_button_label("Fast Deposit"), callback_data="deposit_auto")],\n'
+            '                [InlineKeyboardButton(deposit_button_label("Slow Deposit"), callback_data="deposit_manual")],',
+            points_branch,
+        )
+
+    def test_main_menu_is_widened_and_qr_instruction_is_compact(self):
+        main_menu = function_source("show_main_menu")
+        self.assertIn("{welcome_msg} | ", main_menu)
+        for builder_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
+            builder = function_source(builder_name)
+            self.assertIn("𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.", builder)
+            self.assertNotIn("𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ", builder)
+
+    def test_owner_history_filters_pinned_node_messages(self):
+        history = function_source("owner_number_history_command")
+        self.assertIn('"limitToLast": 50', history)
+        self.assertIn("not is_firebase_pinned_message(entry)", history)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,9 @@ def load_isolated(names, namespace=None, assignment_names=()):
     namespace = dict(namespace or {})
     wanted = set(names)
     assignments = set(assignment_names)
+    if wanted & {"extract_otp_from_message", "is_valid_otp_span"}:
+        wanted.add("is_order_reference_span")
+        assignments.add("ORDER_REFERENCE_PREFIX_PATTERN")
     selected = []
     for node in TREE.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted:
@@ -46,6 +49,22 @@ def load_isolated(names, namespace=None, assignment_names=()):
 
 
 class ScanHotPathTests(unittest.TestCase):
+    def test_order_ids_are_not_extracted_as_otps_but_later_real_code_is(self):
+        namespace = load_isolated(
+            ("extract_otp_from_message", "is_valid_otp_span"),
+            {"Any": Any, "Optional": Optional, "re": re},
+            ("OTP_TOKEN_PATTERN", "OTP_LABEL_PATTERN"),
+        )
+        extract = namespace["extract_otp_from_message"]
+        self.assertIsNone(extract(
+            "Hey Himmatjeev! Your AJIO order FN6118801004 has been placed."))
+        self.assertIsNone(extract("Your AJIO order 6118 has been placed."))
+        self.assertIsNone(extract("AJIO order ID: 4896 has been placed."))
+        self.assertEqual(
+            extract("Order #4896 confirmed; your verification code is 123456."),
+            "123456",
+        )
+
     def test_whatsapp_business_hyphenated_otp_extracts_after_local_code_label(self):
         namespace = load_isolated(
             ("extract_otp_from_message", "is_valid_otp_span"),

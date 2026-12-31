@@ -339,6 +339,36 @@ class RichMessagePresentationTests(unittest.TestCase):
             "<td colspan=\"2\">💬 <code>first SMS line\nsecond SMS line</code></td>",
             result)
 
+    def test_linked_user_and_compact_service_still_split_into_field_cells(self):
+        result = telegram_rich_grid_html(
+            '<tg-emoji emoji-id="1">👉</tg-emoji> <b>User:</b> '
+            '<a href="tg://user?id=123">Nandan</a>\n'
+            '<tg-emoji emoji-id="2">👉</tg-emoji><b>Service:</b><code>General</code>',
+            "HTML",
+        )
+        self.assertIn(
+            '<td><tg-emoji emoji-id="1">👉</tg-emoji> <b>User:</b></td>'
+            '<td><a href="tg://user?id=123">Nandan</a></td>',
+            result,
+        )
+        self.assertIn(
+            '<td><tg-emoji emoji-id="2">👉</tg-emoji><b>Service:</b></td>'
+            '<td><code>General</code></td>',
+            result,
+        )
+
+    def test_rich_full_row_marker_keeps_deposit_heading_on_its_own_row(self):
+        result = telegram_rich_grid_html(
+            '<!-- rich-full-row --><b>Choose Your Preferred Bonus Type:</b>\n'
+            '➡️ Points Access',
+            "HTML",
+        )
+        self.assertIn(
+            '<tr><td colspan="2"><b>Choose Your Preferred Bonus Type:</b></td></tr>',
+            result,
+        )
+        self.assertIn('<tr><td colspan="2">➡️ Points Access</td></tr>', result)
+
     def test_plain_dynamic_text_is_escaped_without_losing_value(self):
         result = telegram_rich_grid_html("Value < 5 & user={id}", None)
         self.assertIn("Value &lt; 5 &amp; user={id}", result)

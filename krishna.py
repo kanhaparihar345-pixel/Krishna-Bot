@@ -13,6 +13,10 @@ import hashlib
 import hmac
 import heapq
 import json
+try:
+    import orjson
+except ImportError:
+    orjson = None
 import os
 import time
 import random
@@ -9680,6 +9684,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
 
     reply_markup = InlineKeyboardMarkup(keyboard)
     welcome_name = html.escape(str(user_first_name or "User"), quote=False)
+    menu_cell_padding = "&nbsp;&nbsp;"
 
     text_content = (
         "┌──────────────────────┐\n"
@@ -9687,13 +9692,13 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "</b> <tg-emoji emoji-id=\"6309781611839755414\">🔥</tg-emoji> │\n"
         "└──────────────────────┘\n\n"
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
-        fancy("Stats:") + "</b> " + fancy("Active") +
+        fancy("Stats:") + "</b> " + menu_cell_padding + fancy("Active") +
         " <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Welcome:')}</b> {welcome_name}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
-        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Per OTP Price:')}</b> ₹{get_otp_cost()}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Welcome:')}</b> {menu_cell_padding}{welcome_name}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {menu_cell_padding}{access_time_display}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {menu_cell_padding}{current_bal}\n"
+        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {menu_cell_padding}{refs_count}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Per OTP Price:')}</b> {menu_cell_padding}₹{get_otp_cost()}\n"
         "\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
@@ -11513,6 +11518,17 @@ def _record_http_failure(reason: str, source: str = "other") -> None:
     sources[source] = sources.get(source, 0) + 1
 
 
+def _firebase_json_loads(payload: Any) -> Any:
+    """Use the faster native parser when compatible; retain stdlib fallback."""
+    if orjson is not None:
+        try:
+            return orjson.loads(payload)
+        except (ValueError, OverflowError):
+            # Preserve stdlib support for inputs such as non-standard NaN values.
+            pass
+    return json.loads(payload)
+
+
 async def decode_firebase_json_response(
     response: Any, source: str = "other") -> Any:
     """Decode Firebase JSON off-loop for large snapshots; preserve aiohttp validation."""
@@ -11538,10 +11554,10 @@ async def decode_firebase_json_response(
         else FIREBASE_JSON_DECODE_OFFLOAD_THRESHOLD_BYTES
     )
     if len(payload) >= decode_offload_threshold:
-        data = await asyncio.to_thread(json.loads, payload)
+        data = await asyncio.to_thread(_firebase_json_loads, payload)
         metrics_telemetry["firebase_json_large_payloads"] += 1
     else:
-        data = json.loads(payload)
+        data = _firebase_json_loads(payload)
 
     decode_ms = round((time.monotonic() - decode_started) * 1000, 1)
     samples = metrics_telemetry.setdefault("firebase_json_decode_ms", [])
@@ -14558,18 +14574,54 @@ async def create_owner_support_ticket(
 
 def broadcast_message_rich_html(message: Any) -> Optional[str]:
     """Return native Rich Message HTML carried by a Telegram message, if present."""
-    rich = getattr(message, "rich_message", None)
-    if not isinstance(rich, dict):
-        api_kwargs = getattr(message, "api_kwargs", None)
-        rich = api_kwargs.get("rich_message") if isinstance(api_kwargs, dict) else None
-    if isinstance(rich, str):
+    candidates = [getattr(message, "rich_message", None)]
+    api_kwargs = getattr(message, "api_kwargs", None)
+    if isinstance(api_kwargs, dict):
+        candidates.append(api_kwargs.get("rich_message"))
+    to_dict = getattr(message, "to_dict", None)
+    if callable(to_dict):
         try:
-            rich = json.loads(rich)
-        except (TypeError, ValueError):
-            return None
-    if isinstance(rich, dict):
-        content = rich.get("html")
-        return content if isinstance(content, str) and content.strip() else None
+            message_data = to_dict()
+        except Exception:
+            message_data = None
+        if isinstance(message_data, dict):
+            candidates.append(message_data.get("rich_message"))
+
+    for rich in candidates:
+        if isinstance(rich, str):
+            try:
+                rich = json.loads(rich)
+            except (TypeError, ValueError):
+                continue
+        if isinstance(rich, dict):
+            content = rich.get("html")
+            if isinstance(content, str) and content.strip():
+                return content
+        rich_to_dict = getattr(rich, "to_dict", None)
+        if callable(rich_to_dict):
+            try:
+                rich_data = rich_to_dict()
+            except Exception:
+                continue
+            if isinstance(rich_data, dict):
+                content = rich_data.get("html")
+                if isinstance(content, str) and content.strip():
+                    return content
+
+    # Some clients expose rich tables as HTML text rather than under the
+    # Bot API's extra rich_message field. Preserve those tables instead of
+    # letting copyMessage flatten or drop their cell layout.
+    for field in ("text", "caption"):
+        content = getattr(message, field, None)
+        if not isinstance(content, str) or not content.strip():
+            continue
+        content = content.strip()
+        if not re.search(r"<table\b", content, flags=re.IGNORECASE):
+            decoded = html.unescape(content)
+            if not re.search(r"<table\b", decoded, flags=re.IGNORECASE):
+                continue
+            content = decoded
+        return content
     return None
 
 

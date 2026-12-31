@@ -11,6 +11,7 @@ pymongo[srv]>=4.9,<5.0
 
 # Direct imports used for date parsing and QR generation (Pillow image backend).
 python-dateutil>=2.8,<3.0
+orjson>=3.10,<4.0
 qrcode[pil]>=7.4,<9.0
 
 # Optional in the source, but required to load environment variables from .env.

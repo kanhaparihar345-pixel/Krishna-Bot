@@ -40,15 +40,20 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         self.assertGreaterEqual(SOURCE.count("fancy('Access Time:')"), 2)
         self.assertIn("<b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time}", SOURCE)
 
-    def test_main_app_otp_and_stats_screens_use_wider_paired_rows(self):
+    def test_main_app_otp_and_stats_screens_keep_separate_stat_rows(self):
         main_menu = function_source("show_main_menu")
         apps_menu = function_source("render_apps_otp_menu")
         button_handler = function_source("button_handler")
         stats = button_handler.split('elif data == "show_stats":', 1)[1].split(
             'elif data == "number_history":', 1)[0]
-        self.assertIn("{current_bal} | ", main_menu)
+        self.assertIn("fancy('Balance:')", main_menu)
+        self.assertIn("{current_bal}", main_menu)
+        self.assertNotIn("{current_bal} | ", main_menu)
         self.assertIn("👇 | ", apps_menu)
-        self.assertIn("{total_users_count} | ", stats)
+        self.assertIn("Total Users:", stats)
+        self.assertIn("Your OTPs:", stats)
+        self.assertIn("Uptime:", stats)
+        self.assertNotIn("{total_users_count} | ", stats)
         self.assertIn("{total_live_numbers}", stats)
 
     def test_leaderboard_has_live_participate_between_rewards_and_live_rows(self):
@@ -122,7 +127,9 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
 
     def test_main_menu_is_widened_and_qr_instruction_is_compact(self):
         main_menu = function_source("show_main_menu")
-        self.assertIn("{welcome_msg} | ", main_menu)
+        self.assertIn("fancy('Welcome:')", main_menu)
+        self.assertIn("{welcome_name}", main_menu)
+        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;"', main_menu)
         for builder_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
             builder = function_source(builder_name)
             self.assertIn("𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.", builder)

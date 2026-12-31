@@ -441,6 +441,25 @@ class RichMessagePresentationTests(unittest.TestCase):
             broadcast_message_rich_html(message),
             "<table bordered><tr><td>Rich</td></tr></table>")
 
+    def test_raw_rich_message_payload_is_extracted_from_to_dict(self):
+        message = type("Incoming", (), {
+            "to_dict": lambda self: {"rich_message": {
+                "html": "<table bordered><tr><td>Payload</td></tr></table>"}}
+        })()
+        self.assertEqual(
+            broadcast_message_rich_html(message),
+            "<table bordered><tr><td>Payload</td></tr></table>")
+
+    def test_table_markup_in_text_or_caption_is_preserved_for_broadcast(self):
+        for field in ("text", "caption"):
+            with self.subTest(field=field):
+                message = type("Incoming", (), {
+                    field: "<table bordered><tr><td>Table</td></tr></table>"
+                })()
+                self.assertEqual(
+                    broadcast_message_rich_html(message),
+                    "<table bordered><tr><td>Table</td></tr></table>")
+
     def test_table_broadcast_uses_native_rich_sender_as_primary_path(self):
         worker = next(
             node for node in TREE.body

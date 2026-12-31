@@ -2,6 +2,8 @@
 
 import ast
 import asyncio
+import json
+import math
 import re
 import time
 import unittest
@@ -116,6 +118,43 @@ class ScanHotPathTests(unittest.TestCase):
         positions = [stats_source.index(label) for label in labels]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn(" | ", stats_source)
+
+    def test_firebase_json_loader_prefers_fast_parser_and_falls_back_safely(self):
+        fast_calls = []
+
+        class FakeFastJson:
+            @staticmethod
+            def loads(payload):
+                fast_calls.append(payload)
+                if b"NaN" in payload:
+                    raise ValueError("strict fast-parser input")
+                return json.loads(payload)
+
+        loader = load_isolated(
+            ("_firebase_json_loads",),
+            {"Any": Any, "json": json, "orjson": FakeFastJson},
+        )["_firebase_json_loads"]
+        payload = b'{"items":[1,true,null],"name":"Krishna \\u2713"}'
+        self.assertEqual(loader(payload), json.loads(payload))
+        legacy_payload = b'{"value":NaN}'
+        legacy_result = loader(legacy_payload)
+        self.assertTrue(math.isnan(legacy_result["value"]))
+        self.assertEqual(fast_calls, [payload, legacy_payload])
+
+        stdlib_loader = load_isolated(
+            ("_firebase_json_loads",),
+            {"Any": Any, "json": json, "orjson": None},
+        )["_firebase_json_loads"]
+        self.assertEqual(stdlib_loader(payload), json.loads(payload))
+
+        decoder = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "decode_firebase_json_response"
+        )
+        decoder_source = ast.get_source_segment(SOURCE_TEXT, decoder)
+        self.assertIn("asyncio.to_thread(_firebase_json_loads, payload)", decoder_source)
+        self.assertIn("data = _firebase_json_loads(payload)", decoder_source)
 
     def test_order_ids_are_not_extracted_as_otps_but_later_real_code_is(self):
         namespace = load_isolated(

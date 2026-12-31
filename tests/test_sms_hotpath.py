@@ -94,6 +94,8 @@ class ScanHotPathTests(unittest.TestCase):
             and node.name == "show_main_menu"
         )
         menu_source = ast.get_source_segment(SOURCE_TEXT, menu)
+        self.assertIn("fancy('Welcome:')", menu_source)
+        self.assertIn("{welcome_name}", menu_source)
         self.assertIn("fancy('Balance:')", menu_source)
         self.assertIn("{current_bal}", menu_source)
         self.assertIn("fancy('Per OTP Price:')", menu_source)

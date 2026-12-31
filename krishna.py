@@ -9679,7 +9679,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
     keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
-    welcome_msg = fancy(title_case(f"welcome, {user_first_name}"))
+    welcome_name = html.escape(str(user_first_name or "User"), quote=False)
 
     text_content = (
         "┌──────────────────────┐\n"
@@ -9689,7 +9689,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
         fancy("Stats: Active") +
         "</b> <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Welcome:')}</b> {welcome_name}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
         f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n"

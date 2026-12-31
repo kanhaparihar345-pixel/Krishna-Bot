@@ -44,7 +44,7 @@ except ImportError:
     pass
 from apscheduler.jobstores.base import JobLookupError
 from dateutil import parser as date_parser
-from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, CopyTextButton, InputMediaPhoto, Message, Update, BotCommand, MessageEntity
+from telegram import InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, Chat, InputMediaPhoto, Message, Update, BotCommand, MessageEntity
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 from telegram.request import HTTPXRequest, RequestData
 from telegram.request._requestparameter import RequestParameter
@@ -130,6 +130,39 @@ from telegram.ext import (
     filters,
 )
 from telegram.ext import ExtBot
+
+
+def telegram_copy_text_button(value: Any) -> Optional[str]:
+    """Build an inline native copy button for a short monospace cell value."""
+    raw_value = str(value if value is not None else "")
+    plain_value = html.unescape(re.sub(r"<[^>]*>", "", raw_value))
+    if not plain_value or len(plain_value) > 256:
+        return None
+    copy_text = html.escape(plain_value, quote=True)
+    display_text = html.escape(plain_value, quote=False)
+    return (
+        f'<tg-button type="copy_text" text="{copy_text}">'
+        f'📋 {display_text}</tg-button>'
+    )
+
+
+def telegram_rich_html_copy_buttons(rich_html: str) -> str:
+    """Replace short code values only inside existing Rich Table cells."""
+    def convert_cell(match: re.Match) -> str:
+        def convert_code(code_match: re.Match) -> str:
+            button = telegram_copy_text_button(code_match.group(1))
+            return button if button is not None else code_match.group(0)
+
+        cell_html = re.sub(
+            r"<code(?:\s[^>]*)?>(.*?)</code>", convert_code, match.group(2),
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        return match.group(1) + cell_html + match.group(3)
+
+    return re.sub(
+        r"(<td\b[^>]*>)(.*?)(</td>)", convert_cell, str(rich_html or ""),
+        flags=re.IGNORECASE | re.DOTALL,
+    )
 
 
 def telegram_rich_grid_html(
@@ -245,7 +278,7 @@ def telegram_rich_grid_html(
             closing_tags = r"(?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*"
             colon_match = re.search(
                 r":(" + closing_tags + r")[ \t]+(?=\S)|:(" + closing_tags
-                + r")(?=[^\s<])|:(?=[^ \t<])", line)
+                + r")(?=[^\s<])|:(?=<code(?:\s|>))|:(?=[^ \t<])", line)
             dash_match = None if colon_match else re.search(
                 r"\s+([—-])(" + closing_tags + r")\s+", line)
             bold_boundary = None if colon_match or dash_match else re.search(
@@ -288,7 +321,8 @@ def telegram_rich_grid_html(
         or "𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ" in raw
     )
     table_attributes = " bordered compact" if preserve_compact else " bordered"
-    return f"<table{table_attributes}>" + "".join(rows) + "</table>"
+    table_html = f"<table{table_attributes}>" + "".join(rows) + "</table>"
+    return telegram_rich_html_copy_buttons(table_html)
 
 
 class RichGridBot(ExtBot):
@@ -299,38 +333,9 @@ class RichGridBot(ExtBot):
         bound = inspect.signature(method).bind(instance, *args, **kwargs)
         return bound.arguments
 
-    @staticmethod
-    def _with_number_copy_button(markup, text, parse_mode=None, entities=None):
-        if not isinstance(markup, InlineKeyboardMarkup):
-            return markup
-        source = str(text or "")
-        if entities:
-            source = Message(
-                message_id=0, date=datetime.now(timezone.utc), chat=Chat(0, "private"),
-                text=source, entities=entities,
-            ).text_html
-        elif not (parse_mode and str(parse_mode).casefold() in {"html", "rich_html"}):
-            source = html.escape(source, quote=False)
-        match = re.search(
-            r"<b>\s*(?:𝐍ᴜᴍʙᴇʀ|Number):\s*</b>\s*<code>([^<]+)</code>",
-            source,
-        )
-        if not match:
-            return markup
-        number = html.unescape(match.group(1)).strip()
-        digits = re.sub(r"\D", "", number)
-        if not re.fullmatch(r"[+\d().\-\s]+", number) or not 5 <= len(digits) <= 20:
-            return markup
-        if any(getattr(button, "copy_text", None) for row in markup.inline_keyboard
-               for button in row):
-            return markup
-        rows = [list(row) for row in markup.inline_keyboard]
-        rows.append([TelegramInlineKeyboardButton(
-            "Copy Number", copy_text=CopyTextButton(text=number))])
-        return InlineKeyboardMarkup(rows)
-
     async def send_rich_message(self, chat_id, rich_html, reply_markup=None):
-        data = {"chat_id": chat_id, "rich_message": {"html": rich_html}}
+        data = {"chat_id": chat_id, "rich_message": {
+            "html": telegram_rich_html_copy_buttons(rich_html)}}
         if reply_markup is not None:
             data["reply_markup"] = reply_markup
         result = await self._post("sendRichMessage", data)
@@ -343,9 +348,6 @@ class RichGridBot(ExtBot):
             return await super().send_message(*args, **kwargs)
 
         text = params["text"]
-        markup = self._with_number_copy_button(
-            markup, text, params.get("parse_mode"), params.get("entities"))
-        params["reply_markup"] = markup
         rich_message = {"html": telegram_rich_grid_html(
             text, params.get("parse_mode"), params.get("entities"))}
         data = {
@@ -432,10 +434,6 @@ class RichGridBot(ExtBot):
 
     async def edit_message_text(self, *args, **kwargs):
         params = self._bound(ExtBot.edit_message_text, self, args, kwargs)
-        if params.get("reply_markup") is not None:
-            params["reply_markup"] = self._with_number_copy_button(
-                params["reply_markup"], params["text"],
-                params.get("parse_mode"), params.get("entities"))
         data = {
             key: params.get(key) for key in (
                 "business_connection_id", "chat_id", "message_id", "inline_message_id",

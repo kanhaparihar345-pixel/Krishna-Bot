@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from telegram import Chat, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, MessageEntity
+from telegram import Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message, MessageEntity
 from telegram.ext import ExtBot
 from telegram.request import RequestData
 from telegram.request._requestparameter import RequestParameter
@@ -23,7 +23,10 @@ TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 NODES = [
     node for node in TREE.body
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    and node.name in {"telegram_rich_grid_html", "broadcast_message_rich_html", "RichGridBot"}
+    and node.name in {
+        "telegram_copy_text_button", "telegram_rich_html_copy_buttons",
+        "telegram_rich_grid_html", "broadcast_message_rich_html", "RichGridBot",
+    }
 ]
 NAMESPACE = {
     "Any": __import__("typing").Any,
@@ -35,7 +38,6 @@ NAMESPACE = {
     "timezone": timezone,
     "TelegramInlineKeyboardButton": InlineKeyboardButton,
     "InlineKeyboardMarkup": InlineKeyboardMarkup,
-    "CopyTextButton": CopyTextButton,
     "InputMediaPhoto": InputMediaPhoto,
     "RequestData": RequestData,
     "RequestParameter": RequestParameter,
@@ -46,6 +48,8 @@ NAMESPACE = {
 exec(compile(ast.Module(body=NODES, type_ignores=[]), str(SOURCE), "exec"), NAMESPACE)
 RichGridBot = NAMESPACE["RichGridBot"]
 telegram_rich_grid_html = NAMESPACE["telegram_rich_grid_html"]
+telegram_copy_text_button = NAMESPACE["telegram_copy_text_button"]
+telegram_rich_html_copy_buttons = NAMESPACE["telegram_rich_html_copy_buttons"]
 broadcast_message_rich_html = NAMESPACE["broadcast_message_rich_html"]
 
 
@@ -100,7 +104,8 @@ class RichMessagePresentationTests(unittest.TestCase):
             "HTML",
         )
         self.assertIn(
-            "<td><b>OTP:</b></td><td><code>123456</code></td>", result)
+            '<td><b>OTP:</b></td><td><tg-button type="copy_text" text="123456">'
+            '📋 123456</tg-button></td>', result)
         self.assertIn(
             "<td colspan=\"2\"><b>OTP: 123456</b></td>", result)
 
@@ -151,13 +156,53 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("<td>👉 <b>Service:</b></td><td><b>Yono</b></td>", result)
         self.assertIn("<td>✅ <b>Stats:</b></td><td><b>Active</b> 🟢</td>", result)
 
+    def test_group_service_code_value_becomes_second_cell(self):
+        result = telegram_rich_grid_html(
+            '<tg-emoji emoji-id="123">👉</tg-emoji>𝐒ᴇʀᴠɪᴄᴇ:<code>General</code>',
+            "HTML")
+        self.assertIn(
+            '<td><tg-emoji emoji-id="123">👉</tg-emoji>𝐒ᴇʀᴠɪᴄᴇ:</td>'
+            '<td><tg-button type="copy_text" text="General">📋 General</tg-button></td>',
+            result)
+
     def test_bold_referral_link_label_pairs_with_its_url(self):
         result = telegram_rich_grid_html(
             '<tg-emoji emoji-id="123">⚡</tg-emoji> <b>+5 Points Link</b>\n'
             "<code>https://t.me/example?start=ref_12345</code>", "HTML")
         self.assertIn(
             '<td><tg-emoji emoji-id="123">⚡</tg-emoji> <b>+5 Points Link</b></td>'
-            '<td><code>https://t.me/example?start=ref_12345</code></td>', result)
+            '<td><tg-button type="copy_text" text="https://t.me/example?start=ref_12345">'
+            '📋 https://t.me/example?start=ref_12345</tg-button></td>', result)
+
+    def test_code_values_become_inline_copy_buttons_inside_existing_cells(self):
+        result = telegram_rich_grid_html(
+            "🆔 User ID: <code>123456789</code>", "HTML")
+        self.assertIn(
+            '<td>🆔 User ID:</td><td><tg-button type="copy_text" text="123456789">'
+            '📋 123456789</tg-button></td>', result)
+        self.assertEqual(result.count("<tr>"), 1)
+
+    def test_copy_value_is_escaped_and_only_original_value_is_copied(self):
+        result = telegram_rich_grid_html(
+            '<b>Value:</b> <code>A&amp;B"&lt;tag&gt;</code>', "HTML")
+        self.assertIn(
+            '<tg-button type="copy_text" text="A&amp;B&quot;&lt;tag&gt;">'
+            '📋 A&amp;B"&lt;tag&gt;</tg-button>', result)
+        self.assertNotIn("<code>A&amp;B", result)
+
+    def test_values_over_telegram_copy_limit_keep_original_code_format(self):
+        value = "x" * 257
+        result = telegram_rich_grid_html(f"Value: <code>{value}</code>", "HTML")
+        self.assertIn(f"<code>{value}</code>", result)
+        self.assertNotIn('type="copy_text"', result)
+
+    def test_copy_helper_enforces_limit_and_only_converts_table_cells(self):
+        self.assertIn('text="' + ("a" * 256) + '"',
+                      telegram_copy_text_button("a" * 256))
+        self.assertIsNone(telegram_copy_text_button("a" * 257))
+        self.assertEqual(
+            telegram_rich_html_copy_buttons("<pre><code>keep</code></pre>"),
+            "<pre><code>keep</code></pre>")
 
     def test_number_and_leaderboard_screens_keep_compact_table_padding(self):
         number_result = telegram_rich_grid_html(
@@ -237,7 +282,7 @@ class RichMessagePresentationTests(unittest.TestCase):
             "<b>Menu</b>\nBalance: 9", "HTML"))
         self.assertEqual(message.message_id, 5)
 
-    def test_send_number_appends_copy_button_without_reordering_existing_rows(self):
+    def test_send_message_embeds_copy_button_and_leaves_keyboard_untouched(self):
         bot = RichGridBot("123456:TEST")
         original = InlineKeyboardButton("Existing", callback_data="same")
         markup = InlineKeyboardMarkup([[original]])
@@ -246,14 +291,14 @@ class RichMessagePresentationTests(unittest.TestCase):
             "chat": {"id": 42, "type": "private"},
         })
         asyncio.run(bot.send_message(
-            42, '<b>𝐍ᴜᴍʙᴇʀ:</b> <code>+1 (234) 567-8901</code>',
+            42, '<b>Number:</b> <code>+1 (234) 567-8901</code>',
             parse_mode="HTML", reply_markup=markup))
-        sent_markup = bot._post.await_args.args[1]["reply_markup"]
-        self.assertEqual(sent_markup.inline_keyboard[0][0].callback_data, "same")
-        self.assertEqual(len(sent_markup.inline_keyboard), 2)
-        copy_button = sent_markup.inline_keyboard[1][0]
-        self.assertEqual(copy_button.text, "Copy Number")
-        self.assertEqual(copy_button.copy_text.text, "+1 (234) 567-8901")
+        data = bot._post.await_args.args[1]
+        self.assertIs(data["reply_markup"], markup)
+        self.assertEqual(len(data["reply_markup"].inline_keyboard), 1)
+        self.assertIn(
+            '<tg-button type="copy_text" text="+1 (234) 567-8901">'
+            '📋 +1 (234) 567-8901</tg-button>', data["rich_message"]["html"])
 
     def test_native_rich_html_can_be_extracted_for_broadcast_fallback(self):
         message = type("Incoming", (), {
@@ -300,16 +345,19 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(data["reply_markup"], markup)
         self.assertEqual(data["rich_message"]["html"], "<table bordered><tr><td>Balance:</td><td>9</td></tr></table>")
 
-    def test_edit_number_appends_copy_button_after_existing_keyboard_rows(self):
+    def test_edit_message_embeds_copy_button_and_leaves_keyboard_untouched(self):
         bot = RichGridBot("123456:TEST")
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("Keep", callback_data="keep")]])
         bot._post = AsyncMock(return_value=True)
         asyncio.run(bot.edit_message_text(
             '<b>Number:</b> <code>9876543210</code>', chat_id=42, message_id=7,
             parse_mode="HTML", reply_markup=markup))
-        sent_markup = bot._post.await_args.args[1]["reply_markup"]
-        self.assertEqual(sent_markup.inline_keyboard[0][0].callback_data, "keep")
-        self.assertEqual(sent_markup.inline_keyboard[1][0].copy_text.text, "9876543210")
+        data = bot._post.await_args.args[1]
+        self.assertIs(data["reply_markup"], markup)
+        self.assertEqual(len(data["reply_markup"].inline_keyboard), 1)
+        self.assertIn(
+            '<tg-button type="copy_text" text="9876543210">📋 9876543210</tg-button>',
+            data["rich_message"]["html"])
 
     def test_rich_broadcast_fallback_sends_native_html_and_keyboard(self):
         bot = RichGridBot("123456:TEST")
@@ -319,12 +367,13 @@ class RichMessagePresentationTests(unittest.TestCase):
             "chat": {"id": 42, "type": "private"},
         })
         asyncio.run(bot.send_rich_message(
-            chat_id=42, rich_html="<table bordered><tr><td>A</td></tr></table>",
+            chat_id=42,
+            rich_html="<table bordered><tr><td>ID</td><td><code>123456789</code></td></tr></table>",
             reply_markup=markup))
         endpoint, data = bot._post.await_args.args[:2]
         self.assertEqual(endpoint, "sendRichMessage")
         self.assertEqual(data["rich_message"]["html"],
-                         "<table bordered><tr><td>A</td></tr></table>")
+                         '<table bordered><tr><td>ID</td><td><tg-button type="copy_text" text="123456789">📋 123456789</tg-button></td></tr></table>')
         self.assertEqual(data["reply_markup"], markup)
 
     def test_send_without_inline_keyboard_keeps_existing_standard_path(self):

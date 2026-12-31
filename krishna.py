@@ -5616,14 +5616,31 @@ async def mark_otp_session_unmasked(session_key: str) -> None:
 async def _send_otp_destination(
     bot: Any, chat_id: Any, text: str, reply_markup: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
+    as_rich_message: bool = False,
 ) -> Any:
     send_semaphore = semaphore or otp_dm_send_semaphore
+
+    async def send_message(message_text: str, html_mode: bool = True) -> Any:
+        rich_sender = getattr(bot, "send_rich_message", None)
+        if as_rich_message and callable(rich_sender):
+            rich_html = telegram_rich_grid_html(
+                message_text, "HTML" if html_mode else None)
+            return await rich_sender(
+                chat_id=chat_id, rich_html=rich_html,
+                reply_markup=reply_markup)
+        kwargs = {
+            "chat_id": chat_id,
+            "text": message_text,
+            "reply_markup": reply_markup,
+            "disable_notification": False,
+        }
+        if html_mode:
+            kwargs["parse_mode"] = "HTML"
+        return await bot.send_message(**kwargs)
+
     async with send_semaphore:
         try:
-            sent = await bot.send_message(
-                chat_id=chat_id, text=text, parse_mode="HTML",
-                reply_markup=reply_markup, disable_notification=False,
-            )
+            sent = await send_message(text)
             return getattr(sent, "message_id", None)
         except RetryAfter as first_exc:
             retry_after = first_exc.retry_after
@@ -5631,10 +5648,7 @@ async def _send_otp_destination(
                 retry_after = retry_after.total_seconds()
             try:
                 await asyncio.sleep(max(0.0, float(retry_after)))
-                sent = await bot.send_message(
-                    chat_id=chat_id, text=text, parse_mode="HTML",
-                    reply_markup=reply_markup, disable_notification=False,
-                )
+                sent = await send_message(text)
                 return getattr(sent, "message_id", None)
             except Exception as retry_exc:
                 return retry_exc
@@ -5646,10 +5660,7 @@ async def _send_otp_destination(
             for retry_no, delay in enumerate((0.15, 0.35, 0.75), start=1):
                 try:
                     await asyncio.sleep(delay)
-                    sent = await bot.send_message(
-                        chat_id=chat_id, text=text, parse_mode="HTML",
-                        reply_markup=reply_markup, disable_notification=False,
-                    )
+                    sent = await send_message(text)
                     logger.info(
                         "OTP notification recovered after network retry %s for %s",
                         retry_no, str(chat_id))
@@ -5666,10 +5677,8 @@ async def _send_otp_destination(
             # Only malformed HTML/custom-emoji markup should trigger a plain
             # text retry; network and rate-limit errors can be ambiguous.
             try:
-                sent = await bot.send_message(
-                    chat_id=chat_id, text=notification_fallback_text(text),
-                    reply_markup=reply_markup, disable_notification=False,
-                )
+                sent = await send_message(
+                    notification_fallback_text(text), html_mode=False)
                 logger.warning("OTP notification HTML fallback used for %s (%s)",
                                str(chat_id), type(first_exc).__name__)
                 return getattr(sent, "message_id", None)
@@ -5689,7 +5698,8 @@ async def deliver_otp_notifications(
         delivery_key, {"dm": False, "alert": False})
     if not state.get("dm", False):
         result = await _send_otp_destination(
-            bot, user_id, private_text, reply_markup=reply_markup)
+            bot, user_id, private_text, reply_markup=reply_markup,
+            as_rich_message=True)
         if isinstance(result, BaseException):
             log_error_metric(
                 f"OTP user DM delivery failed ({type(result).__name__}: {str(result)[:240]})")
@@ -9679,10 +9689,11 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
         fancy("Stats: Active") +
         "</b> <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg} | "
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> {welcome_msg}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal} | "
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"
         f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {refs_count}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Per OTP Price:')}</b> ₹{get_otp_cost()}\n"
         "\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"
     )
@@ -18133,11 +18144,6 @@ async def background_sms_checker(
                         safe_service_name = html.escape(str(service_name), quote=False)
                         code_label = "Reward Code" if is_reward_code else "Verification Code"
                         group_code_label = "Reward Code:" if is_reward_code else "OTP:"
-                        balance_line = (
-                            f"<b>{fancy('Points:')}</b> "
-                            f"<code>{fancy('Deducted after Unmask OTP')}</code>\n"
-                        )
-
                         service_line_priv = f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Service:')}</b> <code>{safe_service_name}</code>\n" if custom_app_name else ""
                         service_line_group = (
                             f"<tg-emoji emoji-id=\"6262736541534131955\">👉</tg-emoji>"
@@ -18182,7 +18188,6 @@ async def background_sms_checker(
                             '<tg-emoji emoji-id="5253742260054409879">✉️</tg-emoji> '
                             '<b>𝐌ᴇssᴀɢᴇ:</b>\n'
                             f"<code>{masked_otp_body}</code>\n\n"
-                            f"{balance_line}"
                             '━━━ <tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji> '
                             '𝐊ʀɪsʜɴᴀ 𝐗 𝐎ᴛᴘs '
                             '<tg-emoji emoji-id="6219558848760383033">⚡️</tg-emoji>━━━'

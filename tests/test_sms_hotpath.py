@@ -1,6 +1,7 @@
 """Regression checks for removed SIM filtering and adaptive scan concurrency."""
 
 import ast
+import asyncio
 import re
 import time
 import unittest
@@ -8,6 +9,7 @@ import warnings
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
 from dateutil import parser as date_parser
@@ -49,6 +51,55 @@ def load_isolated(names, namespace=None, assignment_names=()):
 
 
 class ScanHotPathTests(unittest.TestCase):
+    def test_otp_dm_always_uses_rich_table_and_deduction_line_is_removed(self):
+        calls = []
+
+        async def fake_send(bot, chat_id, text, reply_markup=None, semaphore=None,
+                            as_rich_message=False):
+            calls.append((chat_id, as_rich_message))
+            return 100 + len(calls)
+
+        namespace = load_isolated(
+            ("deliver_otp_notifications",),
+            {"asyncio": asyncio, "Any": Any, "Dict": Dict, "Optional": Optional,
+             "otp_notification_delivery_state": {},
+             "user_sent_msg_ids": {},
+             "otp_alert_send_semaphore": object(),
+             "_send_otp_destination": fake_send,
+             "logger": SimpleNamespace(info=lambda *args: None,
+                                        warning=lambda *args: None),
+             "log_error_metric": lambda *args: None},
+        )
+        delivered = asyncio.run(namespace["deliver_otp_notifications"](
+            None, object(), 17, "alerts", "private OTP", "group OTP", None,
+            "delivery-1"))
+
+        self.assertTrue(delivered)
+        self.assertEqual(calls, [(17, True), ("alerts", False)])
+        self.assertNotIn("Deducted after Unmask OTP", SOURCE_TEXT)
+
+        sender = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "_send_otp_destination"
+        )
+        sender_source = ast.get_source_segment(SOURCE_TEXT, sender)
+        self.assertIn("telegram_rich_grid_html", sender_source)
+        self.assertIn("send_rich_message", sender_source)
+
+    def test_welcome_stats_has_separate_balance_and_otp_price_rows(self):
+        menu = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "show_main_menu"
+        )
+        menu_source = ast.get_source_segment(SOURCE_TEXT, menu)
+        self.assertIn("fancy('Balance:')", menu_source)
+        self.assertIn("{current_bal}", menu_source)
+        self.assertIn("fancy('Per OTP Price:')", menu_source)
+        self.assertIn("₹{get_otp_cost()}", menu_source)
+        self.assertNotIn("{current_bal} |", menu_source)
+
     def test_order_ids_are_not_extracted_as_otps_but_later_real_code_is(self):
         namespace = load_isolated(
             ("extract_otp_from_message", "is_valid_otp_span"),

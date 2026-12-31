@@ -24874,9 +24874,9 @@ async def button_handler(
 
         stats_msg = (
             f"<tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> <b>{fancy('Krishna X Otps Stats')}</b> <tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> ━━━━━━━━━━━━━━━━━━━━━━ \n"
-            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Total Users:')}</b> {total_users_count} | "
+            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Total Users:')}</b> {total_users_count}\n"
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Your OTPs:')}</b> {user_otps_val}\n"
-            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Uptime:')}</b> 99.99% | "
+            f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Uptime:')}</b> 99.99%\n"
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Live Numbers:')}</b> {total_live_numbers}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━"
         )

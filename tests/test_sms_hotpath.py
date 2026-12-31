@@ -105,6 +105,18 @@ class ScanHotPathTests(unittest.TestCase):
         self.assertIn("₹{get_otp_cost()}", menu_source)
         self.assertNotIn("{current_bal} |", menu_source)
 
+    def test_detailed_stats_metrics_are_each_on_their_own_line(self):
+        branch_start = SOURCE_TEXT.index('elif data == "show_stats":')
+        stats_start = SOURCE_TEXT.index("stats_msg = (", branch_start)
+        stats_end = SOURCE_TEXT.index("keyboard =", stats_start)
+        stats_source = SOURCE_TEXT[stats_start:stats_end]
+        labels = (
+            "Total Users:", "Your OTPs:", "Uptime:", "Live Numbers:",
+        )
+        positions = [stats_source.index(label) for label in labels]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn(" | ", stats_source)
+
     def test_order_ids_are_not_extracted_as_otps_but_later_real_code_is(self):
         namespace = load_isolated(
             ("extract_otp_from_message", "is_valid_otp_span"),

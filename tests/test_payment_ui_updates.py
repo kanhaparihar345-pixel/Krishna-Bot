@@ -51,7 +51,8 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         handler = function_source("button_handler")
         referral_branch = handler.split('elif data == "refer_menu":', 1)[1].split(
             'elif data == "server_menu":', 1)[0]
-        self.assertIn('photo="https://i.ibb.co/6JrDM3kD/file-1830.jpg"', referral_branch)
+        self.assertIn('photo="https://i.ibb.co/ndfFfSC/file-1831.jpg"', referral_branch)
+        self.assertIn('<!-- rich-compact -->', function_source("build_referral_choice_prompt"))
         self.assertIn("caption=refer_msg", referral_branch)
         self.assertIn("reply_markup=refer_markup", referral_branch)
         self.assertIn("await query.message.delete()", referral_branch)

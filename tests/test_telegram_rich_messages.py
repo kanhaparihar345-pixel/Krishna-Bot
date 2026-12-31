@@ -55,6 +55,16 @@ broadcast_message_rich_html = NAMESPACE["broadcast_message_rich_html"]
 
 
 class RichMessagePresentationTests(unittest.TestCase):
+    def test_compact_marker_reduces_only_the_opted_in_table_spacing(self):
+        source = '<b>Refer &amp; Earn</b>\nReferrals: 5'
+        compact = telegram_rich_grid_html('<!-- rich-compact -->' + source, "HTML")
+        normal = telegram_rich_grid_html(source, "HTML")
+        self.assertIn('<table bordered compact>', compact)
+        self.assertNotIn('rich-compact', compact)
+        self.assertIn('<b>Refer &amp; Earn</b>', compact)
+        self.assertIn('<td>Referrals:</td><td>5</td>', compact)
+        self.assertEqual(compact.replace('<table bordered compact>', '<table bordered>'), normal)
+
     def test_html_content_links_custom_emoji_and_variables_are_preserved(self):
         source = (
             '<b>ᴍᴀɪɴ ᴍᴇɴᴜ</b>\n'

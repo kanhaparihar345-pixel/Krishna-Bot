@@ -247,6 +247,8 @@ def telegram_rich_grid_html(
 ) -> str:
     """Wrap existing message lines in native bordered Rich Message table rows."""
     raw = str(text or "")
+    compact_requested = "<!-- rich-compact -->" in raw
+    raw = raw.replace("<!-- rich-compact -->", "")
     if entities:
         entity_message = Message(
             message_id=0, date=datetime.now(timezone.utc), chat=Chat(0, "private"),
@@ -399,7 +401,8 @@ def telegram_rich_grid_html(
     if not rows:
         rows.append("<tr><td colspan=\"2\"></td></tr>")
     preserve_compact = (
-        "6262736541534131955" in raw
+        compact_requested
+        or "6262736541534131955" in raw
         or "𝐋ᴇᴀᴅᴇʀʙᴏᴀʀᴅ" in raw
     )
     table_attributes = " bordered compact" if preserve_compact else " bordered"
@@ -7380,6 +7383,7 @@ def build_referral_choice_prompt(user_id: int) -> tuple[str, InlineKeyboardMarku
         "Successful Referral" if successful_referral_count == 1
         else "Successful Referrals")
     text = (
+        '<!-- rich-compact -->'
         '<tg-emoji emoji-id="6066677568008887626">🚨</tg-emoji> '
         '<b>𝐂ʜᴏᴏsᴇ 𝐘ᴏᴜʀ 𝐑ᴇғᴇʀʀᴀʟ 𝐋ɪɴᴋ</b> '
         '<tg-emoji emoji-id="6066677568008887626">🚨</tg-emoji>\n'
@@ -15732,14 +15736,19 @@ async def handle_incoming_text_or_file(
                           f"💰 Amount: <b>₹{info['amount']}</b>\n"
                           f"🔖 UTR: <code>{html.escape(info['utr'])}</code>\n"
                           f"🧾 Request: <code>{request_id}</code>")
-            owner_markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Approve", callback_data=f"manual_approve_{request_id}"), InlineKeyboardButton("❌ Reject", callback_data=f"manual_reject_{request_id}")]])
+            info["owner_review_caption"] = owner_text
+            info["admin_receipt_review_state"] = "not_approved"
+            info["admin_receipt_review_detail"] = ""
+            owner_markup = build_admin_receipt_keyboard(request_id, info)
 
             async def notify_manual_deposit_owner() -> None:
                 try:
-                    await context.bot.send_photo(
+                    owner_message = await context.bot.send_photo(
                         chat_id=OWNER_ID, photo=info["screenshot_file_id"],
-                        caption=owner_text, parse_mode="HTML",
+                        caption=build_admin_receipt_caption(owner_text, info), parse_mode="HTML",
                         reply_markup=owner_markup)
+                    info["owner_review_chat_id"] = OWNER_ID
+                    info["owner_review_message_id"] = owner_message.message_id
                     info["owner_notification_sent"] = True
                     await _persist_deposit_request_patch(request_id, info)
                 except Exception as exc:
@@ -15797,14 +15806,14 @@ async def handle_incoming_text_or_file(
                 f"⚠️ Verification: <code>{html.escape(str(info.get('last_verification_failure_code', 'failed')))}</code>\n"
                 f"🧾 Request: <code>{html.escape(str(request_id))}</code>\n\n"
                 "Photo is evidence only. Review it before manually approving; upload did not credit the user.")
-            owner_markup = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ Approve", callback_data=f"manual_approve_{request_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"manual_reject_{request_id}"),
-            ]])
+            info["owner_review_caption"] = owner_text
+            info["admin_receipt_review_state"] = "not_approved"
+            info["admin_receipt_review_detail"] = ""
+            owner_markup = build_admin_receipt_keyboard(request_id, info)
             try:
-                await context.bot.send_photo(
+                owner_message = await context.bot.send_photo(
                     chat_id=OWNER_ID, photo=screenshot_file_id,
-                    caption=owner_text, parse_mode="HTML",
+                    caption=build_admin_receipt_caption(owner_text, info), parse_mode="HTML",
                     reply_markup=owner_markup)
             except Exception as exc:
                 logger.error("Fast deposit owner notification failed for %s (%s)",
@@ -15817,6 +15826,8 @@ async def handle_incoming_text_or_file(
                     fancy("⚠️ Receipt save ho gayi hai, lekin owner ko photo bhejne mein error aaya. Kripya photo dobara bhejein; balance abhi credit nahi hua."))
                 return
 
+            info["owner_review_chat_id"] = OWNER_ID
+            info["owner_review_message_id"] = owner_message.message_id
             info["owner_notification_sent"] = True
             await _persist_deposit_request_patch(request_id, info)
             user_search_state[user_id] = None
@@ -20729,6 +20740,128 @@ def manual_deposit_action_allowed(info: Any, action: str) -> bool:
     return False
 
 
+def admin_receipt_status_label(info: Dict[str, Any], state: Optional[str] = None) -> str:
+    """A receipt is approved only after the authoritative payment credit succeeds."""
+    if info.get("status") == "paid":
+        return "Approved"
+    if info.get("status") == "rejected":
+        return "Rejected"
+    review_state = state or info.get("admin_receipt_review_state")
+    return {"processing": "Processing", "failed": "Failed"}.get(
+        review_state, "Not Approved")
+
+
+def build_admin_receipt_caption(
+    base_caption: str, info: Dict[str, Any], state: Optional[str] = None,
+    detail: str = "",
+) -> str:
+    """Replace a receipt's status row without accumulating old action suffixes."""
+    lines = []
+    for line in str(base_caption or "").splitlines():
+        visible = html.unescape(re.sub(r"<[^>]*>", "", line)).strip()
+        if re.match(r"^(?:Status|Status Detail):", visible, re.IGNORECASE):
+            continue
+        if visible in {
+                "⏳ PROCESSING...", "✅ APPROVED", "❌ REJECTED", "⚠️ CREDIT FAILED",
+                "⚠️ UTR MISSING — CREDIT NOT APPLIED",
+                "⚠️ APPROVAL NOT SAVED — CREDIT NOT APPLIED"}:
+            continue
+        lines.append(line)
+    caption = "\n".join(lines).rstrip()
+    label = admin_receipt_status_label(info, state)
+    caption += f"\n\n<b>Status:</b> {label}"
+    if detail and label not in {"Approved", "Rejected"}:
+        caption += f"\n<b>Status Detail:</b> {html.escape(str(detail))}"
+    return caption
+
+
+def build_admin_receipt_keyboard(
+    request_id: str, info: Dict[str, Any], state: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    label = admin_receipt_status_label(info, state)
+    status_style = (
+        "success" if label == "Approved" else
+        "danger" if label in {"Failed", "Rejected"} else "primary")
+    rows = [[InlineKeyboardButton(
+        f"Status: {label}", callback_data=f"admin_receipt_status_{request_id}",
+        style=status_style)]]
+    if label not in {"Approved", "Rejected", "Processing"}:
+        actions = []
+        if manual_deposit_action_allowed(info, "approve"):
+            actions.append(InlineKeyboardButton(
+                "✅ Approve", callback_data=f"manual_approve_{request_id}"))
+        if manual_deposit_action_allowed(info, "reject"):
+            actions.append(InlineKeyboardButton(
+                "❌ Reject", callback_data=f"manual_reject_{request_id}"))
+        if actions:
+            rows.append(actions)
+    return InlineKeyboardMarkup(rows)
+
+
+async def update_admin_receipt_status(
+    bot: Any, request_id: str, info: Dict[str, Any],
+    state: Optional[str] = None, detail: str = "", query: Any = None,
+) -> None:
+    """Edit the original receipt, keeping its photo, identity and status button."""
+    if state is not None:
+        info["admin_receipt_review_state"] = state
+        info["admin_receipt_review_detail"] = detail
+    message = getattr(query, "message", None)
+    chat_id = info.get("owner_review_chat_id")
+    message_id = info.get("owner_review_message_id")
+    if (not chat_id or not message_id) and message is not None:
+        chat_id = getattr(message, "chat_id", None)
+        message_id = getattr(message, "message_id", None)
+    if not chat_id or not message_id:
+        return
+    if message is not None and (
+            getattr(message, "chat_id", None) != chat_id
+            or getattr(message, "message_id", None) != message_id):
+        message = None
+    base_caption = info.get("owner_review_caption")
+    if not base_caption:
+        base_caption = (
+            getattr(message, "caption_html", None)
+            or html.escape(str(getattr(message, "caption", "") or ""))
+            or ("<b>Deposit Receipt Review</b>\n"
+                f"User ID: <code>{html.escape(str(info.get('user_id', 'N/A')))}</code>\n"
+                f"Method: {html.escape(str(info.get('mode', 'N/A')))}\n"
+                f"Amount: ₹{html.escape(str(info.get('amount', 'N/A')))}\n"
+                f"UTR: <code>{html.escape(str(info.get('utr', 'N/A')))}</code>\n"
+                f"Request: <code>{html.escape(request_id)}</code>")
+        )
+    info.update({
+        "owner_review_chat_id": chat_id,
+        "owner_review_message_id": message_id,
+        "owner_review_caption": base_caption,
+    })
+    caption = build_admin_receipt_caption(
+        base_caption, info, state, info.get("admin_receipt_review_detail", ""))
+    markup = build_admin_receipt_keyboard(request_id, info, state)
+    try:
+        if isinstance(bot, RichGridBot) and info.get("screenshot_file_id"):
+            media_payload, _ = RequestParameter._value_and_input_files_from_input(
+                InputMediaPhoto(media=info["screenshot_file_id"]))
+            await bot._post("editMessageText", {
+                "chat_id": chat_id, "message_id": message_id,
+                "rich_message": {
+                    "html": '<img src="tg://photo?id=receipt_photo"/>'
+                    + telegram_rich_grid_html(caption, "HTML"),
+                    "media": [{"id": "receipt_photo", "media": media_payload}],
+                },
+                "reply_markup": markup,
+            })
+        else:
+            await bot.edit_message_caption(
+                chat_id=chat_id, message_id=message_id,
+                caption=caption, parse_mode="HTML", reply_markup=markup)
+    except Exception as exc:
+        if "message is not modified" not in str(exc).casefold():
+            logger.warning("Admin receipt status edit failed for %s (%s)",
+                           request_id, type(exc).__name__)
+    await _persist_deposit_request_patch(request_id, info)
+
+
 async def _persist_deposit_request_patch(request_id: str, info: Dict[str, Any]) -> bool:
     try:
         result = await col_deposits.update_one(
@@ -20761,6 +20894,8 @@ async def _record_payment_verification_failure(request_id: str, code: str) -> No
 
 async def _notify_owner_paid_deposit(context: ContextTypes.DEFAULT_TYPE,
                                      request_id: str, info: Dict[str, Any]) -> None:
+    if info.get("owner_review_message_id"):
+        await update_admin_receipt_status(context.bot, request_id, info, "approved")
     if info.get("owner_notification_sent"):
         return
     stats = _payment_analytics_snapshot()
@@ -20809,6 +20944,8 @@ async def _notify_owner_payment_credit_state(
     info: Dict[str, Any], state: str,
 ) -> None:
     """Tell the owner when provider payment is received but credit is pending/fails."""
+    if info.get("owner_review_message_id"):
+        await update_admin_receipt_status(context.bot, request_id, info, state)
     marker = (
         "owner_payment_processing_notification_sent"
         if state == "processing" else "owner_payment_credit_failed_notification_sent"
@@ -20915,6 +21052,8 @@ async def reconcile_paid_deposits_from_ledger(bot: Any = None) -> None:
         info = deposit_requests.get(request_id)
         if not isinstance(info, dict) or not info.get("credit_recovery_notice_pending"):
             continue
+        if info.get("owner_review_message_id"):
+            await update_admin_receipt_status(bot, request_id, info, "approved")
         try:
             amount = int(info.get("amount", 0) or 0)
             if str(info.get("topup_type", "points")).casefold() == "time":
@@ -22898,6 +23037,9 @@ async def button_handler(
         payment_in_group
         or data.startswith("fast_receipt_upload_")
         or data == "cancel_fast_receipt_submission"
+        or data.startswith("admin_receipt_status_")
+        or data.startswith("manual_approve_")
+        or data.startswith("manual_reject_")
         or data.startswith("cancel_payment_")
         or data.startswith("toggle_channel_penalty_")
         or data.startswith("toggle_group_penalty_")
@@ -24049,6 +24191,22 @@ async def button_handler(
         context.user_data["manual_deposit_request_id"] = request_id
         await query.message.reply_text(fancy("🧾 Apna UTR/reference number bhejein:"), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(btn_fancy("Cancel"), callback_data="cancel_manual_submission")]]))
         return
+    if data.startswith("admin_receipt_status_"):
+        if not is_admin(user_id):
+            return
+        request_id = data.removeprefix("admin_receipt_status_")
+        info = deposit_requests.get(request_id)
+        if not isinstance(info, dict):
+            await safe_query_answer(query, "Request not found", show_alert=True)
+            return
+        if (_analytics_payment_mode(info) == "autopay"
+                and int(user_id) != int(OWNER_ID)):
+            await safe_query_answer(query, "Owner approval required.", show_alert=True)
+            return
+        await safe_query_answer(
+            query, f"Status: {admin_receipt_status_label(info)}", show_alert=True)
+        await update_admin_receipt_status(context.bot, request_id, info, query=query)
+        return
     if data.startswith("manual_approve_") or data.startswith("manual_reject_"):
         if not is_admin(user_id):
             return
@@ -24058,36 +24216,48 @@ async def button_handler(
                 and int(user_id) != int(OWNER_ID)):
             await safe_query_answer(query, "Owner approval required.", show_alert=True)
             return
+        if info and info.get("status") in {"paid", "rejected"}:
+            await safe_query_answer(
+                query, f"Status: {admin_receipt_status_label(info)}", show_alert=True)
+            await update_admin_receipt_status(context.bot, request_id, info, query=query)
+            return
         if (not info or _analytics_payment_mode(info) not in {"manual", "autopay"}
                 or not manual_deposit_action_allowed(info, action)):
             await safe_query_answer(query, "Request not found", show_alert=True)
             return
-        processing_key = f"{action}:{request_id}"
+        processing_key = f"review:{request_id}"
         if processing_key in manual_payment_processing:
             await safe_query_answer(query, "Already processing")
             return
         manual_payment_processing.add(processing_key)
-        # Answer and remove the buttons immediately so Telegram feels instant
-        # and repeated taps cannot enqueue duplicate payment actions.
+        # Keep a read-only Status button while serializing both possible actions.
         await safe_query_answer(query, "Processing...")
-        try:
-            caption = (query.message.caption or "") + "\n\n⏳ PROCESSING..."
-            await query.edit_message_caption(caption=caption, reply_markup=None)
-        except Exception:
-            pass
 
         async def finish_manual_payment_action() -> None:
             try:
+                await update_admin_receipt_status(
+                    context.bot, request_id, info, "processing", query=query)
                 current = deposit_requests.get(request_id)
                 if (not current
                         or _analytics_payment_mode(current) not in {"manual", "autopay"}
                         or not manual_deposit_action_allowed(current, action)):
+                    if current:
+                        await update_admin_receipt_status(
+                            context.bot, request_id, current, query=query)
                     return
                 if action == "reject":
                     if current.get("status") in {"paid", "rejected"}:
                         return
+                    previous_status = current.get("status")
                     current.update({"status": "rejected", "rejected_at": time.time(), "rejected_by": user_id})
-                    await _persist_deposit_request_patch(request_id, current)
+                    if not await _persist_deposit_request_patch(request_id, current):
+                        current["status"] = previous_status
+                        current.pop("rejected_at", None)
+                        current.pop("rejected_by", None)
+                        await update_admin_receipt_status(
+                            context.bot, request_id, current, "failed",
+                            "Rejection save nahi hui. Dobara try karein.", query=query)
+                        return
                     try:
                         await context.bot.send_message(
                             chat_id=int(current["user_id"]),
@@ -24095,21 +24265,16 @@ async def button_handler(
                         )
                     except Exception:
                         pass
-                    final_caption = (query.message.caption or "").replace("\n\n⏳ PROCESSING...", "") + "\n\n❌ REJECTED"
+                    await update_admin_receipt_status(
+                        context.bot, request_id, current, "rejected", query=query)
                 else:
                     if current.get("status") not in {"awaiting_approval", "pending"}:
                         return
                     manual_utr = str(current.get("utr", "")).strip().upper()
                     if not manual_utr:
-                        try:
-                            await query.edit_message_caption(
-                                caption=(query.message.caption or "").replace(
-                                    "\n\n⏳ PROCESSING...", "")
-                                + "\n\n⚠️ UTR MISSING — CREDIT NOT APPLIED",
-                                reply_markup=None,
-                            )
-                        except Exception:
-                            pass
+                        await update_admin_receipt_status(
+                            context.bot, request_id, current, "failed",
+                            "UTR missing — credit not applied.", query=query)
                         logger.error(
                             "Manual approval blocked because UTR is missing for %s",
                             request_id)
@@ -24121,22 +24286,9 @@ async def button_handler(
                             "manual_admin_approved_at": time.time(),
                         })
                         if not await _persist_deposit_request_patch(request_id, current):
-                            try:
-                                await query.edit_message_caption(
-                                    caption=(query.message.caption or "").replace(
-                                        "\n\n⏳ PROCESSING...", "")
-                                    + "\n\n⚠️ APPROVAL NOT SAVED — CREDIT NOT APPLIED",
-                                    reply_markup=InlineKeyboardMarkup([[
-                                        InlineKeyboardButton(
-                                            "✅ Approve",
-                                            callback_data=f"manual_approve_{request_id}"),
-                                        InlineKeyboardButton(
-                                            "❌ Reject",
-                                            callback_data=f"manual_reject_{request_id}"),
-                                    ]]),
-                                )
-                            except Exception:
-                                pass
+                            await update_admin_receipt_status(
+                                context.bot, request_id, current, "failed",
+                                "Approval save nahi hui — credit not applied.", query=query)
                             await _notify_owner_payment_credit_state(
                                 context, request_id, current, "failed")
                             return
@@ -24162,26 +24314,25 @@ async def button_handler(
                     if not credited:
                         await _notify_owner_payment_credit_state(
                             context, request_id, current, "failed")
-                        try:
-                            await query.edit_message_caption(
-                                caption=(query.message.caption or "").replace("\n\n⏳ PROCESSING...", "") + "\n\n⚠️ CREDIT FAILED",
-                                reply_markup=None,
-                            )
-                        except Exception:
-                            pass
+                        await update_admin_receipt_status(
+                            context.bot, request_id, current, "failed",
+                            "Credit failed — balance/ledger confirm nahi hua.", query=query)
                         return
                     current["approved_by"] = user_id
                     # _finish_deposit already persisted the paid marker. Save
                     # only this small approval metadata patch instead of
                     # rewriting the entire deposit_requests document.
                     await _persist_deposit_request_patch(request_id, current)
-                    final_caption = (query.message.caption or "").replace("\n\n⏳ PROCESSING...", "") + "\n\n✅ APPROVED"
-                try:
-                    await query.edit_message_caption(caption=final_caption, reply_markup=None)
-                except Exception:
-                    pass
+                    await update_admin_receipt_status(
+                        context.bot, request_id, current, "approved", query=query)
             except Exception as exc:
                 logger.exception("Manual payment action failed for %s (%s)", request_id, type(exc).__name__)
+                current = deposit_requests.get(request_id)
+                if current:
+                    await update_admin_receipt_status(
+                        context.bot, request_id, current, "failed",
+                        "Action complete nahi ho saka. Status refresh karke dobara try karein.",
+                        query=query)
             finally:
                 manual_payment_processing.discard(processing_key)
 
@@ -27105,7 +27256,7 @@ async def button_handler(
         try:
             await context.bot.send_photo(
                 chat_id=user_id,
-                photo="https://i.ibb.co/6JrDM3kD/file-1830.jpg",
+                photo="https://i.ibb.co/ndfFfSC/file-1831.jpg",
                 caption=refer_msg,
                 parse_mode="HTML",
                 reply_markup=refer_markup,

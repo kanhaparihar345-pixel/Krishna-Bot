@@ -69,6 +69,18 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("<td>➡️ <b>Balance:</b></td><td>173</td>", result)
         self.assertIn("<td>➡️ <b>Access Time -</b></td><td>0m</td>", result)
 
+    def test_custom_emoji_prefix_does_not_force_label_value_row_full_width(self):
+        result = telegram_rich_grid_html(
+            '<tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+            "<b>Balance:</b> 173",
+            "HTML",
+        )
+        self.assertIn(
+            '<td><tg-emoji emoji-id="6262700906190475958">➡️</tg-emoji> '
+            "<b>Balance:</b></td><td>173</td>",
+            result,
+        )
+
     def test_side_by_side_balance_values_get_a_center_divider(self):
         result = telegram_rich_grid_html("Balance: 120 | Balance: 80", "HTML")
         self.assertIn("<td>Balance: 120</td><td>Balance: 80</td>", result)

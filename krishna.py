@@ -187,7 +187,7 @@ def telegram_rich_grid_html(
     for line in ([] if single_cell else lines):
         # Label/value lines get two native cells; all other content spans the
         # table width unchanged. Decorative separators were removed above.
-        if (line.startswith(("<b>", "<strong>", "<tg-emoji", "<code>"))
+        if (line.startswith(("<b>", "<strong>", "<code>"))
                 ):
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
             continue

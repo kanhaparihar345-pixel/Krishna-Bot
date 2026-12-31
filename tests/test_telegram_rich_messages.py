@@ -81,6 +81,17 @@ class RichMessagePresentationTests(unittest.TestCase):
             result,
         )
 
+    def test_bold_starting_otp_label_splits_but_inline_bold_sentence_stays_merged(self):
+        result = telegram_rich_grid_html(
+            "<b>OTP:</b> <code>123456</code>\n"
+            "<b>OTP: 123456</b>",
+            "HTML",
+        )
+        self.assertIn(
+            "<td><b>OTP:</b></td><td><code>123456</code></td>", result)
+        self.assertIn(
+            "<td colspan=\"2\"><b>OTP: 123456</b></td>", result)
+
     def test_side_by_side_balance_values_get_a_center_divider(self):
         result = telegram_rich_grid_html("Balance: 120 | Balance: 80", "HTML")
         self.assertIn("<td>Balance: 120</td><td>Balance: 80</td>", result)

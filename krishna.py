@@ -184,16 +184,20 @@ def telegram_rich_grid_html(
     if single_cell:
         cell_content = "\n".join(lines)
         rows.append(f"<tr><td colspan=\"2\">{cell_content}</td></tr>")
+
+    def fragment_tags_are_balanced(fragment: str) -> bool:
+        opens = re.findall(r"<([a-zA-Z][\w-]*)\b[^>]*?(?<!/)>", fragment)
+        closes = re.findall(r"</([a-zA-Z][\w-]*)\s*>", fragment)
+        return all(opens.count(tag) == closes.count(tag) for tag in set(opens + closes))
+
     for line in ([] if single_cell else lines):
         # Label/value lines get two native cells; all other content spans the
         # table width unchanged. Decorative separators were removed above.
-        if (line.startswith(("<b>", "<strong>", "<code>"))
-                ):
-            rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
-            continue
         if " | " in line and "<a " not in line:
             left, right = line.split(" | ", 1)
-            if len(re.sub(r"<[^>]*>", "", line)) <= 64:
+            if (len(re.sub(r"<[^>]*>", "", line)) <= 64
+                    and fragment_tags_are_balanced(left.strip())
+                    and fragment_tags_are_balanced(right.strip())):
                 rows.append(f"<tr><td>{left.strip()}</td><td>{right.strip()}</td></tr>")
             else:
                 rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
@@ -211,7 +215,9 @@ def telegram_rich_grid_html(
             elif dash_match:
                 label = line[:dash_match.start()] + " " + dash_match.group(1) + dash_match.group(2)
                 value = line[dash_match.end():]
-        if label is not None and visible_length <= 64:
+        if (label is not None and visible_length <= 64
+                and fragment_tags_are_balanced(label)
+                and fragment_tags_are_balanced(value)):
             rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
         else:
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
@@ -288,7 +294,6 @@ class RichGridBot(ExtBot):
         if result is True:
             return True
         return Message.de_json(result, self)
-
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument, UpdateOne
 from pymongo.errors import InvalidOperation

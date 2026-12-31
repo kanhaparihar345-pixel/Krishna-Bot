@@ -162,11 +162,34 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         main_menu = function_source("show_main_menu")
         self.assertNotIn("fancy('Welcome:')", main_menu)
         self.assertNotIn("welcome_name", main_menu)
-        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;"', main_menu)
+        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;"', main_menu)
         for builder_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
             builder = function_source(builder_name)
             self.assertIn("𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.", builder)
             self.assertNotIn("𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ 𝐀ɴᴅ", builder)
+
+    def test_stats_heading_has_no_surrounding_emojis(self):
+        handler = function_source("button_handler")
+        stats = handler.split('elif data == "show_stats":', 1)[1].split(
+            'elif data == "number_history":', 1)[0]
+        title_line = next(
+            line for line in stats.split("stats_msg = (", 1)[1].splitlines()
+            if line.strip())
+        self.assertIn("fancy('Krishna X Otps Stats')", title_line)
+        self.assertNotIn("tg-emoji", title_line)
+
+    def test_full_replacement_scan_requires_explicit_confirmation(self):
+        handler = function_source("button_handler")
+        prompt = handler.split('if data == "admin_zero_pool_rescan":', 1)[1].split(
+            'if data == "admin_zero_pool_rescan_cancel":', 1)[0]
+        self.assertIn('callback_data="admin_zero_pool_rescan_confirm"', prompt)
+        self.assertIn('callback_data="admin_zero_pool_rescan_cancel"', prompt)
+        self.assertNotIn("run_zero_pool_rescan_and_report", prompt)
+        confirmed = handler.split(
+            'if data == "admin_zero_pool_rescan_confirm":', 1)[1].split(
+                'if data == "admin_fast_scan_devices":', 1)[0]
+        self.assertIn("cancel_active_scan_for_zero_rescan", confirmed)
+        self.assertIn("run_zero_pool_rescan_and_report", confirmed)
 
     def test_owner_history_filters_pinned_node_messages(self):
         history = function_source("owner_number_history_command")

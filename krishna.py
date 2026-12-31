@@ -9711,7 +9711,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
     keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
-    menu_cell_padding = "&nbsp;&nbsp;"
+    menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;"
 
     text_content = (
         "┌──────────────────────┐\n"
@@ -23405,12 +23405,34 @@ async def button_handler(
         )
         return
 
-    if data == "admin_zero_pool_rescan_confirm":
+    if data == "admin_zero_pool_rescan":
         if not is_admin(user_id):
             return
-        data = "admin_zero_pool_rescan"
+        await safe_edit_message_html(
+            query,
+            "⚠️ <b>Confirm Full Replacement Scan</b>\n\n"
+            "Yeh current cached device pool ko clear karke sabhi configured Firebase URLs ka fresh scan karega. "
+            "Agar koi doosra scan chal raha hai to replacement scan shuru karne se pehle woh cancel hoga.\n\n"
+            "Kya aap replacement scan shuru karna chahte hain?",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("✅ Confirm Replacement Scan")),
+                    callback_data="admin_zero_pool_rescan_confirm")],
+                [InlineKeyboardButton(
+                    btn_fancy(title_case("Cancel")),
+                    callback_data="admin_zero_pool_rescan_cancel")],
+            ]),
+            parse_mode="HTML",
+        )
+        return
 
-    if data == "admin_zero_pool_rescan":
+    if data == "admin_zero_pool_rescan_cancel":
+        if not is_admin(user_id):
+            return
+        await render_admin_panel_ui(query, user_id)
+        return
+
+    if data == "admin_zero_pool_rescan_confirm":
         if not is_admin(user_id):
             return
         begin_access_time_pause("zero_scan")
@@ -25063,7 +25085,7 @@ async def button_handler(
             len(cached_servers_pool.get(server, [])) for server in servers_data)
 
         stats_msg = (
-            f"<tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> <b>{fancy('Krishna X Otps Stats')}</b> <tg-emoji emoji-id=\"6310029319783584812\">✅</tg-emoji> ━━━━━━━━━━━━━━━━━━━━━━ \n"
+            f"<b>{fancy('Krishna X Otps Stats')}</b> ━━━━━━━━━━━━━━━━━━━━━━ \n"
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Total Users:')}</b> {total_users_count}\n"
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Your OTPs:')}</b> {user_otps_val}\n"
             f"<tg-emoji emoji-id=\"6309739546930058474\">➡️</tg-emoji> <b>{fancy('Uptime:')}</b> 99.99%\n"

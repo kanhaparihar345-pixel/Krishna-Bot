@@ -9687,8 +9687,8 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "</b> <tg-emoji emoji-id=\"6309781611839755414\">🔥</tg-emoji> │\n"
         "└──────────────────────┘\n\n"
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
-        fancy("Stats: Active") +
-        "</b> <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
+        fancy("Stats:") + "</b> " + fancy("Active") +
+        " <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Welcome:')}</b> {welcome_name}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {access_time_display}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {current_bal}\n"

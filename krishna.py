@@ -9707,11 +9707,12 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
         "</b> <tg-emoji emoji-id=\"6309781611839755414\">🔥</tg-emoji> │\n"
         "└──────────────────────┘\n\n"
         "<tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji> <b>" +
-        fancy("Stats:") + "</b> " + menu_cell_padding + fancy("Active") +
-        " <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Access Time -')}</b> {menu_cell_padding}{access_time_display}\n"
-        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Balance:')}</b> {menu_cell_padding}{current_bal}\n"
-        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Referrals:')}</b> {menu_cell_padding}{refs_count}\n"
+        fancy("Bot Stats:") + "</b>\n" +
+        menu_cell_padding + fancy("Active") +
+        " <tg-emoji emoji-id=\"6260445081992434769\">✅</tg-emoji>\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Your Access Time -')}</b> {menu_cell_padding}{access_time_display}\n"
+        f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Your Balance:')}</b> {menu_cell_padding}{current_bal}\n"
+        f"<tg-emoji emoji-id=\"6219654746790173513\">👑</tg-emoji> <b>{fancy('Your Referrals:')}</b> {menu_cell_padding}{refs_count}\n"
         f"<tg-emoji emoji-id=\"6262700906190475958\">➡️</tg-emoji> <b>{fancy('Per OTP Price:')}</b> {menu_cell_padding}₹{get_otp_cost()}\n"
         "\n"
         f"<tg-emoji emoji-id=\"6310023397023684241\">👉</tg-emoji> <b>{fancy('Tap Get Number Below')}</b>"

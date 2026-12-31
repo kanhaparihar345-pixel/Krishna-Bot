@@ -52,7 +52,10 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         button_handler = function_source("button_handler")
         stats = button_handler.split('elif data == "show_stats":', 1)[1].split(
             'elif data == "number_history":', 1)[0]
-        self.assertIn("fancy('Balance:')", main_menu)
+        self.assertIn('fancy("Bot Stats:")', main_menu)
+        self.assertIn("fancy('Your Access Time -')", main_menu)
+        self.assertIn("fancy('Your Balance:')", main_menu)
+        self.assertIn("fancy('Your Referrals:')", main_menu)
         self.assertIn("{current_bal}", main_menu)
         self.assertNotIn("{current_bal} | ", main_menu)
         self.assertIn("👇 | ", apps_menu)

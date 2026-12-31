@@ -27,6 +27,27 @@ def function_source(name):
 
 
 class PaymentAndUiFollowUpTests(unittest.TestCase):
+    def test_broadcast_progress_metrics_are_separate_rows(self):
+        broadcast = function_node("run_broadcast_background")
+        assignment = next(
+            node for node in ast.walk(broadcast)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "progress_text"
+                    for target in node.targets))
+        text = eval(compile(ast.Expression(assignment.value), str(SOURCE_PATH), "eval"), {
+            "sent_count": 235, "fail_count": 36, "remaining": 14038,
+            "total_users": 14309, "progress_pct": 1, "send_speed": 13.2,
+            "eta_text": "~1061s",
+        })
+        self.assertEqual(text.splitlines()[1:], [
+            "✅ Sent: <b>235</b>", "❌ Failed: <b>36</b>",
+            "⏳ Remaining: <b>14038</b>", "👥 Total: <b>14309</b>",
+            "📊 Progress: <b>1%</b>", "🚀 Speed: <b>13.2/s</b>",
+            "ETA: <b>~1061s</b>",
+        ])
+        self.assertNotIn(" · ", text)
+        self.assertNotIn(" / ", text)
+
     def test_requested_payment_warnings_are_removed_from_both_qr_builders(self):
         manual = function_source("send_manual_deposit_prompt")
         automatic = function_source("send_deposit_qr_prompt")

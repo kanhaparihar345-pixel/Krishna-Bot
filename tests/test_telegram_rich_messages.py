@@ -55,6 +55,29 @@ broadcast_message_rich_html = NAMESPACE["broadcast_message_rich_html"]
 
 
 class RichMessagePresentationTests(unittest.TestCase):
+    def test_broadcast_progress_renders_each_metric_in_its_own_table_row(self):
+        broadcast = next(node for node in TREE.body
+                         if isinstance(node, ast.AsyncFunctionDef)
+                         and node.name == "run_broadcast_background")
+        assignment = next(node for node in ast.walk(broadcast)
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name)
+                                  and target.id == "progress_text"
+                                  for target in node.targets))
+        text = eval(compile(ast.Expression(assignment.value), str(SOURCE), "eval"), {
+            "sent_count": 235, "fail_count": 36, "remaining": 14038,
+            "total_users": 14309, "progress_pct": 1, "send_speed": 13.2,
+            "eta_text": "~1061s",
+        })
+        result = telegram_rich_grid_html(text, "HTML")
+        self.assertEqual(result.count("<tr>"), 8)
+        for label, value in (
+                ("✅ Sent:", "235"), ("❌ Failed:", "36"),
+                ("⏳ Remaining:", "14038"), ("👥 Total:", "14309"),
+                ("📊 Progress:", "1%"), ("🚀 Speed:", "13.2/s"),
+                ("ETA:", "~1061s")):
+            self.assertIn(f"<tr><td>{label}</td><td><b>{value}</b></td></tr>", result)
+
     def test_compact_marker_reduces_only_the_opted_in_table_spacing(self):
         source = '<b>Refer &amp; Earn</b>\nReferrals: 5'
         compact = telegram_rich_grid_html('<!-- rich-compact -->' + source, "HTML")

@@ -22658,10 +22658,13 @@ async def run_broadcast_background(
             progress_pct = int(processed * 100 / total_users) if total_users else 100
             progress_text = (
                 "📢 <b>Broadcast sending…</b>\n"
-                f"✅ Sent: <b>{sent_count}</b> / ❌ Failed: <b>{fail_count}</b>\n"
-                f"⏳ Remaining: <b>{remaining}</b> / 👥 Total: <b>{total_users}</b>\n"
-                f"📊 Progress: <b>{progress_pct}%</b> · "
-                f"🚀 Speed: <b>{send_speed:.1f}/s</b> · ETA: <b>{eta_text}</b>"
+                f"✅ Sent: <b>{sent_count}</b>\n"
+                f"❌ Failed: <b>{fail_count}</b>\n"
+                f"⏳ Remaining: <b>{remaining}</b>\n"
+                f"👥 Total: <b>{total_users}</b>\n"
+                f"📊 Progress: <b>{progress_pct}%</b>\n"
+                f"🚀 Speed: <b>{send_speed:.1f}/s</b>\n"
+                f"ETA: <b>{eta_text}</b>"
             )
             await safe_edit_message_html(
                 status_message, progress_text,
@@ -22790,8 +22793,8 @@ async def run_broadcast_background(
         await save_broadcast_checkpoint(job_state)
         await safe_edit_message_html(
             status_message,
-            f"⏸ <b>Broadcast paused</b>\nSent: <b>{sent_count}</b> · "
-            f"Failed: <b>{fail_count}</b> · Remaining: <b>{max(0, total_users - next_index)}</b>",
+            f"⏸ <b>Broadcast paused</b>\nSent: <b>{sent_count}</b>\n"
+            f"Failed: <b>{fail_count}</b>\nRemaining: <b>{max(0, total_users - next_index)}</b>",
             build_broadcast_controls("paused"), parse_mode="HTML")
         await broadcast_resume_event.wait()
         if broadcast_stop_requested:
@@ -22802,8 +22805,8 @@ async def run_broadcast_background(
         await save_broadcast_checkpoint(job_state)
         await safe_edit_message_html(
             status_message,
-            f"📢 <b>Broadcast resumed</b>\nSent: <b>{sent_count}</b> · "
-            f"Failed: <b>{fail_count}</b> · Remaining: <b>{max(0, total_users - next_index)}</b>",
+            f"📢 <b>Broadcast resumed</b>\nSent: <b>{sent_count}</b>\n"
+            f"Failed: <b>{fail_count}</b>\nRemaining: <b>{max(0, total_users - next_index)}</b>",
             build_broadcast_controls("running"), parse_mode="HTML")
 
     try:
@@ -22883,8 +22886,8 @@ async def run_broadcast_background(
             await save_broadcast_checkpoint(job_state)
             await safe_edit_message_html(
                 status_message,
-                f"⏹ <b>Broadcast stopped; progress saved</b>\nSent: <b>{sent_count}</b> · "
-                f"Failed: <b>{fail_count}</b> · Remaining: <b>{max(0, total_users - next_index)}</b>",
+                f"⏹ <b>Broadcast stopped; progress saved</b>\nSent: <b>{sent_count}</b>\n"
+                f"Failed: <b>{fail_count}</b>\nRemaining: <b>{max(0, total_users - next_index)}</b>",
                 build_broadcast_controls("stopped"), parse_mode="HTML")
         else:
             job_state["status"] = "completed"
@@ -22913,8 +22916,8 @@ async def run_broadcast_background(
         await save_broadcast_checkpoint(job_state)
         await safe_edit_message_html(
             status_message,
-            f"⚠️ <b>Broadcast interrupted; checkpoint saved</b>\nSent: <b>{sent_count}</b> · "
-            f"Failed: <b>{fail_count}</b> · Total: <b>{total_users}</b>",
+            f"⚠️ <b>Broadcast interrupted; checkpoint saved</b>\nSent: <b>{sent_count}</b>\n"
+            f"Failed: <b>{fail_count}</b>\nTotal: <b>{total_users}</b>",
             build_broadcast_controls("interrupted"), parse_mode="HTML")
         raise
     except Exception:
@@ -22928,7 +22931,7 @@ async def run_broadcast_background(
         await safe_edit_message_html(
             status_message,
             f"⚠️ <b>Broadcast stopped unexpectedly; checkpoint saved</b>\n"
-            f"Sent: <b>{sent_count}</b> · Failed: <b>{fail_count}</b> · Total: <b>{total_users}</b>",
+            f"Sent: <b>{sent_count}</b>\nFailed: <b>{fail_count}</b>\nTotal: <b>{total_users}</b>",
             build_broadcast_controls("interrupted"), parse_mode="HTML")
     finally:
         if progress_task and not progress_task.done():
@@ -25589,8 +25592,8 @@ async def button_handler(
                     await safe_edit_message_html(
                         query,
                         f"⚠️ <b>Broadcast recovery required</b>\n"
-                        f"Status: <b>{html.escape(status)}</b> · "
-                        f"Sent: <b>{saved_state.get('sent_count', 0)}</b> · "
+                        f"Status: <b>{html.escape(status)}</b>\n"
+                        f"Sent: <b>{saved_state.get('sent_count', 0)}</b>\n"
                         f"Failed: <b>{saved_state.get('fail_count', 0)}</b>",
                         build_broadcast_controls(status), parse_mode="HTML")
                     return
@@ -25604,8 +25607,8 @@ async def button_handler(
             await safe_edit_message_html(
                 query,
                 f"⏸ <b>Pause requested</b> — current batch complete hone par rukega.\n"
-                f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b> · "
-                f"Failed: <b>{broadcast_job_state.get('fail_count', 0)}</b> · "
+                f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b>\n"
+                f"Failed: <b>{broadcast_job_state.get('fail_count', 0)}</b>\n"
                 f"Total: <b>{len(broadcast_job_state.get('all_users', []))}</b>",
                 build_broadcast_controls("running"), parse_mode="HTML")
             return
@@ -25626,7 +25629,7 @@ async def button_handler(
                 await safe_edit_message_html(
                     query,
                     f"📢 <b>Broadcast resumed</b>\n"
-                    f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b> · "
+                    f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b>\n"
                     f"Failed: <b>{broadcast_job_state.get('fail_count', 0)}</b>",
                     build_broadcast_controls("running"), parse_mode="HTML")
                 return
@@ -25646,8 +25649,8 @@ async def button_handler(
             await safe_edit_message_html(
                 query,
                 f"▶ <b>Resuming saved broadcast</b>\n"
-                f"Sent: <b>{saved_state.get('sent_count', 0)}</b> · "
-                f"Failed: <b>{saved_state.get('fail_count', 0)}</b> · "
+                f"Sent: <b>{saved_state.get('sent_count', 0)}</b>\n"
+                f"Failed: <b>{saved_state.get('fail_count', 0)}</b>\n"
                 f"Remaining: <b>{len(saved_state['all_users']) - int(saved_state.get('next_index', 0) or 0)}</b>",
                 build_broadcast_controls("running"), parse_mode="HTML")
             started, error_text = await schedule_broadcast_job(
@@ -25669,7 +25672,7 @@ async def button_handler(
                 await safe_edit_message_html(
                     query,
                     f"⏹ <b>Stop requested</b> — current batch finish hoga, phir resume checkpoint save hoga.\n"
-                    f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b> · "
+                    f"Sent: <b>{broadcast_job_state.get('sent_count', 0)}</b>\n"
                     f"Failed: <b>{broadcast_job_state.get('fail_count', 0)}</b>",
                     None, parse_mode="HTML")
                 return
@@ -25686,8 +25689,8 @@ async def button_handler(
             await safe_edit_message_html(
                 query,
                 f"⏹ <b>Broadcast stopped; progress saved</b>\n"
-                f"Sent: <b>{saved_state.get('sent_count', 0)}</b> · "
-                f"Failed: <b>{saved_state.get('fail_count', 0)}</b> · "
+                f"Sent: <b>{saved_state.get('sent_count', 0)}</b>\n"
+                f"Failed: <b>{saved_state.get('fail_count', 0)}</b>\n"
                 f"Remaining: <b>{len(saved_state['all_users']) - int(saved_state.get('next_index', 0) or 0)}</b>",
                 build_broadcast_controls("stopped"), parse_mode="HTML")
             return

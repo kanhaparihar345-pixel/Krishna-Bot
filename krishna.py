@@ -14603,6 +14603,31 @@ async def create_owner_support_ticket(
         "✅ Aapka categorized support request owner ko bhej diya gaya hai.")
 
 
+def broadcast_message_is_explicit_rich_html(message: Any) -> bool:
+    """Return whether an admin supplied table HTML as message text/caption."""
+    native_payloads = [getattr(message, "rich_message", None)]
+    api_kwargs = getattr(message, "api_kwargs", None)
+    if isinstance(api_kwargs, dict):
+        native_payloads.append(api_kwargs.get("rich_message"))
+    to_dict = getattr(message, "to_dict", None)
+    if callable(to_dict):
+        try:
+            message_data = to_dict()
+        except Exception:
+            message_data = None
+        if isinstance(message_data, dict):
+            native_payloads.append(message_data.get("rich_message"))
+    if any(payload is not None for payload in native_payloads):
+        return False
+    for field in ("text", "caption"):
+        content = getattr(message, field, None)
+        if isinstance(content, str) and (
+                re.search(r"<table\b", content, flags=re.IGNORECASE)
+                or re.search(r"<table\b", html.unescape(content), flags=re.IGNORECASE)):
+            return True
+    return False
+
+
 def broadcast_message_rich_html(message: Any) -> Optional[str]:
     """Return native Rich Message HTML carried by a Telegram message, if present."""
     candidates = [getattr(message, "rich_message", None)]
@@ -17411,6 +17436,7 @@ async def handle_incoming_text_or_file(
             return
         broadcast_id = uuid.uuid4().hex[:10]
         fallback_rich_html = broadcast_message_rich_html(message)
+        rich_html_supplied = broadcast_message_is_explicit_rich_html(message)
         fallback_text = message.text or message.caption
         if not fallback_text and fallback_rich_html:
             fallback_text = html.unescape(re.sub(r"<[^>]*>", " ", fallback_rich_html))
@@ -17428,8 +17454,36 @@ async def handle_incoming_text_or_file(
             "source_fallback_entities": [entity.to_dict() for entity in (
                 message.entities if message.text else message.caption_entities or [])],
             "source_fallback_rich_html": fallback_rich_html,
+            "source_rich_html_supplied": rich_html_supplied,
             "created_at": time.time(),
         }
+        is_rich_table = bool(
+            isinstance(fallback_rich_html, str)
+            and re.search(r"<table\b", fallback_rich_html, flags=re.IGNORECASE))
+        if is_rich_table:
+            try:
+                if rich_html_supplied:
+                    await context.bot.send_rich_message(
+                        chat_id=int(user_id), rich_html=fallback_rich_html,
+                        reply_markup=message.reply_markup)
+                else:
+                    preview_markup = (
+                        {"reply_markup": message.reply_markup}
+                        if message.reply_markup
+                        and getattr(message.reply_markup, "inline_keyboard", None)
+                        else {})
+                    await context.bot.copy_message(
+                        chat_id=int(user_id), from_chat_id=int(message.chat_id),
+                        message_id=int(message.message_id), **preview_markup)
+            except Exception as exc:
+                context.user_data.pop("pending_broadcast", None)
+                user_search_state[user_id] = "waiting_broadcast_msg"
+                await message.reply_text(
+                    "Rich Table preview copy nahi ho saka; broadcast confirm nahi hua. "
+                    "Post dobara bhejein ya forward karein."
+                )
+                logger.warning("Rich Table admin preview failed (%s)", type(exc).__name__)
+                return
         user_search_state[user_id] = "waiting_broadcast_confirmation"
         if message.text:
             kind = "Text"
@@ -22620,6 +22674,10 @@ async def run_broadcast_background(
         if isinstance(source_markup_data, dict) else None)
     source_fallback_text = job_state.get("source_fallback_text")
     source_fallback_rich_html = job_state.get("source_fallback_rich_html")
+    source_rich_html_supplied = bool(job_state.get("source_rich_html_supplied"))
+    source_is_rich_table = (
+        isinstance(source_fallback_rich_html, str)
+        and re.search(r"<table\b", source_fallback_rich_html, flags=re.IGNORECASE))
     source_entity_data = job_state.get("source_fallback_entities") or []
     source_entities = [MessageEntity.de_json(item, bot) for item in source_entity_data
                        if isinstance(item, dict)]
@@ -22698,9 +22756,7 @@ async def run_broadcast_background(
                             message_ids=source_message_ids)
 
                 async def send_primary() -> None:
-                    if (isinstance(source_fallback_rich_html, str)
-                            and re.search(r"<table\b", source_fallback_rich_html,
-                                          flags=re.IGNORECASE)):
+                    if source_is_rich_table and source_rich_html_supplied:
                         await bot.send_rich_message(
                             chat_id=int(uid_str), rich_html=source_fallback_rich_html,
                             reply_markup=source_reply_markup)
@@ -22719,8 +22775,10 @@ async def run_broadcast_background(
                 except Exception as copy_exc:
                     delivered = False
                     # A stale/unsupported source inline keyboard must not block
-                    # delivery of the actual edited post.
-                    if source_reply_markup and len(source_message_ids) == 1:
+                    # delivery of a native Rich Table. Do not replace rich posts
+                    # with plain text if Telegram cannot copy/send them.
+                    if (not source_rich_html_supplied
+                            and source_reply_markup and len(source_message_ids) == 1):
                         try:
                             await bot.copy_message(
                                 chat_id=int(uid_str), from_chat_id=source_chat_id,
@@ -22728,6 +22786,8 @@ async def run_broadcast_background(
                             delivered = True
                         except Exception as markup_exc:
                             copy_exc = markup_exc
+                    if source_is_rich_table and not delivered:
+                        raise copy_exc
                     # copyMessage can reject some Telegram-native edited posts.
                     # Re-send the original text and entities without parsing or
                     # altering them (including link, custom-emoji and blockquote entities).
@@ -25792,6 +25852,7 @@ async def button_handler(
         source_fallback_text = pending.get("source_fallback_text")
         source_fallback_entities = pending.get("source_fallback_entities", [])
         source_fallback_rich_html = pending.get("source_fallback_rich_html")
+        source_rich_html_supplied = bool(pending.get("source_rich_html_supplied"))
         if not source_message_ids:
             source_message_ids = [source_message_id]
         context.user_data.pop("pending_broadcast", None)
@@ -25809,6 +25870,7 @@ async def button_handler(
             "source_fallback_text": source_fallback_text,
             "source_fallback_entities": source_fallback_entities,
             "source_fallback_rich_html": source_fallback_rich_html,
+            "source_rich_html_supplied": source_rich_html_supplied,
             "all_users": all_users,
             "next_index": 0,
             "sent_count": 0,

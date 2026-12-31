@@ -25,7 +25,8 @@ NODES = [
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     and node.name in {
         "telegram_copy_text_button", "telegram_rich_html_copy_buttons",
-        "telegram_rich_grid_html", "broadcast_message_rich_html", "RichGridBot",
+        "telegram_rich_grid_html", "broadcast_message_rich_html",
+        "broadcast_message_is_explicit_rich_html", "RichGridBot",
     }
 ]
 NAMESPACE = {
@@ -52,6 +53,8 @@ telegram_rich_grid_html = NAMESPACE["telegram_rich_grid_html"]
 telegram_copy_text_button = NAMESPACE["telegram_copy_text_button"]
 telegram_rich_html_copy_buttons = NAMESPACE["telegram_rich_html_copy_buttons"]
 broadcast_message_rich_html = NAMESPACE["broadcast_message_rich_html"]
+broadcast_message_is_explicit_rich_html = NAMESPACE[
+    "broadcast_message_is_explicit_rich_html"]
 
 
 class RichMessagePresentationTests(unittest.TestCase):
@@ -524,7 +527,36 @@ class RichMessagePresentationTests(unittest.TestCase):
                     broadcast_message_rich_html(message),
                     "<table bordered><tr><td>Table</td></tr></table>")
 
-    def test_table_broadcast_uses_native_rich_sender_as_primary_path(self):
+    def test_native_rich_table_is_copied_but_explicit_html_uses_rich_sender(self):
+        native = type("Incoming", (), {
+            "api_kwargs": {"rich_message": {"html": "<table bordered><tr><td>A</td></tr></table>"}}
+        })()
+        supplied_html = type("Incoming", (), {
+            "text": "<table bordered><tr><td>A</td></tr></table>"
+        })()
+        self.assertFalse(broadcast_message_is_explicit_rich_html(native))
+        self.assertTrue(broadcast_message_is_explicit_rich_html(supplied_html))
+
+    def test_admin_preview_copies_original_native_table_before_confirmation(self):
+        handler = next(
+            node for node in TREE.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "handle_incoming_text_or_file")
+        handler_source = ast.get_source_segment(SOURCE.read_text(encoding="utf-8"), handler)
+        preview_section = handler_source.split(
+            'if user_id in user_search_state and user_search_state.get(user_id) == "waiting_broadcast_msg":',
+            1)[1].split(
+                'if user_search_state.get(user_id) == "waiting_broadcast_confirmation":',
+                1)[0]
+        self.assertIn("await context.bot.copy_message(", preview_section)
+        self.assertIn("from_chat_id=int(message.chat_id)", preview_section)
+        self.assertIn("message_id=int(message.message_id)", preview_section)
+        self.assertIn("await context.bot.send_rich_message(", preview_section)
+        self.assertLess(
+            preview_section.index("if is_rich_table:"),
+            preview_section.index('user_search_state[user_id] = "waiting_broadcast_confirmation"'))
+
+    def test_table_broadcast_uses_copy_message_unless_html_was_supplied(self):
         worker = next(
             node for node in TREE.body
             if isinstance(node, ast.AsyncFunctionDef)
@@ -532,10 +564,12 @@ class RichMessagePresentationTests(unittest.TestCase):
         worker_source = ast.get_source_segment(SOURCE.read_text(encoding="utf-8"), worker)
         primary_sender = worker_source.split(
             "async def send_primary() -> None:", 1)[1].split("\n\n                try:", 1)[0]
-        self.assertIn("re.search(r\"<table\\b\"", primary_sender)
+        self.assertIn("if source_is_rich_table and source_rich_html_supplied:", primary_sender)
         self.assertIn("await bot.send_rich_message(", primary_sender)
         self.assertIn("await send_primary()", worker_source)
         self.assertIn("await copy_source()", primary_sender)
+        self.assertIn("if source_is_rich_table and not delivered:", worker_source)
+        self.assertIn("source_rich_html_supplied", worker_source)
 
     def test_qr_photo_caption_uses_native_table_and_keeps_keyboard(self):
         bot = RichGridBot("123456:TEST")

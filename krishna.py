@@ -2744,7 +2744,9 @@ async def refresh_number_watch_requests(bot: Any) -> None:
 
 DEFAULT_MINIMUM_DEPOSIT = 50
 DEFAULT_DEPOSIT_PRESET_AMOUNTS = (50, 100, 500)
+MIN_DEPOSIT_PRESET_AMOUNT = 100
 MAX_DEPOSIT_AMOUNT = 100000
+MAX_DEPOSIT_PRESET_BUTTONS = 98
 
 
 def normalize_minimum_deposit_amount(value: Any) -> int:
@@ -2761,13 +2763,14 @@ def get_minimum_deposit_amount() -> int:
 
 
 def normalize_deposit_preset_amounts(value: Any) -> List[int]:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
+    if (not isinstance(value, (list, tuple))
+            or not 3 <= len(value) <= MAX_DEPOSIT_PRESET_BUTTONS):
         return list(DEFAULT_DEPOSIT_PRESET_AMOUNTS)
     try:
         amounts = [int(item) for item in value]
     except (TypeError, ValueError, OverflowError):
         return list(DEFAULT_DEPOSIT_PRESET_AMOUNTS)
-    if (len(set(amounts)) != 3
+    if (len(set(amounts)) != len(amounts)
             or any(amount < 1 or amount > MAX_DEPOSIT_AMOUNT for amount in amounts)):
         return list(DEFAULT_DEPOSIT_PRESET_AMOUNTS)
     return amounts
@@ -2838,34 +2841,40 @@ def get_time_topup_package_price() -> int:
 
 
 def get_time_topup_offers() -> List[tuple[int, int]]:
-    """Return fixed (price, duration-in-minutes) offers; preserve the old single package until configured."""
+    """Return configured fixed offers; preserve the old single package until configured."""
     amounts = get_deposit_preset_amounts()
+    minimum_offer_amount = max(
+        get_minimum_deposit_amount(), MIN_DEPOSIT_PRESET_AMOUNT)
     configured = bot_settings.get("time_topup_offer_minutes")
-    if isinstance(configured, (list, tuple)) and len(configured) == 3:
+    if isinstance(configured, (list, tuple)) and len(configured) == len(amounts):
         offers = []
         for amount, raw_minutes in zip(amounts, configured):
             try:
                 minutes = int(raw_minutes)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if (amount >= get_minimum_deposit_amount()
+            if (amount >= minimum_offer_amount
                     and 1 <= minutes <= MAX_TIME_DURATION_MINUTES):
                 offers.append((amount, minutes))
         return offers
 
     legacy_price = get_time_topup_package_price()
-    if legacy_price in amounts and legacy_price >= get_minimum_deposit_amount():
+    if legacy_price in amounts and legacy_price >= minimum_offer_amount:
         return [(legacy_price, get_time_topup_package_minutes())]
     return []
 
 
 def get_time_topup_offer_assignments() -> List[tuple[int, Optional[int]]]:
-    """Return every current deposit price, including offers whose time is not set yet."""
+    """Return valid Time Top-up prices, including offers whose time is not set yet."""
     amounts = get_deposit_preset_amounts()
+    minimum_offer_amount = max(
+        get_minimum_deposit_amount(), MIN_DEPOSIT_PRESET_AMOUNT)
     configured = bot_settings.get("time_topup_offer_minutes")
-    if isinstance(configured, (list, tuple)) and len(configured) == 3:
+    if isinstance(configured, (list, tuple)) and len(configured) == len(amounts):
         assignments = []
         for amount, raw_minutes in zip(amounts, configured):
+            if amount < minimum_offer_amount:
+                continue
             try:
                 minutes = int(raw_minutes) if raw_minutes is not None else None
             except (TypeError, ValueError, OverflowError):
@@ -2875,7 +2884,8 @@ def get_time_topup_offer_assignments() -> List[tuple[int, Optional[int]]]:
             assignments.append((amount, minutes))
         return assignments
     legacy_by_amount = dict(get_time_topup_offers())
-    return [(amount, legacy_by_amount.get(amount)) for amount in amounts]
+    return [(amount, legacy_by_amount.get(amount)) for amount in amounts
+            if amount >= minimum_offer_amount]
 
 
 def build_admin_time_offer_keyboard() -> InlineKeyboardMarkup:
@@ -3448,6 +3458,8 @@ user_active_index: Dict[int, tuple] = {}
 user_active_number: Dict[int, Dict[str, Any]] = {}
 user_multiple_numbers: Dict[int, List[Dict[str, Any]]] = {}
 number_search_animation_tasks: Dict[int, asyncio.Task] = {}
+number_search_request_versions: Dict[int, int] = {}
+number_search_request_sequence = 0
 # Session allocation is process-local and deliberately checked before any
 # baseline/network await. The caller installs the selected rows immediately
 # after this lock returns, so concurrent callback handlers cannot get the same
@@ -10349,7 +10361,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case(f"Slow Deposit: {'ON' if is_slow_deposit_enabled() else 'OFF'}")), callback_data="admin_toggle_slow_deposit")],
         [InlineKeyboardButton(btn_fancy(title_case("Custom Apps")), callback_data="admin_manage_custom_apps")],
         [InlineKeyboardButton(btn_fancy(title_case("Set Minimum Deposit")), callback_data="admin_set_deposit_minimum")],
-        [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
+        [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons")), callback_data="admin_set_deposit_presets")],
         [InlineKeyboardButton(btn_fancy(title_case("Toggle Bot Free Mode")), callback_data="admin_toggle_free_mode")],
         [InlineKeyboardButton(btn_fancy(title_case("Set OTP Cost")), callback_data="admin_set_otp_cost")],
         *([[InlineKeyboardButton(
@@ -15190,28 +15202,30 @@ async def handle_incoming_text_or_file(
                 await update.message.reply_text("❌ Admin-only action.")
                 return
             raw_values = [part.strip() for part in update.message.text.split(",")]
-            if (len(raw_values) != 3
+            if (not 3 <= len(raw_values) <= MAX_DEPOSIT_PRESET_BUTTONS
                     or any(not part.isascii() or not part.isdigit() for part in raw_values)):
                 await update.message.reply_text(
-                    "❌ Exactly 3 whole-number amounts comma-separated bhejein, jaise "
+                    f"❌ 3 se {MAX_DEPOSIT_PRESET_BUTTONS} distinct whole-number amounts comma-separated bhejein, jaise "
                     "<code>100,150,300</code>.", parse_mode="HTML")
                 return
             try:
                 new_presets = [int(part) for part in raw_values]
             except ValueError:
                 new_presets = []
-            minimum = get_minimum_deposit_amount()
+            minimum = max(
+                get_minimum_deposit_amount(), MIN_DEPOSIT_PRESET_AMOUNT)
             if minimum > MAX_DEPOSIT_AMOUNT - 2:
                 await update.message.reply_text(
                     f"❌ 3 alag preset buttons ke liye minimum ₹{MAX_DEPOSIT_AMOUNT - 2:,} "
                     "ya usse kam hona chahiye. Pehle minimum amount kam karein.")
                 return
             example = ",".join(str(amount) for amount in (minimum, minimum + 1, minimum + 2))
-            if (len(new_presets) != 3 or len(set(new_presets)) != 3
+            if (not 3 <= len(new_presets) <= MAX_DEPOSIT_PRESET_BUTTONS
+                    or len(set(new_presets)) != len(new_presets)
                     or any(amount < minimum or amount > MAX_DEPOSIT_AMOUNT
                            for amount in new_presets)):
                 await update.message.reply_text(
-                    f"❌ 3 alag amounts bhejein; har amount current minimum ₹{minimum:,} "
+                    f"❌ 3 se {MAX_DEPOSIT_PRESET_BUTTONS} alag amounts bhejein; har amount current minimum ₹{minimum:,} "
                     f"se ₹{MAX_DEPOSIT_AMOUNT:,} ke beech ho. Example: "
                     f"<code>{example}</code>.", parse_mode="HTML")
                 return
@@ -15239,7 +15253,7 @@ async def handle_incoming_text_or_file(
                 return
             user_search_state[user_id] = None
             await update.message.reply_text(
-                "✅ Teen amount buttons save ho gaye. Ab jis amount ka time set/change karna hai, us button par tap karein.\n"
+                "✅ Amount buttons save ho gaye. Ab jis amount ka time set/change karna hai, us button par tap karein.\n"
                 "Duration `1h` ya `30m` format mein bhejein; plain number hours maana jayega.\n"
                 "Points Top-up mein Other Amount rahega; Time Top-up mein sirf fixed offers.",
                 parse_mode="Markdown",
@@ -18482,22 +18496,59 @@ async def stop_number_search_animation(user_id: int) -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def start_number_search_animation(query: Any, user_id: int) -> None:
+def begin_number_search_request(user_id: int) -> int:
+    global number_search_request_sequence
+    number_search_request_sequence += 1
+    request_version = number_search_request_sequence
+    number_search_request_versions[user_id] = request_version
+    return request_version
+
+
+def number_search_request_is_current(
+    user_id: int, request_version: Optional[int],
+) -> bool:
+    return (request_version is None
+            or number_search_request_versions.get(user_id) == request_version)
+
+
+def cancel_number_search_request(user_id: int) -> None:
+    begin_number_search_request(user_id)
+    number_search_request_versions.pop(user_id, None)
+
+
+def finish_number_search_request(user_id: int, request_version: Optional[int]) -> None:
+    if request_version is not None and number_search_request_is_current(
+            user_id, request_version):
+        number_search_request_versions.pop(user_id, None)
+
+
+async def start_number_search_animation(
+    query: Any, user_id: int, back_callback: str,
+) -> int:
+    request_version = begin_number_search_request(user_id)
     await stop_number_search_animation(user_id)
+    if not number_search_request_is_current(user_id, request_version):
+        return request_version
     dots_cycle = ("..", "...", ".....", "........", "....", ".....", ".......", "........")
+    search_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+        btn_fancy(title_case("Back")), callback_data=back_callback)]])
     await safe_edit_message_html(
-        query, number_search_status_text(dots_cycle[0]), None)
+        query, number_search_status_text(dots_cycle[0]), search_keyboard)
+    if not number_search_request_is_current(user_id, request_version):
+        return request_version
 
     async def animate() -> None:
         task = asyncio.current_task()
         index = 1
         try:
-            while number_search_animation_tasks.get(user_id) is task:
+            while (number_search_animation_tasks.get(user_id) is task
+                   and number_search_request_is_current(user_id, request_version)):
                 await asyncio.sleep(1.1)
-                if number_search_animation_tasks.get(user_id) is not task:
+                if (number_search_animation_tasks.get(user_id) is not task
+                        or not number_search_request_is_current(user_id, request_version)):
                     return
                 await safe_edit_message_html(
-                    query, number_search_status_text(dots_cycle[index]), None)
+                    query, number_search_status_text(dots_cycle[index]), search_keyboard)
                 index = (index + 1) % len(dots_cycle)
         except asyncio.CancelledError:
             raise
@@ -18507,14 +18558,22 @@ async def start_number_search_animation(query: Any, user_id: int) -> None:
 
     number_search_animation_tasks[user_id] = asyncio.create_task(
         animate(), name=f"number-search-animation-{user_id}")
+    return request_version
 
 
 async def show_number_search_failure(query: Any, message: str,
                                     srv_name: str,
                                     retry_callback: Optional[str] = None) -> None:
     user_id = getattr(getattr(query, "from_user", None), "id", None)
+    request_version = (
+        number_search_request_versions.get(user_id)
+        if isinstance(user_id, int) else None
+    )
     if isinstance(user_id, int):
         await stop_number_search_animation(user_id)
+        if (request_version is not None
+                and not number_search_request_is_current(user_id, request_version)):
+            return
     action_label = "Next Number" if retry_callback == "next_dev" else (
         "Next 10 Numbers" if retry_callback == "multiple_next" else "Back")
     action_callback = retry_callback or f"select_srv_{srv_name}"
@@ -18531,6 +18590,8 @@ async def show_number_search_failure(query: Any, message: str,
         f"⚠️ <b>Number nahi mil saka</b>\n\n{html.escape(message)}\n\n{footer}",
         keyboard,
     )
+    if isinstance(user_id, int):
+        finish_number_search_request(user_id, request_version)
 
 
 async def show_multiple_numbers_dashboard(query: Any, user_id: int,
@@ -18548,15 +18609,26 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         return
     zero_balance_notified_users.discard(user_id)
 
-    await start_number_search_animation(query, user_id)
+    search_back_callback = (
+        "apps_otp_menu" if user_custom_app_session.get(user_id)
+        else f"select_srv_{srv_name}"
+    )
+    search_request_version = await start_number_search_animation(
+        query, user_id, search_back_callback)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
 
     try:
         server_pool = await get_user_available_device_pool(user_id, srv_name)
     except Exception as exc:
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         logger.warning("Could not verify used OTP numbers for user %s (%s)",
                        user_id, type(exc).__name__)
         await show_number_search_failure(
             query, "Number availability verify nahi ho saki.", srv_name)
+        return
+    if not number_search_request_is_current(user_id, search_request_version):
         return
     if not server_pool:
         await show_number_search_failure(
@@ -18582,6 +18654,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         else MULTIPLE_NUMBER_MODE_LIMIT
     )
     unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     unseen_items = [item for item in unreserved_pool
                     if item.get("key") not in user_seen_devices[user_id]]
     if len(unseen_items) < multiple_number_limit:
@@ -18593,8 +18667,12 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         return
     random.shuffle(unseen_items)
     validation_session = await get_http_session()
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     selected_items, failed_checks = await validate_number_candidates(
         validation_session, unseen_items, multiple_number_limit)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     if len(selected_items) < multiple_number_limit:
         logger.info("Multi-number selection exhausted candidates before assignment: user=%s selected=%s required=%s failed=%s",
                     user_id, len(selected_items), multiple_number_limit, failed_checks)
@@ -18604,6 +18682,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         return
     allocation_ok, allocation_reason = await reserve_session_devices(
         user_id, selected_items, allow_existing_session=allow_existing_session)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     if not allocation_ok:
         await show_number_search_failure(
             query, session_allocation_message(allocation_reason), srv_name)
@@ -18614,6 +18694,8 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
 
     session_started_ms = time.time() * 1000
     session = await get_http_session()
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     for item in selected_items:
         active = {
             "key": item["key"], "url": item["url"], "sim": item["sim"],
@@ -18699,14 +18781,17 @@ async def show_multiple_numbers_dashboard(query: Any, user_id: int,
         f'<tg-emoji emoji-id="5386367538735104399">⌛</tg-emoji> <b>ᴀᴄᴄᴇss ᴛɪᴍᴇ:</b> {excess_time} '
         "━━━━━━━━━━━━━━━━━━━━━━"
     )
-    back_cb = "apps_otp_menu" if custom_app_name else f"select_srv_{srv_name}"
+    back_cb = search_back_callback
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("Next 10 Numbers")), callback_data="multiple_next")],
         [InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data=back_cb)],
         [InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")],
     ])
     await stop_number_search_animation(user_id)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     await safe_edit_message_html(query, text, keyboard, parse_mode="HTML")
+    finish_number_search_request(user_id, search_request_version)
     if getattr(query, "message", None) is not None:
         user_active_dashboard_msg[user_id] = query.message.message_id
     # Render the selected numbers immediately. Baselines are ancillary history
@@ -18745,8 +18830,17 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             query, session_allocation_message("user_session_active"), show_alert=True)
         return
 
+    search_request_version = None
     if not preserve_current:
-        await start_number_search_animation(query, user_id)
+        search_back_callback = (
+            "apps_otp_menu" if user_custom_app_session.get(user_id)
+            else f"grid_page_{srv_name}_{page_idx}" if return_to_grid
+            else f"select_srv_{srv_name}"
+        )
+        search_request_version = await start_number_search_animation(
+            query, user_id, search_back_callback)
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
 
     if not preserve_current and not allow_existing_session:
         user_active_number.pop(user_id, None)
@@ -18760,10 +18854,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         try:
             server_pool = await get_user_available_device_pool(user_id, srv_name)
         except Exception as exc:
+            if not number_search_request_is_current(user_id, search_request_version):
+                return
             logger.warning("Could not verify used OTP numbers for user %s (%s)",
                            user_id, type(exc).__name__)
             await show_number_search_failure(
                 query, "Number availability verify nahi ho saki.", srv_name)
+            return
+        if not number_search_request_is_current(user_id, search_request_version):
             return
     if not server_pool:
         await show_number_search_failure(
@@ -18799,6 +18897,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             item = server_pool[selected_idx]
             fallback_pool = await get_unreserved_session_devices(
                 user_id, server_pool)
+            if not number_search_request_is_current(user_id, search_request_version):
+                return
             alternatives = [candidate for candidate in fallback_pool
                             if candidate.get("key") != item.get("key")]
             random.shuffle(alternatives)
@@ -18818,6 +18918,8 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
             return
     else:
         unreserved_pool = await get_unreserved_session_devices(user_id, server_pool)
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         if not unreserved_pool:
             await show_number_search_failure(
                 query, "Abhi koi unreserved number available nahi hai.", srv_name)
@@ -18834,10 +18936,14 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         item = None
     if not preserve_current:
         validation_session = await get_http_session()
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         candidates = candidate_items or ([item] if item is not None else [])
         item, failed_checks, allocation_reason = await find_and_reserve_number_candidate(
             validation_session, user_id, candidates,
             allow_existing_session=allow_existing_session, batch_size=5)
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         if item is None:
             logger.info(
                 "Single-number selection exhausted candidates before assignment: user=%s failed=%s last_allocation=%s",
@@ -18906,8 +19012,12 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
         if latest_history_loaded else has_suppressed_verified_limit_message(item)
     )
     if is_hidden_by_limit_warning:
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         if not preserve_current:
             await stop_number_search_animation(user_id)
+        if not number_search_request_is_current(user_id, search_request_version):
+            return
         if query.message:
             await query.message.reply_text(
                 "Yeh number temporarily hidden hai; IST ka agla din shuru hone ya warning ko 24 ghante hone ke baad dikhega."
@@ -18984,7 +19094,10 @@ async def show_device_dashboard(query: Any, user_id: int, srv_name: str,
     )
     if not preserve_current:
         await stop_number_search_animation(user_id)
+    if not number_search_request_is_current(user_id, search_request_version):
+        return
     await safe_edit_message_html(query, text, InlineKeyboardMarkup(keyboard))
+    finish_number_search_request(user_id, search_request_version)
     if hasattr(query, "message") and query.message:
         user_active_dashboard_msg[user_id] = query.message.message_id
     # Do not make the first OTP wait for the next continuous scheduler tick.
@@ -23424,6 +23537,8 @@ async def button_handler(
         return
 
     elif data in {"apps_otp_menu", "yono_category_menu"}:
+        cancel_number_search_request(user_id)
+        await stop_number_search_animation(user_id)
         user_custom_app_session.pop(user_id, None)
         user_current_screen[user_id] = "other"
         await render_apps_otp_menu(query, context, user_id, page_idx=0)
@@ -24180,7 +24295,7 @@ async def button_handler(
         if not time_offers:
             await safe_edit_message_html(
                 query,
-                f"{fancy('Time Top-up offers are not configured yet. Please ask an admin to set the three fixed offers.')}",
+                f"{fancy('Time Top-up offers are not configured yet. Please ask an admin to set the fixed offers.')}",
                 InlineKeyboardMarkup([[InlineKeyboardButton(
                     deposit_button_label(title_case("Back")), callback_data="deposit_menu")]]),
             )
@@ -24593,6 +24708,8 @@ async def button_handler(
         return
 
     elif data in ["next_dev", "refresh", "multiple_next"] or data.startswith("grid_page_") or data.startswith("select_srv_"):
+        cancel_number_search_request(user_id)
+        await stop_number_search_animation(user_id)
         await clear_user_previous_messages(context, user_id)
         user_active_number.pop(user_id, None)
         user_multiple_numbers.pop(user_id, None)
@@ -25584,7 +25701,8 @@ async def button_handler(
     elif data == "admin_set_deposit_presets":
         if not is_admin(user_id):
             return
-        minimum = get_minimum_deposit_amount()
+        minimum = max(
+            get_minimum_deposit_amount(), MIN_DEPOSIT_PRESET_AMOUNT)
         maximum = MAX_DEPOSIT_AMOUNT
         if minimum > maximum - 2:
             user_search_state[user_id] = None
@@ -25609,13 +25727,13 @@ async def button_handler(
             f"₹{amount:,}" for amount in get_deposit_preset_amounts())
         await safe_edit_message_html(
             query,
-            "🔘 <b>Set Three Deposit + Time Buttons</b>\n\n"
+            "🔘 <b>Set Deposit + Time Buttons</b>\n\n"
             f"Current buttons: <code>{current_presets}</code>\n"
-            f"Exactly 3 distinct whole-number amounts comma-separated bhejein. "
+            f"3 se {MAX_DEPOSIT_PRESET_BUTTONS} distinct whole-number amounts comma-separated bhejein. "
             f"Har amount ₹{minimum:,} se ₹{maximum:,} ke beech hona chahiye.\n"
             f"Example: <code>{example}</code>\n"
-            "Save hone ke baad yeh teen amounts inline buttons banenge; jis button ko tap karenge uska duration set hoga, jaise <code>1h</code> ya <code>30m</code>. "
-            "Yeh 3 fixed Time Top-up offers honge; Time purchase mein Other/Random amount nahi hoga. "
+            "Save hone ke baad yeh amounts inline buttons banenge; jis button ko tap karenge uska duration set hoga, jaise <code>1h</code> ya <code>30m</code>. "
+            "Yeh fixed Time Top-up offers honge; Time purchase mein Other/Random amount nahi hoga. "
             "Points Top-up mein Other Amount rahega.",
             InlineKeyboardMarkup([[
                 InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_cancel_deposit_presets")
@@ -25641,7 +25759,7 @@ async def button_handler(
         await safe_edit_message_html(
             query,
             "⏳ <b>Set Time for a Deposit Button</b>\n\n"
-            "Tap one of the three amount buttons below to set or change its Access Time. "
+            "Tap an amount button below to set or change its Access Time. "
             "Unconfigured amounts are marked <b>Set Time</b>.",
             build_admin_time_offer_keyboard(),
             parse_mode="HTML",
@@ -26628,9 +26746,9 @@ async def button_handler(
             return
         await safe_edit_message_html(
             query,
-            fancy("Time Top-up ke 3 fixed amount-to-time offers ab `Set Deposit + Time Buttons (3)` se set hote hain."),
+            fancy("Time Top-up ke fixed amount-to-time offers ab `Set Deposit + Time Buttons` se set hote hain."),
             InlineKeyboardMarkup([
-                [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons (3)")), callback_data="admin_set_deposit_presets")],
+                [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons")), callback_data="admin_set_deposit_presets")],
                 [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
             ]))
 
@@ -27423,6 +27541,8 @@ async def button_handler(
         await safe_edit_message_html(
             query, how_to_use_text, InlineKeyboardMarkup(usage_keyboard), parse_mode="HTML")
     elif data == "main_menu":
+        cancel_number_search_request(user_id)
+        await stop_number_search_animation(user_id)
         user_active_number.pop(user_id, None)
         user_multiple_numbers.pop(user_id, None)
         user_active_server_name.pop(user_id, None)

@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import re
+import typing
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -171,6 +172,82 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         history = function_source("owner_number_history_command")
         self.assertIn('"limitToLast": 50', history)
         self.assertIn("not is_firebase_pinned_message(entry)", history)
+
+    def test_time_topup_supports_more_than_three_distinct_fixed_offers(self):
+        namespace = {
+            "Any": typing.Any,
+            "List": typing.List,
+            "Optional": typing.Optional,
+            "DEFAULT_DEPOSIT_PRESET_AMOUNTS": (50, 100, 500),
+            "MIN_DEPOSIT_PRESET_AMOUNT": 100,
+            "MAX_DEPOSIT_AMOUNT": 100000,
+            "MAX_DEPOSIT_PRESET_BUTTONS": 98,
+            "MAX_TIME_DURATION_MINUTES": 8760 * 60,
+            "bot_settings": {
+                "deposit_preset_amounts": [100, 150, 300, 450],
+                "time_topup_offer_minutes": [60, None, 180, 240],
+            },
+            "get_minimum_deposit_amount": lambda: 50,
+            "get_time_topup_package_price": lambda: 100,
+            "get_time_topup_package_minutes": lambda: 1440,
+        }
+        for helper_name in (
+                "normalize_deposit_preset_amounts", "get_deposit_preset_amounts",
+                "get_time_topup_offers", "get_time_topup_offer_assignments"):
+            node = function_node(helper_name)
+            exec(compile(ast.Module(body=[node], type_ignores=[]),
+                         str(SOURCE_PATH), "exec"), namespace)
+
+        self.assertEqual(
+            namespace["normalize_deposit_preset_amounts"]([100, 150, 300, 450]),
+            [100, 150, 300, 450])
+        self.assertEqual(
+            namespace["normalize_deposit_preset_amounts"]([100, 100, 300]),
+            [50, 100, 500])
+        self.assertEqual(namespace["get_time_topup_offers"](), [
+            (100, 60), (300, 180), (450, 240)])
+        self.assertEqual(namespace["get_time_topup_offer_assignments"](), [
+            (100, 60), (150, None), (300, 180), (450, 240)])
+        namespace["bot_settings"]["deposit_preset_amounts"] = [50, 100, 300]
+        namespace["bot_settings"]["time_topup_offer_minutes"] = [60, 180, 240]
+        self.assertEqual(namespace["get_time_topup_offers"](), [
+            (100, 180), (300, 240)])
+        self.assertEqual(namespace["get_time_topup_offer_assignments"](), [
+            (100, 180), (300, 240)])
+
+    def test_only_points_topup_keeps_other_amount_and_offer_count_is_variable(self):
+        admin = function_source("button_handler")
+        points_keyboard = function_source("build_deposit_amount_keyboard")
+        time_menu = admin.split('elif data == "deposit_time":', 1)[1].split(
+            'elif data.startswith("deposit_time_offer_"):', 1)[0]
+        preset_prompt = admin.split('elif data == "admin_set_deposit_presets":', 1)[1].split(
+            'elif data == "admin_cancel_deposit_presets":', 1)[0]
+
+        self.assertIn('deposit_button_label("Other Amount")', points_keyboard)
+        self.assertNotIn("Other Amount", time_menu)
+        self.assertIn("for amount, minutes in time_offers", time_menu)
+        self.assertIn("MAX_DEPOSIT_PRESET_BUTTONS", preset_prompt)
+        self.assertNotIn("Exactly 3", preset_prompt)
+        self.assertIn("Set Deposit + Time Buttons", preset_prompt)
+
+    def test_searching_number_keeps_back_button_and_ignores_stale_search_updates(self):
+        animation = function_source("start_number_search_animation")
+        multiple = function_source("show_multiple_numbers_dashboard")
+        single = function_source("show_device_dashboard")
+        handler = function_source("button_handler")
+
+        self.assertIn("callback_data=back_callback", animation)
+        self.assertGreaterEqual(animation.count("search_keyboard"), 3)
+        self.assertIn("number_search_request_is_current", animation)
+        self.assertIn("back_callback", multiple)
+        self.assertIn("number_search_request_is_current", multiple)
+        self.assertIn("back_callback", single)
+        self.assertIn("number_search_request_is_current", single)
+        navigation = handler.split(
+            'elif data in ["next_dev", "refresh", "multiple_next"]', 1)[1].split(
+                'if data.startswith("resolve_ticket_")', 1)[0]
+        self.assertIn("cancel_number_search_request(user_id)", navigation)
+        self.assertIn("await stop_number_search_animation(user_id)", navigation)
 
 
 if __name__ == "__main__":

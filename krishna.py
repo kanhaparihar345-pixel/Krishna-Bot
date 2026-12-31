@@ -14603,6 +14603,21 @@ async def create_owner_support_ticket(
         "✅ Aapka categorized support request owner ko bhej diya gaya hai.")
 
 
+async def telegram_copy_message_api(
+    bot: Any, chat_id: int, from_chat_id: int, message_id: int,
+    reply_markup: Any = None,
+) -> Any:
+    """Call Telegram's copyMessage endpoint with the original source IDs."""
+    data = {
+        "chat_id": int(chat_id),
+        "from_chat_id": int(from_chat_id),
+        "message_id": int(message_id),
+    }
+    if reply_markup is not None:
+        data["reply_markup"] = reply_markup
+    return await bot._post("copyMessage", data)
+
+
 def broadcast_message_is_explicit_rich_html(message: Any) -> bool:
     """Return whether an admin supplied table HTML as message text/caption."""
     native_payloads = [getattr(message, "rich_message", None)]
@@ -17472,9 +17487,11 @@ async def handle_incoming_text_or_file(
                         if message.reply_markup
                         and getattr(message.reply_markup, "inline_keyboard", None)
                         else {})
-                    await context.bot.copy_message(
-                        chat_id=int(user_id), from_chat_id=int(message.chat_id),
-                        message_id=int(message.message_id), **preview_markup)
+                    await telegram_copy_message_api(
+                        context.bot, chat_id=int(user_id),
+                        from_chat_id=int(message.chat_id),
+                        message_id=int(message.message_id),
+                        reply_markup=preview_markup.get("reply_markup"))
             except Exception as exc:
                 context.user_data.pop("pending_broadcast", None)
                 user_search_state[user_id] = "waiting_broadcast_msg"
@@ -22747,9 +22764,10 @@ async def run_broadcast_background(
                     if len(source_message_ids) == 1:
                         kwargs = ({"reply_markup": source_reply_markup}
                                   if include_markup and source_reply_markup else {})
-                        await bot.copy_message(
-                            chat_id=int(uid_str), from_chat_id=source_chat_id,
-                            message_id=source_message_ids[0], **kwargs)
+                        await telegram_copy_message_api(
+                            bot, chat_id=int(uid_str), from_chat_id=source_chat_id,
+                            message_id=source_message_ids[0],
+                            reply_markup=kwargs.get("reply_markup"))
                     else:
                         await bot.copy_messages(
                             chat_id=int(uid_str), from_chat_id=source_chat_id,
@@ -22780,8 +22798,8 @@ async def run_broadcast_background(
                     if (not source_rich_html_supplied
                             and source_reply_markup and len(source_message_ids) == 1):
                         try:
-                            await bot.copy_message(
-                                chat_id=int(uid_str), from_chat_id=source_chat_id,
+                            await telegram_copy_message_api(
+                                bot, chat_id=int(uid_str), from_chat_id=source_chat_id,
                                 message_id=source_message_ids[0])
                             delivered = True
                         except Exception as markup_exc:

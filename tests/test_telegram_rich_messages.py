@@ -26,7 +26,8 @@ NODES = [
     and node.name in {
         "telegram_copy_text_button", "telegram_rich_html_copy_buttons",
         "telegram_rich_grid_html", "broadcast_message_rich_html",
-        "broadcast_message_is_explicit_rich_html", "RichGridBot",
+        "broadcast_message_is_explicit_rich_html", "telegram_copy_message_api",
+        "RichGridBot",
     }
 ]
 NAMESPACE = {
@@ -55,6 +56,7 @@ telegram_rich_html_copy_buttons = NAMESPACE["telegram_rich_html_copy_buttons"]
 broadcast_message_rich_html = NAMESPACE["broadcast_message_rich_html"]
 broadcast_message_is_explicit_rich_html = NAMESPACE[
     "broadcast_message_is_explicit_rich_html"]
+telegram_copy_message_api = NAMESPACE["telegram_copy_message_api"]
 
 
 class RichMessagePresentationTests(unittest.TestCase):
@@ -548,13 +550,22 @@ class RichMessagePresentationTests(unittest.TestCase):
             1)[1].split(
                 'if user_search_state.get(user_id) == "waiting_broadcast_confirmation":',
                 1)[0]
-        self.assertIn("await context.bot.copy_message(", preview_section)
+        self.assertIn("await telegram_copy_message_api(", preview_section)
         self.assertIn("from_chat_id=int(message.chat_id)", preview_section)
         self.assertIn("message_id=int(message.message_id)", preview_section)
         self.assertIn("await context.bot.send_rich_message(", preview_section)
         self.assertLess(
             preview_section.index("if is_rich_table:"),
             preview_section.index('user_search_state[user_id] = "waiting_broadcast_confirmation"'))
+
+    def test_copy_helper_posts_exact_telegram_copy_message_payload(self):
+        bot = type("Bot", (), {"_post": AsyncMock(return_value={"message_id": 33})})()
+        result = asyncio.run(telegram_copy_message_api(
+            bot, chat_id=77, from_chat_id=-1001234, message_id=22))
+        self.assertEqual(result, {"message_id": 33})
+        bot._post.assert_awaited_once_with("copyMessage", {
+            "chat_id": 77, "from_chat_id": -1001234, "message_id": 22,
+        })
 
     def test_table_broadcast_uses_copy_message_unless_html_was_supplied(self):
         worker = next(

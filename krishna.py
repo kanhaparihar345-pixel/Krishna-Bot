@@ -1399,7 +1399,21 @@ async def user_data_add_otp_key(user_id: Any, field: str, key: str,
         "$push": {field: {"$each": [key], "$slice": -max(1, int(limit))}},
         "$set": {"updated_at": time.time()},
     }
-    result = await _user_data_update_one_with_retry(query, update, upsert=True)
+    try:
+        result = await _user_data_update_one_with_retry(query, update, upsert=True)
+    except Exception as exc:
+        if getattr(exc, "code", None) != 11000:
+            raise
+        # A concurrent upsert may have inserted the same marker. Repeating an
+        # upsert can collide again because ``field: {$ne: key}`` no longer
+        # matches that document; first retry without upsert to avoid a second
+        # attempt to insert the same _id.
+        result = await col_user_data.update_one(query, update, upsert=False)
+        if not getattr(result, "matched_count", 0):
+            doc = await col_user_data.find_one({"_id": doc_id})
+            if isinstance(doc, dict) and key in (doc.get(field) or []):
+                return "exists"
+            raise
     if (getattr(result, "matched_count", 0)
             or getattr(result, "upserted_id", None) is not None):
         return "added"

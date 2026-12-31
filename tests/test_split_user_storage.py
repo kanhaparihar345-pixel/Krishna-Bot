@@ -210,6 +210,8 @@ class FakeDocCollection:
         self.docs = copy.deepcopy(docs or {})
         self.calls = []
         self.duplicate_once = False
+        self.duplicate_payload = {}
+        self.duplicate_on_mismatch = False
 
     async def find_one(self, query, projection=None):
         doc = self.docs.get(query.get("_id"))
@@ -224,13 +226,17 @@ class FakeDocCollection:
         if doc is None:
             if self.duplicate_once:
                 self.duplicate_once = False
-                self.docs[doc_id] = {"_id": doc_id}  # concurrent insert
+                self.docs[doc_id] = {
+                    "_id": doc_id, **copy.deepcopy(self.duplicate_payload)
+                }  # concurrent insert
                 raise DuplicateKeyError()
             doc = {"_id": doc_id}
             self.docs[doc_id] = doc
             for path, value in update.get("$setOnInsert", {}).items():
                 self._set_path(doc, path, copy.deepcopy(value))
         if not _matches(doc, {k: v for k, v in query.items() if k != "_id"}):
+            if upsert and self.duplicate_on_mismatch:
+                raise DuplicateKeyError()
             return SimpleNamespace(acknowledged=True, matched_count=0, upserted_id=None)
         for path, value in update.get("$set", {}).items():
             self._set_path(doc, path, copy.deepcopy(value))
@@ -408,6 +414,17 @@ class SplitUserStorageTest(unittest.TestCase):
         status = asyncio.run(add_key(8, "otp_charge_event_keys", "hash-x", 10))
         self.assertEqual(status, "added")
         self.assertEqual(self.user_data.docs["8"]["otp_charge_event_keys"], ["hash-x"])
+
+    def test_otp_key_duplicate_upsert_race_is_reported_as_exists(self):
+        add_key = self.ns["user_data_add_otp_key"]
+        self.user_data.duplicate_once = True
+        self.user_data.duplicate_payload = {"otp_charge_event_keys": ["hash-x"]}
+        self.user_data.duplicate_on_mismatch = True
+        status = asyncio.run(add_key(8, "otp_charge_event_keys", "hash-x", 10))
+        self.assertEqual(status, "exists")
+        self.assertEqual(self.user_data.docs["8"]["otp_charge_event_keys"], ["hash-x"])
+        self.assertEqual(len(self.user_data.calls), 3)
+        self.assertFalse(self.user_data.calls[-1][3])
 
     def test_user_data_counter_survives_concurrent_upsert(self):
         self.user_data.duplicate_once = True

@@ -54,9 +54,20 @@ class RichMessagePresentationTests(unittest.TestCase):
 
     def test_label_value_content_becomes_native_two_cell_rows(self):
         result = telegram_rich_grid_html("Status: Active\nBalance: ₹25", "HTML")
-        self.assertIn("<td>Status</td><td>Active</td>", result)
-        self.assertIn("<td>Balance</td><td>₹25</td>", result)
+        self.assertIn("<td>Status:</td><td>Active</td>", result)
+        self.assertIn("<td>Balance:</td><td>₹25</td>", result)
         self.assertEqual(result.count("<tr>"), 2)
+
+    def test_formatted_label_and_value_use_separate_cells(self):
+        result = telegram_rich_grid_html(
+            "👤 <b>Name</b>: <b>Krishna</b>\n"
+            "➡️ <b>Balance:</b> 173\n"
+            "➡️ <b>Access Time -</b> 0m",
+            "HTML",
+        )
+        self.assertIn("<td>👤 <b>Name</b>:</td><td><b>Krishna</b></td>", result)
+        self.assertIn("<td>➡️ <b>Balance:</b></td><td>173</td>", result)
+        self.assertIn("<td>➡️ <b>Access Time -</b></td><td>0m</td>", result)
 
     def test_side_by_side_balance_values_get_a_center_divider(self):
         result = telegram_rich_grid_html("Balance: 120 | Balance: 80", "HTML")
@@ -159,7 +170,7 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertEqual(endpoint, "editMessageText")
         self.assertEqual(result, True)
         self.assertEqual(data["reply_markup"], markup)
-        self.assertEqual(data["rich_message"]["html"], "<table bordered compact><tr><td>Balance</td><td>9</td></tr></table>")
+        self.assertEqual(data["rich_message"]["html"], "<table bordered compact><tr><td>Balance:</td><td>9</td></tr></table>")
 
     def test_send_without_inline_keyboard_keeps_existing_standard_path(self):
         bot = RichGridBot("123456:TEST")

@@ -198,10 +198,20 @@ def telegram_rich_grid_html(
             else:
                 rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")
             continue
-        separator = ": " if ": " in line else (" — " if " — " in line else None)
         visible_length = len(re.sub(r"<[^>]*>", "", line))
-        if separator and visible_length <= 64 and "<a " not in line:
-            label, value = line.split(separator, 1)
+        label = value = None
+        if "<a " not in line:
+            closing_tags = r"((?:</(?:b|strong|i|em|u|ins|s|strike|del|code)>)*?)"
+            colon_match = re.search(r":" + closing_tags + r"\s+", line)
+            dash_match = None if colon_match else re.search(
+                r"\s+([—-])" + closing_tags + r"\s+", line)
+            if colon_match:
+                label = line[:colon_match.start()] + ":" + colon_match.group(1)
+                value = line[colon_match.end():]
+            elif dash_match:
+                label = line[:dash_match.start()] + " " + dash_match.group(1) + dash_match.group(2)
+                value = line[dash_match.end():]
+        if label is not None and visible_length <= 64:
             rows.append(f"<tr><td>{label}</td><td>{value}</td></tr>")
         else:
             rows.append(f"<tr><td colspan=\"2\">{line}</td></tr>")

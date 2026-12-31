@@ -106,7 +106,8 @@ class ScanHotPathTests(unittest.TestCase):
         self.assertIn("fancy('Your Referrals:')", menu_source)
         self.assertIn("{current_bal}", menu_source)
         self.assertIn("fancy('Per OTP Price:')", menu_source)
-        self.assertIn("₹{get_otp_cost()}", menu_source)
+        self.assertIn("{get_otp_cost()}", menu_source)
+        self.assertNotIn("₹{get_otp_cost()}", menu_source)
         self.assertNotIn("{current_bal} |", menu_source)
 
     def test_detailed_stats_metrics_are_each_on_their_own_line(self):

@@ -104,7 +104,8 @@ class RichMessagePresentationTests(unittest.TestCase):
             "HTML",
         )
         self.assertIn(
-            "<td><b>OTP:</b></td><td><code>123456</code></td>", result)
+            '<td><b>OTP:</b></td><td><tg-button type="copy_text" text="123456">'
+            '123456</tg-button></td>', result)
         self.assertIn(
             "<td colspan=\"2\"><b>OTP: 123456</b></td>", result)
 
@@ -172,7 +173,7 @@ class RichMessagePresentationTests(unittest.TestCase):
             '<td><tg-emoji emoji-id="123">⚡</tg-emoji> <b>+5 Points Link</b></td>'
             '<td><code>https://t.me/example?start=ref_12345</code></td>', result)
 
-    def test_only_number_and_sms_values_become_inline_copy_buttons(self):
+    def test_number_and_verification_code_copy_but_user_id_stays_plain(self):
         result = telegram_rich_grid_html(
             "<b>Number:</b> <code>123456789</code>\n"
             "<b>ID:</b> <code>9084229702</code>\n"
@@ -181,23 +182,45 @@ class RichMessagePresentationTests(unittest.TestCase):
             '<td><b>Number:</b></td><td><tg-button type="copy_text" text="123456789">'
             '123456789</tg-button></td>', result)
         self.assertIn("<code>9084229702</code>", result)
-        self.assertIn("<code>123456</code>", result)
+        self.assertIn(
+            '<tg-button type="copy_text" text="123456">123456</tg-button>', result)
+        self.assertEqual(result.count('type="copy_text"'), 2)
+
+    def test_your_number_screen_copies_number_but_not_number_id(self):
+        result = telegram_rich_grid_html(
+            "👉 <b>𝐘ᴏᴜʀ 𝐍ᴜᴍʙᴇʀ</b>\n"
+            "➡️ <b>𝐍ᴜᴍʙᴇʀ:</b> <code>+919876543210</code>\n"
+            "➡️ <b>𝐍ᴜᴍʙᴇʀ 𝐈ᴅ:</b> <code>NODE-12345</code>", "HTML")
+        self.assertIn(
+            '<tg-button type="copy_text" text="+919876543210">+919876543210</tg-button>',
+            result)
+        self.assertIn("<code>NODE-12345</code>", result)
         self.assertEqual(result.count('type="copy_text"'), 1)
 
-    def test_message_body_is_copyable_but_sender_service_and_time_are_not(self):
+    def test_unlabelled_phone_number_lists_copy_but_timestamps_do_not(self):
+        result = telegram_rich_grid_html(
+            "1. <code>+919876543210</code> (WhatsApp)\n"
+            "   <code>31-12-2026 11:13</code>", "HTML")
+        self.assertIn(
+            '<tg-button type="copy_text" text="+919876543210">+919876543210</tg-button>',
+            result)
+        self.assertIn("<code>31-12-2026 11:13</code>", result)
+        self.assertEqual(result.count('type="copy_text"'), 1)
+
+    def test_message_body_stays_normal_while_other_code_fields_stay_plain(self):
         sms = "Your verification code is 123456. Do not share it with anyone."
         result = telegram_rich_grid_html(
             "<b>Message:</b>\n"
             f"<code>{sms}</code>\n"
             "<b>Service:</b> <code>WhatsApp</code>\n"
             "<b>Sender:</b> <code>57273200</code>", "HTML")
-        self.assertIn(
-            f'<tg-button type="copy_text" text="{sms}">{sms}</tg-button>', result)
+        self.assertIn(f"<code>{sms}</code>", result)
+        self.assertNotIn(f'<tg-button type="copy_text" text="{sms}">', result)
         self.assertIn("<code>WhatsApp</code>", result)
         self.assertIn("<code>57273200</code>", result)
         self.assertNotIn("📋", result)
 
-    def test_group_alert_keeps_all_values_visible_and_copies_only_number_and_sms(self):
+    def test_group_alert_keeps_values_visible_and_copies_number_and_verification_code(self):
         sms = "Your WhatsApp verification code is 123456"
         result = telegram_rich_grid_html(
             '<b>🔔 New SMS Found 🔔</b>\n'
@@ -216,12 +239,19 @@ class RichMessagePresentationTests(unittest.TestCase):
         self.assertIn("Server 1", result)
         self.assertIn("57273200", result)
         self.assertIn("31-12-2026 11:13", result)
-        self.assertIn("<code>123456</code>", result)
+        self.assertIn(
+            '<tg-button type="copy_text" text="123456">123456</tg-button>', result)
         self.assertIn(
             '<tg-button type="copy_text" text="+919876543210">+919876543210</tg-button>',
             result)
-        self.assertIn(f'<tg-button type="copy_text" text="{sms}">{sms}</tg-button>', result)
+        self.assertIn(f"<code>{sms}</code>", result)
         self.assertEqual(result.count('type="copy_text"'), 2)
+
+    def test_verification_code_label_is_copyable(self):
+        result = telegram_rich_grid_html(
+            "<b>Verification Code:</b> <code>AB12CD</code>", "HTML")
+        self.assertIn(
+            '<tg-button type="copy_text" text="AB12CD">AB12CD</tg-button>', result)
 
     def test_copy_value_is_escaped_and_only_original_value_is_copied(self):
         result = telegram_rich_grid_html(

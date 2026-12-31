@@ -144,39 +144,74 @@ def telegram_copy_text_button(value: Any) -> Optional[str]:
 
 
 def telegram_rich_html_copy_buttons(rich_html: str) -> str:
-    """Copy only Number and SMS code values inside their existing table cells."""
+    """Copy Number and Verification Code values inside their existing table cells."""
     message_label = re.compile(r"(?:message|sms|𝐌ᴇssᴀɢᴇ)\s*:?", re.IGNORECASE)
     number_label = re.compile(r"(?:number|𝐍ᴜᴍʙᴇʀ)\s*:?", re.IGNORECASE)
+
+    verification_label = re.compile(
+        r"(?:otp|verification\s+code|𝐎ᴛᴘ|𝐕ᴇʀɪꜰɪᴄᴀᴛɪᴏɴ\s+𝐂ᴏᴅᴇ)\s*: ?",
+        re.IGNORECASE)
+    non_phone_context = re.compile(
+        r"(?:\b(?:id|otp|sender|date|time|service|user|balance)\b"
+        r"|𝐈ᴅ|𝐎ᴛᴘ|𝐒ᴇɴᴅᴇʀ|𝐃ᴀᴛᴇ|𝐓ɪᴍᴇ|𝐒ᴇʀᴠɪᴄᴇ|𝐔ꜱᴇʀ)",
+        re.IGNORECASE)
 
     def visible(fragment: str) -> str:
         return html.unescape(re.sub(r"<[^>]*>", "", fragment))
 
-    def convert_table(table_match: re.Match) -> str:
-        previous_row_is_message = False
+    def is_phone_value(fragment: str) -> bool:
+        value = visible(fragment).strip()
+        if not re.fullmatch(r"\+?[\d\s().-]+", value):
+            return False
+        digits = re.sub(r"\D", "", value)
+        if not 7 <= len(digits) <= 20:
+            return False
+        return not bool(re.fullmatch(
+            r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}"
+            r"(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?", value))
 
+    def convert_table(table_match: re.Match) -> str:
         def convert_row(row_match: re.Match) -> str:
-            nonlocal previous_row_is_message
             row = row_match.group(0)
             cells = list(re.finditer(
                 r"(<td\b[^>]*>)(.*?)(</td>)", row,
                 flags=re.IGNORECASE | re.DOTALL))
             cell_texts = [visible(cell.group(2)) for cell in cells]
             row_text = " ".join(cell_texts)
-            is_number_row = bool(number_label.search(row_text)) or (
-                len(cells) == 1 and "🚨" in row_text)
-            is_message_row = bool(message_label.search(row_text)) or (
-                len(cells) == 1 and any(icon in row_text for icon in ("💬", "😀")))
+            first_cell_text = cell_texts[0] if cell_texts else ""
+            code_values = [
+                code.group(1)
+                for cell in cells
+                for code in re.finditer(
+                    r"<code(?:\s[^>]*)?>(.*?)</code>", cell.group(2),
+                    flags=re.IGNORECASE | re.DOTALL)
+            ]
+            has_labeled_number = (
+                bool(number_label.search(first_cell_text))
+                and not re.search(r"(?:\bid\b|𝐈ᴅ)", first_cell_text, re.IGNORECASE))
+            has_number_icon = len(cells) == 1 and "🚨" in row_text
+            has_unlabelled_phone = (
+                not non_phone_context.search(row_text)
+                and not message_label.search(row_text)
+                and not any(icon in row_text for icon in ("✉️", "🔜", "💬", "😀"))
+                and any(is_phone_value(value) for value in code_values))
+            is_number_row = (
+                has_labeled_number or has_number_icon or has_unlabelled_phone)
+            is_verification_row = bool(verification_label.search(first_cell_text))
 
             rebuilt = []
             for index, cell in enumerate(cells):
                 cell_html = cell.group(2)
                 should_copy = (
                     (is_number_row and (index > 0 or len(cells) == 1))
-                    or (is_message_row and (index > 0 or len(cells) == 1))
-                    or (previous_row_is_message and "<code" in cell_html.casefold())
+                    or (is_verification_row and (index > 0 or len(cells) == 1))
                 )
                 if should_copy:
                     def convert_code(code_match: re.Match) -> str:
+                        if (has_unlabelled_phone and not has_labeled_number
+                                and not has_number_icon
+                                and not is_phone_value(code_match.group(1))):
+                            return code_match.group(0)
                         button = telegram_copy_text_button(code_match.group(1))
                         return button if button is not None else code_match.group(0)
 
@@ -186,8 +221,6 @@ def telegram_rich_html_copy_buttons(rich_html: str) -> str:
                     )
                 rebuilt.append(cell.group(1) + cell_html + cell.group(3))
 
-            previous_row_is_message = (
-                is_message_row and not re.search(r"<code\b", row, re.IGNORECASE))
             iterator = iter(rebuilt)
             return re.sub(
                 r"<td\b[^>]*>.*?</td>", lambda _: next(iterator), row,

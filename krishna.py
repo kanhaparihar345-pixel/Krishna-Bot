@@ -820,6 +820,11 @@ scan_telemetry_status = {
     "configured_scan_workers": FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
     "live_discovered_nodes": 0,
     "last_scan_duration_seconds": None,
+    "last_pool_before": None,
+    "last_pool_after": None,
+    "last_pool_fresh": None,
+    "last_pool_drops": None,
+    "last_pool_saved": None,
     "deactivated_firebase_detected": [],
     "deactivated_firebase_urls": [],
     "deactivated_firebase_cleanup_failed": False,
@@ -12978,6 +12983,9 @@ async def _execute_full_cumulative_scan_unlocked(
         f"(max {scan_worker_limit} at once; {scan_scope}; "
         f"{live_otp_session_count} live OTP sessions)"
     )
+    scan_pool_before_start = sum(
+        len(pool) for pool in cached_servers_pool.values()
+        if isinstance(pool, list))
     pass_counts = [0] * len(timeouts)
     scan_telemetry_status["pass_found_counts"] = pass_counts.copy()
     scan_telemetry_status["pass_progress"] = f"0/{total_urls} databases scanned"
@@ -13925,9 +13933,21 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["total_cumulative_found"] = total_found
     scan_telemetry_status["is_scanning"] = False
     scan_telemetry_status["current_pass"] = "Manual discovery scan complete"
+    scan_telemetry_status["last_pool_before"] = scan_pool_before_start
+    scan_telemetry_status["last_pool_after"] = total_found
+    scan_telemetry_status["last_pool_fresh"] = commit_fresh_total
+    scan_telemetry_status["last_pool_drops"] = {
+        "url_gate": commit_url_gate_drops,
+        "text_filter": commit_text_filter_drops,
+        "blocked": commit_blocked_drops,
+    }
+    scan_telemetry_status["last_pool_saved"] = bool(pool_saved)
     scan_telemetry_status["pass_progress"] = (
         f"Completed {processed_urls}/{total_urls} databases; "
-        f"{total_found} active nodes found"
+        f"pool {scan_pool_before_start} -> {total_found} "
+        f"(fresh {commit_fresh_total}, drops url_gate {commit_url_gate_drops}/"
+        f"text {commit_text_filter_drops}/blocked {commit_blocked_drops}, "
+        f"saved={bool(pool_saved)}); {total_found} active nodes found"
     )
     scan_telemetry_status["last_run_time"] = time.time()
 

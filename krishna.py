@@ -12854,12 +12854,24 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["active_scan_workers"] = scan_worker_limit
     scan_telemetry_status["configured_scan_workers"] = scan_worker_limit
     existing_scan_nodes: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
+    # Canonical (https://host) identities of every device already in the pool.
+    # Scan URL spellings (http://host) must still match, otherwise the same
+    # device gets fully re-inspected and its messages re-read on every scan.
+    existing_pool_identities: set = set()
+    existing_pool_nodes_canonical: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
     for server, pool in cached_servers_pool.items():
         for item in pool if isinstance(pool, list) else []:
             if not isinstance(item, dict) or not item.get("url") or not item.get("key"):
                 continue
             identity = (str(item["url"]).rstrip("/"), str(item["key"]))
             existing_scan_nodes.setdefault(identity, (str(server), item))
+            canonical_url = (
+                normalize_firebase_database_url(str(item["url"]))
+                or str(item["url"]).rstrip("/"))
+            canonical_identity_key = (canonical_url, str(item["key"]))
+            existing_pool_identities.add(canonical_identity_key)
+            existing_pool_nodes_canonical.setdefault(
+                canonical_identity_key, (str(server), item))
 
     active_poll_identities = set()
     for user_id, active in user_active_number.items():
@@ -12912,9 +12924,10 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["is_scanning"] = True
     scan_telemetry_status["live_discovered_nodes"] = 0
     scan_scope = (
-        "cached devices ping-checked; active poll numbers reused"
-        if skip_existing_devices else "full device ping and inspection"
-    )
+        "pool devices reused without re-check; only new devices inspected"
+        if skip_existing_devices else
+        "pool devices reused without re-check/messages read; "
+        "only new devices fully inspected")
     scan_telemetry_status["current_pass"] = (
         f"Scanning {total_urls} Firebase databases in parallel "
         f"(max {scan_worker_limit} at once; {scan_scope}; "
@@ -13121,10 +13134,18 @@ async def _execute_full_cumulative_scan_unlocked(
                         # directly instead of issuing a second HTTP request per
                         # device (which made large scans take many minutes).
                         ping_online = classify_firebase_ping_snapshot(d_val)
+                        canonical_identity = (
+                            normalize_firebase_database_url(url_clean)
+                            or url_clean, str(d_id))
+                        already_in_pool = canonical_identity in existing_pool_identities
                         if (identity in active_poll_identities
+                                or already_in_pool
                                 or (skip_existing_devices
                                     and identity in existing_scan_nodes)):
-                            existing_entry = existing_scan_nodes.get(identity)
+                            existing_entry = (
+                                existing_scan_nodes.get(identity)
+                                or existing_pool_nodes_canonical.get(canonical_identity)
+                                or existing_scan_nodes.get(canonical_identity))
                             if existing_entry:
                                 _server_name, cached_node = existing_entry
                                 refreshed_node = dict(cached_node)
@@ -13145,25 +13166,30 @@ async def _execute_full_cumulative_scan_unlocked(
                                     refreshed_node["battery"] = live_battery
                                 else:
                                     refreshed_node.pop("battery", None)
-                            cached_count = refreshed_node.get("message_count")
-                            if (isinstance(cached_count, bool)
-                                    or not isinstance(cached_count, (int, float))
-                                    or int(cached_count) < 10):
-                                history_url = (
-                                    f"{url_clean}/messages/{quote(str(d_id).strip(), safe='')}.json"
-                                    "?orderBy=%22$key%22&limitToLast=10")
-                                count_result = await fetch_json_async(
-                                    session, history_url,
-                                    timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT,
-                                    retries=0, return_details=True,
-                                    source="scan.history_count")
-                                if count_result.get("success"):
-                                    count_data = count_result.get("data")
-                                    refreshed_node["message_count"] = (
-                                        len(count_data)
-                                        if isinstance(count_data, (dict, list)) else 0)
-                                else:
-                                    refreshed_node.pop("message_count", None)
+                            # Pool devices are not re-checked and their messages
+                            # are not re-read. Keep the cached message_count as
+                            # it is; only brand-new devices get a history read
+                            # inside inspect_firebase_for_node below.
+                            if not already_in_pool:
+                                cached_count = refreshed_node.get("message_count")
+                                if (isinstance(cached_count, bool)
+                                        or not isinstance(cached_count, (int, float))
+                                        or int(cached_count) < 10):
+                                    history_url = (
+                                        f"{url_clean}/messages/{quote(str(d_id).strip(), safe='')}.json"
+                                        "?orderBy=%22$key%22&limitToLast=10")
+                                    count_result = await fetch_json_async(
+                                        session, history_url,
+                                        timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT,
+                                        retries=0, return_details=True,
+                                        source="scan.history_count")
+                                    if count_result.get("success"):
+                                        count_data = count_result.get("data")
+                                        refreshed_node["message_count"] = (
+                                            len(count_data)
+                                            if isinstance(count_data, (dict, list)) else 0)
+                                    else:
+                                        refreshed_node.pop("message_count", None)
                             return refreshed_node
                         if not isinstance(d_val, dict):
                             return {
@@ -13612,12 +13638,14 @@ async def _execute_full_cumulative_scan_unlocked(
                             item = dict(item)
                             item["ping"] = cached_latency
                             item["last_ping_ms"] = time.time() * 1000
-                        if skip_existing_devices:
-                            # Automatic discovery is add-only. Existing
-                            # devices are ping-refreshed above, but their
-                            # numbers are not re-extracted or removed here.
-                            by_identity[identity] = item
-                            continue
+                        # Existing pool devices are retained exactly as saved
+                        # in every scan: they are not re-checked, their
+                        # messages are not re-read, and their numbers are
+                        # never re-extracted or removed here. Only genuinely
+                        # new devices (added below from new_fresh_pool) can
+                        # change the pool.
+                        by_identity[identity] = item
+                        continue
                         if identity in transient_history_refresh:
                             refreshed_item = dict(item)
                             current_ping = transient_history_refresh[identity].get("last_ping_ms")

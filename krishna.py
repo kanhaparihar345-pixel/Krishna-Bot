@@ -746,8 +746,7 @@ FIREBASE_AUTO_SCAN_WORKER_PATTERN = (3, 5, 10, 5)
 # Startup and interrupted-scan resume use a fixed 10-worker default;
 # intentionally not configurable through environment variables.
 FIREBASE_STARTUP_SCAN_WORKER_LIMIT = 10
-FIREBASE_FAST_SCAN_WORKER_LIMIT = _bounded_env_int(
-    "FIREBASE_FAST_SCAN_WORKER_LIMIT", 2, 1, 20)
+FIREBASE_FAST_SCAN_WORKER_LIMIT = 35
 ZERO_POOL_RESCAN_WORKERS = 25
 # Kept for compatibility; continuous discovery does not wait on this timer.
 FIREBASE_AUTO_SCAN_INTERVAL_SECONDS = 0
@@ -806,6 +805,7 @@ scan_telemetry_status = {
     "total_cumulative_found": 0,
     "is_scanning": False,
     "active_scan_workers": 0,
+    "configured_scan_workers": FIREBASE_AUTO_SCAN_MAX_CONCURRENCY,
     "live_discovered_nodes": 0,
     "last_scan_duration_seconds": None,
     "deactivated_firebase_detected": [],
@@ -1926,6 +1926,7 @@ async def reconcile_historical_otp_number_charges() -> None:
                 }}
                 ledger_path = f"$data.users.{user_key}.balance_ledger"
                 ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+                gift_debit = _gift_credit_wallet_debit_expr(user_key, total_charge)
                 event = {
                     "kind": "otp_historical_reconciliation",
                     "amount": -total_charge,
@@ -1945,8 +1946,8 @@ async def reconcile_historical_otp_number_charges() -> None:
                      f"data.users.{user_key}.balance_ledger": {"$not": {"$elemMatch": {
                          "reconcile_ref": OTP_RECONCILIATION_VERSION}}}},
                     [{"$set": {
-                        f"data.users.{user_key}.balance": {
-                            "$subtract": [current_balance, total_charge]},
+                        f"data.users.{user_key}.balance": gift_debit["new_balance"],
+                        f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"],
                         f"data.users.{user_key}.balance_ledger": {"$slice": [
                             {"$concatArrays": [ledger_expr, [event]]}, -100]},
                     }}],
@@ -2084,7 +2085,8 @@ async def reconcile_otp_charges_from_time(
                         "input": {"$ifNull": [balance_path, 0]},
                         "to": "long", "onError": 0, "onNull": 0,
                     }}
-                    new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
+                    gift_debit = _gift_credit_wallet_debit_expr(user_key, otp_cost)
+                    new_balance_expr = gift_debit["new_balance"]
                     ledger_path = f"$data.users.{user_key}.balance_ledger"
                     ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
                     event = {
@@ -2102,6 +2104,7 @@ async def reconcile_otp_charges_from_time(
                              f"data.users.{user_key}": {"$exists": True}},
                             [{"$set": {
                                 f"data.users.{user_key}.balance": new_balance_expr,
+                                f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"],
                                 f"data.users.{user_key}.balance_ledger": {"$slice": [
                                     {"$concatArrays": [ledger_expr, [event]]}, -100]},
                             }}],
@@ -2387,6 +2390,9 @@ async def persist_referral_user_entry(user_id: str, user_data: Dict[str, Any]) -
         "balance_ledger": {"$cond": [
             {"$isArray": f"{user_path}.balance_ledger"},
             f"{user_path}.balance_ledger", []]},
+        "gift_credit_lots": {"$cond": [
+            {"$isArray": f"{user_path}.gift_credit_lots"},
+            f"{user_path}.gift_credit_lots", []]},
     }
     incoming = {"$literal": strip_split_user_fields(user_data)}
     try:
@@ -2591,20 +2597,29 @@ async def charge_watch_number_async(user_id: int) -> tuple[bool, int]:
     user_key = str(int(user_id))
     try:
         now = time.time()
+        gift_debit = _gift_credit_wallet_debit_expr(user_key, WATCH_NUMBER_COST, now)
+        current_balance = {"$convert": {
+            "input": {"$ifNull": [f"$data.users.{user_key}.balance", 0]},
+            "to": "long", "onError": 0, "onNull": 0,
+        }}
+        ledger_path = f"$data.users.{user_key}.balance_ledger"
+        ledger = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+        event = {
+            "kind": "watch_number_charge", "amount": -WATCH_NUMBER_COST,
+            "balance_after": gift_debit["new_balance"], "actor_id": None,
+            "note": "Watch number add charge", "at": now,
+            "gift_lot_debits": gift_debit["gift_spent"],
+        }
         updated = await col_users.find_one_and_update(
             {"_id": "referral_data",
-             f"data.users.{user_key}.balance": {"$gte": WATCH_NUMBER_COST}},
-            {"$inc": {f"data.users.{user_key}.balance": -WATCH_NUMBER_COST},
-             "$push": {f"data.users.{user_key}.balance_ledger": {
-                 "$each": [{
-                     "kind": "watch_number_charge",
-                     "amount": -WATCH_NUMBER_COST,
-                     "balance_after": None,
-                     "actor_id": None,
-                     "note": "Watch number add charge",
-                     "at": now,
-                 }], "$slice": -100}},
-             },
+             "$expr": {"$gte": [current_balance, {
+                 "$add": [WATCH_NUMBER_COST, gift_debit["expired"]]}]}},
+            [{"$set": {
+                f"data.users.{user_key}.balance": gift_debit["new_balance"],
+                f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"],
+                f"data.users.{user_key}.balance_ledger": {"$slice": [
+                    {"$concatArrays": [ledger, [event]]}, -100]},
+            }}],
             projection={f"data.users.{user_key}": 1},
             return_document=ReturnDocument.AFTER,
         )
@@ -2620,6 +2635,7 @@ async def charge_watch_number_async(user_id: int) -> tuple[bool, int]:
                 latest["balance_after"] = balance
         cached = referral_data.setdefault("users", {}).setdefault(user_key, {})
         cached["balance"] = balance
+        cached["gift_credit_lots"] = copy.deepcopy(record.get("gift_credit_lots", []))
         if isinstance(ledger, list):
             cached["balance_ledger"] = ledger
         await user_data_inc(user_id, "watch_number_charged_count", 1)
@@ -2632,14 +2648,56 @@ async def refund_watch_number_async(user_id: int) -> None:
     """Return the watch fee if persistence fails after charging."""
     user_key = str(int(user_id))
     try:
+        cached = referral_data.get("users", {}).get(user_key, {})
+        ledger_cache = cached.get("balance_ledger", []) if isinstance(cached, dict) else []
+        charge = next((item for item in reversed(ledger_cache)
+                       if isinstance(item, dict)
+                       and item.get("kind") == "watch_number_charge"), {})
+        gift_lot_debits = charge.get("gift_lot_debits", [])
+        lot_path = f"$data.users.{user_key}.gift_credit_lots"
+        lots = {"$cond": [{"$isArray": lot_path}, lot_path, []]}
+        restored_lots = {"$map": {
+            "input": lots, "as": "lot",
+            "in": {"$let": {
+                "vars": {"restore": {"$reduce": {
+                    "input": {"$literal": gift_lot_debits if isinstance(gift_lot_debits, list) else []},
+                    "initialValue": 0,
+                    "in": {"$add": ["$$value", {"$cond": [
+                        {"$eq": ["$$this.gift_ref", "$$lot.gift_ref"]},
+                        "$$this.amount", 0]}]},
+                }}},
+                "in": {"$mergeObjects": ["$$lot", {"remaining": {
+                    "$add": [{"$max": [0, {"$ifNull": ["$$lot.remaining", 0]}]},
+                              "$$restore"]}}]},
+            }},
+        }}
         await col_users.update_one(
             {"_id": "referral_data", f"data.users.{user_key}": {"$exists": True}},
-            {"$inc": {f"data.users.{user_key}.balance": WATCH_NUMBER_COST},
-             "$push": {f"data.users.{user_key}.balance_ledger": {
-                 "$each": [{"kind": "watch_number_charge_refund", "amount": WATCH_NUMBER_COST,
-                            "actor_id": None, "note": "Watch request persistence failed", "at": time.time()}],
-                 "$slice": -100}}})
-        referral_data.setdefault("users", {}).setdefault(user_key, {})["balance"] = get_user_balance(user_id) + WATCH_NUMBER_COST
+            [{"$set": {
+                f"data.users.{user_key}.balance": {"$add": [
+                    {"$convert": {"input": {"$ifNull": [f"$data.users.{user_key}.balance", 0]},
+                                  "to": "long", "onError": 0, "onNull": 0}},
+                    WATCH_NUMBER_COST]},
+                f"data.users.{user_key}.gift_credit_lots": restored_lots,
+                f"data.users.{user_key}.balance_ledger": {"$slice": [
+                    {"$concatArrays": [
+                        {"$cond": [{"$isArray": f"$data.users.{user_key}.balance_ledger"},
+                                   f"$data.users.{user_key}.balance_ledger", []]},
+                        [{"kind": "watch_number_charge_refund", "amount": WATCH_NUMBER_COST,
+                          "actor_id": None, "note": "Watch request persistence failed", "at": time.time()}]]}, -100]},
+            }}])
+        cached_user = referral_data.setdefault("users", {}).setdefault(user_key, {})
+        cached_user["balance"] = get_user_balance(user_id) + WATCH_NUMBER_COST
+        cached_lots = cached_user.setdefault("gift_credit_lots", [])
+        if isinstance(cached_lots, list):
+            for allocation in gift_lot_debits if isinstance(gift_lot_debits, list) else []:
+                if not isinstance(allocation, dict):
+                    continue
+                for lot in cached_lots:
+                    if isinstance(lot, dict) and lot.get("gift_ref") == allocation.get("gift_ref"):
+                        lot["remaining"] = max(0, int(lot.get("remaining", 0) or 0)) + max(
+                            0, int(allocation.get("amount", 0) or 0))
+                        break
         await user_data_inc(user_id, "watch_number_charged_count", -1)
     except Exception as exc:
         logger.error("Watch number charge refund failed for user %s (%s)", user_id, type(exc).__name__)
@@ -7424,6 +7482,7 @@ def _ensure_user_record(data: Dict[str, Any], user_id: int) -> Dict[str, Any]:
     record.setdefault("refs", 0)
     record.setdefault("referrer_id", None)
     record.setdefault("balance_ledger", [])
+    record.setdefault("gift_credit_lots", [])
     return record
 
 
@@ -7565,7 +7624,12 @@ async def admin_adjust_balance(
         "to": "long", "onError": 0, "onNull": 0,
     }}
     delta = int(amount) if add_balance else -int(amount)
-    new_balance_expr = {"$max": [0, {"$add": [current_expr, delta]}]}
+    gift_debit = (
+        _gift_credit_wallet_debit_expr(user_key, amount)
+        if not add_balance else None)
+    new_balance_expr = (
+        gift_debit["new_balance"] if gift_debit else
+        {"$max": [0, {"$add": [current_expr, delta]}]})
     action = "admin_add" if add_balance else "admin_take"
     event = {
         "kind": action,
@@ -7588,6 +7652,8 @@ async def admin_adjust_balance(
             update_filter,
             [{"$set": {
                 f"data.users.{user_key}.balance": new_balance_expr,
+                **({f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"]}
+                   if gift_debit else {}),
                 f"data.users.{user_key}.balance_ledger": ledger_append_expr,
             }}],
         )
@@ -7694,7 +7760,15 @@ async def reset_bonus_balances_preserve_deposits(actor_id: int) -> Dict[str, int
                 previous_referral_reset = int(record.get("referral_balance_reset_total", 0) or 0)
             except (TypeError, ValueError, OverflowError):
                 continue
-            outstanding = max(0, historical_gift - previous_gift_reset)
+            tracked_lots = record.get("gift_credit_lots", [])
+            tracked_lots = tracked_lots if isinstance(tracked_lots, list) else []
+            tracked_original = sum(max(0, int(lot.get("original", 0) or 0))
+                                   for lot in tracked_lots if isinstance(lot, dict))
+            tracked_remaining = sum(max(0, int(lot.get("remaining", 0) or 0))
+                                    for lot in tracked_lots if isinstance(lot, dict))
+            legacy_gift_outstanding = max(
+                0, historical_gift - previous_gift_reset - tracked_original)
+            outstanding = tracked_remaining + legacy_gift_outstanding
             outstanding += max(0, historical_referral - previous_referral_reset)
             try:
                 current_balance = int(record.get("balance", 0) or 0)
@@ -7732,6 +7806,7 @@ async def reset_bonus_balances_preserve_deposits(actor_id: int) -> Dict[str, int
                 {"_id": "referral_data", f"{user_path}": {"$exists": True}},
                 [{"$set": {
                     f"{user_path}.balance": new_balance_expr,
+                    f"{user_path}.gift_credit_lots": [],
                     f"{user_path}.referral_balance_reset_total": historical_referral,
                     f"{user_path}.balance_ledger": {"$slice": [
                         {"$concatArrays": [ledger_expr, [event]]}, -100]},
@@ -7799,6 +7874,15 @@ async def transfer_balance_async(sender_id: int, recipient_id: int,
         old_recipient = max(0, int(recipient.get("balance", 0) or 0)) if isinstance(recipient, dict) else 0
         if old_sender < amount:
             return False, f"Aapka balance sirf {old_sender} hai.", old_sender, old_recipient
+        sender_lots = sender.get("gift_credit_lots", []) if isinstance(sender, dict) else []
+        gift_reserved = sum(
+            max(0, int(lot.get("remaining", 0) or 0))
+            for lot in sender_lots if isinstance(lot, dict)) if isinstance(sender_lots, list) else 0
+        transferable_now = max(0, old_sender - gift_reserved)
+        if transferable_now < amount:
+            return (False,
+                    f"Gift Code balance transfer nahi ho sakta; normal transferable balance {transferable_now} hai.",
+                    old_sender, old_recipient)
 
         sender_path = f"$data.users.{sender_id}.balance"
         recipient_path = f"$data.users.{recipient_id}.balance"
@@ -7806,6 +7890,16 @@ async def transfer_balance_async(sender_id: int, recipient_id: int,
             "input": {"$ifNull": [sender_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
+        sender_gift_lots_path = f"$data.users.{sender_id}.gift_credit_lots"
+        sender_gift_lots = {"$cond": [
+            {"$isArray": sender_gift_lots_path}, sender_gift_lots_path, []]}
+        sender_gift_reserved = {"$reduce": {
+            "input": sender_gift_lots, "initialValue": 0,
+            "in": {"$add": ["$$value", {"$max": [0, {"$ifNull": [
+                "$$this.remaining", 0]}]}]},
+        }}
+        sender_transferable = {"$max": [0, {"$subtract": [
+            sender_current, sender_gift_reserved]}]}
         recipient_current = {"$convert": {
             "input": {"$ifNull": [recipient_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
@@ -7837,7 +7931,7 @@ async def transfer_balance_async(sender_id: int, recipient_id: int,
                 {"_id": "referral_data",
                  f"data.users.{sender_id}": {"$exists": True},
                  f"data.users.{recipient_id}": {"$exists": True},
-                 "$expr": {"$gte": [sender_current, amount]}},
+                 "$expr": {"$gte": [sender_transferable, amount]}},
                 [{"$set": {
                     f"data.users.{sender_id}.balance": {
                         "$subtract": [sender_current, amount]},
@@ -7910,6 +8004,8 @@ async def transfer_balance_async(sender_id: int, recipient_id: int,
             cached_user["balance"] = int(latest_user.get("balance", 0) or 0)
             cached_user["balance_ledger"] = copy.deepcopy(
                 latest_user.get("balance_ledger", []))
+            cached_user["gift_credit_lots"] = copy.deepcopy(
+                latest_user.get("gift_credit_lots", []))
         return True, "", new_sender, new_recipient
 
 
@@ -8247,11 +8343,12 @@ async def deduct_user_balance_async(
         # MongoDB's balance document is verified during startup, and users
         # are persisted before they can start an OTP session. Avoid an extra
         # round-trip here; the atomic update below remains the billing boundary.
+        gift_debit = _gift_credit_wallet_debit_expr(user_key, cost)
         current_expr = {"$convert": {
             "input": {"$ifNull": [f"$data.users.{user_key}.balance", 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        new_balance_expr = {"$max": [0, {"$subtract": [current_expr, cost]}]}
+        new_balance_expr = gift_debit["new_balance"]
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
         ledger_event = {
@@ -8268,11 +8365,13 @@ async def deduct_user_balance_async(
         }
         if require_sufficient_balance:
             min_required_balance = max(cost, int(minimum_balance or 0))
-            charge_filter["$expr"] = {"$gte": [current_expr, min_required_balance]}
+            charge_filter["$expr"] = {"$gte": [current_expr, {
+                "$add": [min_required_balance, gift_debit["expired"]]}]}
         result = await col_users.update_one(
             charge_filter,
             [{"$set": {
                 f"data.users.{user_key}.balance": new_balance_expr,
+                f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"],
                 f"data.users.{user_key}.balance_ledger": {"$slice": [
                     {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
             }}],
@@ -8365,11 +8464,12 @@ async def deduct_otp_event_once_async(
         otp_cost = int(cost_override if cost_override is not None else get_otp_cost())
         min_required_balance = max(otp_cost, MINIMUM_PAID_BALANCE)
         balance_path = f"$data.users.{user_key}.balance"
+        gift_debit = _gift_credit_wallet_debit_expr(user_key, otp_cost)
         current_expr = {"$convert": {
             "input": {"$ifNull": [balance_path, 0]},
             "to": "long", "onError": 0, "onNull": 0,
         }}
-        new_balance_expr = {"$max": [0, {"$subtract": [current_expr, otp_cost]}]}
+        new_balance_expr = gift_debit["new_balance"]
         ledger_path = f"$data.users.{user_key}.balance_ledger"
         ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
         ledger_event = {
@@ -8387,7 +8487,8 @@ async def deduct_otp_event_once_async(
         charge_filter = {
             "_id": "referral_data",
             f"data.users.{user_key}": {"$exists": True},
-            "$expr": {"$gte": [current_expr, min_required_balance]},
+            "$expr": {"$gte": [current_expr, {
+                "$add": [min_required_balance, gift_debit["expired"]]}]},
         }
         charge_result = None
         for charge_attempt in range(2):
@@ -8395,6 +8496,7 @@ async def deduct_otp_event_once_async(
                 charge_filter,
                 [{"$set": {
                     f"data.users.{user_key}.balance": new_balance_expr,
+                    f"data.users.{user_key}.gift_credit_lots": gift_debit["lots"],
                     f"data.users.{user_key}.balance_ledger": {"$slice": [
                         {"$concatArrays": [ledger_expr, [ledger_event]]}, -100]},
                 }}],
@@ -8832,12 +8934,11 @@ async def track_channel_leave_handler(
         penalty_result_field = "access_until_after"
         penalty_result_path = access_time_path
     else:
-        balance_after_expr = {"$max": [0, {"$subtract": [{"$convert": {
-            "input": {"$ifNull": [balance_path, 0]},
-            "to": "long", "onError": 0, "onNull": 0,
-        }}, penalty]}]}
+        gift_debit = _gift_credit_wallet_debit_expr(referrer_str, penalty, penalty_time)
+        balance_after_expr = gift_debit["new_balance"]
         penalty_update_fields = {
             f"data.users.{referrer_str}.balance": balance_after_expr,
+            f"data.users.{referrer_str}.gift_credit_lots": gift_debit["lots"],
         }
         penalty_result_field = "balance_after"
         penalty_result_path = balance_path
@@ -9927,6 +10028,179 @@ def gift_claim_ref(code: str) -> str:
     return f"{GIFT_CLAIM_LEDGER_REF_PREFIX}:{code}"
 
 
+def consume_gift_credit_lots(lots: Any, amount: int, now: float) -> tuple[list, int, int]:
+    """Consume unexpired gift lots FIFO; return updated lots, gift spend, and expired amount."""
+    normalized = [dict(item) for item in lots if isinstance(item, dict)] if isinstance(lots, list) else []
+    remaining_cost = max(0, int(amount))
+    spent = 0
+    expired = 0
+    for lot in normalized:
+        try:
+            remainder = max(0, int(lot.get("remaining", 0) or 0))
+            expiry = float(lot.get("expires_at", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            remainder, expiry = 0, 0
+        if not remainder:
+            lot["remaining"] = 0
+        elif expiry > 0 and expiry <= now:
+            expired += remainder
+            lot["remaining"] = 0
+        else:
+            take = min(remainder, remaining_cost)
+            lot["remaining"] = remainder - take
+            remaining_cost -= take
+            spent += take
+    return normalized, spent, expired
+
+
+def _gift_credit_wallet_debit_expr(user_key: str, cost: int, now: Optional[float] = None) -> Dict[str, Any]:
+    """Build atomic Mongo expressions that expire then spend gift lots before cash balance."""
+    now = float(time.time() if now is None else now)
+    user_path = f"data.users.{user_key}"
+    lots_path = f"${user_path}.gift_credit_lots"
+    balance_path = f"${user_path}.balance"
+    lots_expr = {"$cond": [{"$isArray": lots_path}, lots_path, []]}
+    balance_expr = {"$convert": {
+        "input": {"$ifNull": [balance_path, 0]},
+        "to": "long", "onError": 0, "onNull": 0,
+    }}
+    reduce_expr = {"$reduce": {
+        "input": lots_expr,
+        "initialValue": {"lots": [], "cost_left": max(0, int(cost)),
+                         "expired": 0, "gift_spent": []},
+        "in": {"$let": {
+            "vars": {
+                "remaining": {"$max": [0, {"$convert": {
+                    "input": {"$ifNull": ["$$this.remaining", 0]},
+                    "to": "long", "onError": 0, "onNull": 0,
+                }}]},
+                "expiry": {"$convert": {
+                    "input": {"$ifNull": ["$$this.expires_at", 0]},
+                    "to": "double", "onError": 0, "onNull": 0,
+                }},
+            },
+            "in": {"$let": {
+                "vars": {
+                    "is_expired": {"$and": [
+                        {"$gt": ["$$expiry", 0]}, {"$lte": ["$$expiry", now]}]},
+                    "take": {"$min": ["$$remaining", "$$value.cost_left"]},
+                },
+                "in": {"$mergeObjects": ["$$value", {
+                    "lots": {"$concatArrays": ["$$value.lots", [{"$mergeObjects": [
+                        "$$this", {"remaining": {"$cond": [
+                            "$$is_expired", 0,
+                            {"$subtract": ["$$remaining", "$$take"]}]}}
+                    ]}]]},
+                    "cost_left": {"$cond": ["$$is_expired", "$$value.cost_left",
+                                                {"$subtract": ["$$value.cost_left", "$$take"]}]},
+                    "expired": {"$add": ["$$value.expired", {"$cond": [
+                        "$$is_expired", "$$remaining", 0]}]},
+                    "gift_spent": {"$cond": [{"$or": [
+                        "$$is_expired", {"$lte": ["$$take", 0]}]},
+                        "$$value.gift_spent",
+                        {"$concatArrays": ["$$value.gift_spent", [{
+                            "gift_ref": "$$this.gift_ref",
+                            "amount": "$$take",
+                            "expires_at": "$$expiry",
+                        }]]}]},
+                }]}
+            }}
+        }}
+    }}
+    return {
+        "lots": {"$getField": {"field": "lots", "input": reduce_expr}},
+        "reduce": reduce_expr,
+        "expired": {"$getField": {"field": "expired", "input": reduce_expr}},
+        "gift_spent": {"$getField": {"field": "gift_spent", "input": reduce_expr}},
+        "new_balance": {"$max": [0, {"$subtract": [
+            balance_expr,
+            {"$add": [max(0, int(cost)), {"$getField": {"field": "expired", "input": reduce_expr}}]},
+        ]}]},
+    }
+
+
+def _gift_credit_expiry_expr(user_key: str, now: float) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Return Mongo expressions for expired remainder and lots with those amounts zeroed."""
+    lots_path = f"$data.users.{user_key}.gift_credit_lots"
+    lots = {"$cond": [{"$isArray": lots_path}, lots_path, []]}
+    expired_total = {"$reduce": {
+        "input": lots, "initialValue": 0,
+        "in": {"$add": ["$$value", {"$cond": [{"$and": [
+            {"$gt": [{"$ifNull": ["$$this.expires_at", 0]}, 0]},
+            {"$lte": ["$$this.expires_at", now]},
+        ]}, {"$max": [0, {"$ifNull": ["$$this.remaining", 0]}]}, 0]}]},
+    }}
+    updated_lots = {"$map": {
+        "input": lots, "as": "lot", "in": {"$cond": [{"$and": [
+            {"$gt": [{"$ifNull": ["$$lot.expires_at", 0]}, 0]},
+            {"$lte": ["$$lot.expires_at", now]},
+        ]}, {"$mergeObjects": ["$$lot", {"remaining": 0}]}, "$$lot"]},
+    }}
+    return expired_total, updated_lots
+
+
+async def expire_user_gift_credits(user_id: int, now: Optional[float] = None) -> int:
+    """Atomically remove only unspent gift points whose grant has expired."""
+    now = float(time.time() if now is None else now)
+    user_key = str(int(user_id))
+    user_path = f"data.users.{user_key}"
+    balance_path = f"${user_path}.balance"
+    ledger_path = f"${user_path}.balance_ledger"
+    expired_total, updated_lots = _gift_credit_expiry_expr(user_key, now)
+    current_balance = {"$convert": {
+        "input": {"$ifNull": [balance_path, 0]},
+        "to": "long", "onError": 0, "onNull": 0,
+    }}
+    ledger = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+    event = {
+        "kind": "gift_credit_expiry",
+        "amount": {"$multiply": [-1, expired_total]},
+        "balance_after": {"$max": [0, {"$subtract": [current_balance, expired_total]}]},
+        "actor_id": None, "note": "Unused gift credit expired", "at": now,
+    }
+    result = await col_users.update_one(
+        {"_id": "referral_data",
+         f"{user_path}.gift_credit_lots": {"$elemMatch": {
+             "expires_at": {"$gt": 0, "$lte": now}, "remaining": {"$gt": 0}}}},
+        [{"$set": {
+            f"{user_path}.balance": event["balance_after"],
+            f"{user_path}.gift_credit_lots": updated_lots,
+            f"{user_path}.balance_ledger": {"$slice": [
+                {"$concatArrays": [ledger, [event]]}, -100]},
+        }}],
+    )
+    if getattr(result, "matched_count", 0) > 0:
+        cached = referral_data.get("users", {}).get(user_key)
+        if isinstance(cached, dict):
+            cached_lots, spent, expired = consume_gift_credit_lots(
+                cached.get("gift_credit_lots", []), 0, now)
+            cached["gift_credit_lots"] = cached_lots
+            cached["balance"] = max(0, int(cached.get("balance", 0) or 0) - expired)
+        return 1
+    return 0
+
+
+async def gift_credit_expiry_job(context: Any) -> None:
+    """Sweep cached user IDs for expired gift balances; Mongo updates are atomic."""
+    now = time.time()
+    users = referral_data.get("users", {})
+    if not isinstance(users, dict):
+        return
+    for user_key, record in list(users.items()):
+        if not isinstance(record, dict) or not isinstance(record.get("gift_credit_lots"), list):
+            continue
+        if not any(isinstance(lot, dict) and float(lot.get("expires_at", 0) or 0) > 0
+                   and float(lot.get("expires_at", 0) or 0) <= now
+                   and int(lot.get("remaining", 0) or 0) > 0
+                   for lot in record["gift_credit_lots"]):
+            continue
+        try:
+            await expire_user_gift_credits(int(user_key), now)
+        except Exception as exc:
+            logger.warning("Gift credit expiry failed for user %s (%s)",
+                           user_key, type(exc).__name__)
+
+
 async def load_gift_claim_receipt(user_id: int, code: str) -> Optional[Dict[str, Any]]:
     """Read one gift-claim receipt from the `gift_claims` collection."""
     doc = await col_gift_claims.find_one(
@@ -9979,7 +10253,10 @@ def _ledger_gift_claim_balance(record: Any, ref: str) -> Optional[int]:
     return None
 
 
-async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[bool, int]:
+async def credit_gift_claim_once(
+    user_id: int, code: str, reward: int,
+    expires_at: Optional[float] = None,
+) -> tuple[bool, int]:
     """Credit a gift reward to the wallet at most once per claim reference.
 
     The credit and a ledger event carrying the claim reference are written in
@@ -9994,6 +10271,7 @@ async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[
     user_field = f"data.users.{user_key}"
     balance_path = f"$data.users.{user_key}.balance"
     ledger_path = f"$data.users.{user_key}.balance_ledger"
+    gift_lots_path = f"$data.users.{user_key}.gift_credit_lots"
     ref = gift_claim_ref(code)
     current_balance = {"$convert": {
         "input": {"$ifNull": [balance_path, 0]},
@@ -10001,6 +10279,9 @@ async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[
     }}
     new_balance = {"$add": [current_balance, reward]}
     ledger_expr = {"$cond": [{"$isArray": ledger_path}, ledger_path, []]}
+    gift_lots_expr = {"$cond": [{"$isArray": gift_lots_path}, gift_lots_path, []]}
+    lot = {"gift_ref": ref, "code": code, "original": reward,
+           "remaining": reward, "expires_at": float(expires_at or 0)}
     event = {
         "kind": "gift_code_claim",
         "amount": reward,
@@ -10018,6 +10299,13 @@ async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[
              f"{user_field}.balance_ledger": {"$not": {"$elemMatch": {"gift_ref": ref}}}},
             [{"$set": {
                 f"{user_field}.balance": new_balance,
+                f"{user_field}.gift_credit_lots": {
+                    "$cond": [
+                        {"$gt": [float(expires_at or 0), 0]},
+                        {"$concatArrays": [gift_lots_expr, [{"$literal": lot}]]},
+                        gift_lots_expr,
+                    ]
+                },
                 f"{user_field}.balance_ledger": {"$slice": [
                     {"$concatArrays": [ledger_expr, [event]]}, -100]},
             }}],
@@ -10036,6 +10324,8 @@ async def credit_gift_claim_once(user_id: int, code: str, reward: int) -> tuple[
                         balance = 0
                 cached_record = _ensure_user_record(referral_data, user_id)
                 cached_record["balance"] = balance
+                cached_record["gift_credit_lots"] = copy.deepcopy(
+                    credited_user.get("gift_credit_lots", []))
                 return True, balance
     except Exception as exc:
         logger.warning("Gift wallet update response uncertain for %s (%s)", user_id, type(exc).__name__)
@@ -10194,7 +10484,12 @@ async def claim_gift_code_atomic(
                     balance = get_user_balance(user_id)
                 return "claimed", balance
 
-        credited_ok, balance_after = await credit_gift_claim_once(user_id, code, reward)
+        try:
+            code_expires_at = float(reserved_info.get("expires_at", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            code_expires_at = 0
+        credited_ok, balance_after = await credit_gift_claim_once(
+            user_id, code, reward, expires_at=code_expires_at)
         if not credited_ok:
             # Keep the pending receipt and code reservation; a retry resumes
             # safely and never credits twice.
@@ -10385,7 +10680,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Correct Manual Payment Date")), callback_data="admin_fix_leaderboard_date")],
         [InlineKeyboardButton(btn_fancy(title_case(f"Pending Issues ({pending_count})")), callback_data="admin_pending_issues")],
         [InlineKeyboardButton(btn_fancy(title_case("Scan Devices Now")), callback_data="admin_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (35 Workers)")), callback_data="admin_fast_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Lookup Number / ID")), callback_data="admin_lookup_prompt")],
         [InlineKeyboardButton(btn_fancy(title_case("Upload Firebase .txt")), callback_data="admin_upload_firebase_txt")],
@@ -10417,6 +10712,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Deduct Balance")), callback_data="admin_take_points_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Add Access Time")), callback_data="admin_add_access_time")],
         [InlineKeyboardButton(btn_fancy(title_case("Reduce Access Time")), callback_data="admin_reduce_access_time")],
+        [InlineKeyboardButton(btn_fancy(title_case("Rich Table Broadcast")), callback_data="admin_rich_table_broadcast")],
         [InlineKeyboardButton(btn_fancy(title_case("Broadcast Message")), callback_data="admin_broadcast_menu")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Gift + Refer Balance (Keep Deposits)")), callback_data="admin_reset_bonus_balances")],
         [InlineKeyboardButton(btn_fancy(title_case("Reset Balances")), callback_data="admin_reset_all_balances")],
@@ -10752,7 +11048,7 @@ async def firebasestatus_command(
         f"📦 <b>{fancy('Pool snapshot')}</b>\n"
         f"   Firebase DBs <code>{total_configured_dbs}</code>   │   Nodes <code>{total_pool_nodes}</code>   │   Numbers <code>{total_recent_numbers}</code>\n\n"
         f"🚀 <b>{fancy('Runtime controls')}</b>\n"
-        f"   Scan workers active/configured <code>{scan_telemetry_status.get('active_scan_workers', 0)}/{FIREBASE_AUTO_SCAN_MAX_CONCURRENCY}</code>   │   Device inspection cap <code>{FIREBASE_PING_SCAN_WORKER_LIMIT}</code>   │   HTTP protected\n"
+        f"   Scan workers active/configured <code>{scan_telemetry_status.get('active_scan_workers', 0)}/{scan_telemetry_status.get('configured_scan_workers', FIREBASE_AUTO_SCAN_MAX_CONCURRENCY)}</code>   │   Device inspection cap <code>{FIREBASE_PING_SCAN_WORKER_LIMIT}</code>   │   HTTP protected\n"
         f"   🩺 Health checks: {health_status}\n"
         f"   📲 Live OTP sessions: <code>{active_otp_sessions}</code>\n\n"
         f"🌐 <b>{fancy('Network telemetry')}</b>\n"
@@ -10767,7 +11063,7 @@ async def firebasestatus_command(
     try:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
-            [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+            [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (35 Workers)")), callback_data="admin_fast_scan_devices")],
             [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
             [InlineKeyboardButton(btn_fancy(title_case("📊 Firebase Stats & Filters")), callback_data="admin_firebase_stats")],
             [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
@@ -12424,10 +12720,42 @@ def effective_firebase_scan_worker_count(
 ) -> int:
     """Resolve the requested bounded scan pool; OTP throttling is opt-in."""
     requested = max(
-        1, min(25, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
+        1, min(35, int(scan_concurrency or FIREBASE_SCAN_MAX_CONCURRENCY)))
     if cap_workers_during_otp and live_otp_session_count:
         return min(requested, FIREBASE_SCAN_DURING_OTP_MAX_CONCURRENCY)
     return requested
+
+
+def firebase_battery_signature(value: Any) -> Optional[str]:
+    """Normalize a known battery value; missing/unknown values are not evidence."""
+    if isinstance(value, dict):
+        value = value.get("battery", value.get("batteryLevel", value.get("battery_level")))
+    if value is None:
+        return None
+    text = str(value).strip().casefold()
+    if not text or text in {"n/a", "na", "unknown", "none", "null", "-"}:
+        return None
+    try:
+        number = float(text.rstrip("%"))
+        return f"number:{number:g}"
+    except (TypeError, ValueError):
+        return f"text:{text}"
+
+
+def firebase_root_fake_reasons(
+    device_count: int, message_counts: List[int], battery_signatures: List[str],
+    message_count_complete: bool,
+) -> List[str]:
+    """Classify a root only when every device has sufficient evidence."""
+    reasons = []
+    if (device_count > 0 and message_count_complete
+            and len(message_counts) == device_count
+            and all(count < 10 for count in message_counts)):
+        reasons.append("all_devices_under_10_messages")
+    if (device_count > 0 and len(battery_signatures) == device_count
+            and len(set(battery_signatures)) == 1):
+        reasons.append("all_devices_same_battery")
+    return reasons
 
 
 async def _execute_full_cumulative_scan_unlocked(
@@ -12442,6 +12770,7 @@ async def _execute_full_cumulative_scan_unlocked(
     scan_telemetry_status["deactivated_firebase_detected"] = []
     scan_telemetry_status["deactivated_firebase_urls"] = []
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = False
+    scan_telemetry_status["removed_firebase_urls"] = []
     scan_telemetry_status["database_scan_results"] = []
     total_urls = sum(
         1 for server_name, urls in servers_data.items()
@@ -12477,6 +12806,7 @@ async def _execute_full_cumulative_scan_unlocked(
         scan_concurrency, live_otp_session_count,
         cap_workers_during_otp=cap_workers_during_otp)
     scan_telemetry_status["active_scan_workers"] = scan_worker_limit
+    scan_telemetry_status["configured_scan_workers"] = scan_worker_limit
     existing_scan_nodes: Dict[tuple, tuple[str, Dict[str, Any]]] = {}
     for server, pool in cached_servers_pool.items():
         for item in pool if isinstance(pool, list) else []:
@@ -12762,6 +13092,32 @@ async def _execute_full_cumulative_scan_unlocked(
                                 "cached_ping_checked" if ping_online is True else
                                 "ping_inconclusive")
                             refreshed_node["_scan_ping_probe_unavailable"] = ping_online is None
+                            if isinstance(d_val, dict):
+                                live_battery = d_val.get(
+                                    "battery", d_val.get("batteryLevel", d_val.get("battery_level")))
+                                if live_battery is not None:
+                                    refreshed_node["battery"] = live_battery
+                                else:
+                                    refreshed_node.pop("battery", None)
+                            cached_count = refreshed_node.get("message_count")
+                            if (isinstance(cached_count, bool)
+                                    or not isinstance(cached_count, (int, float))
+                                    or int(cached_count) < 10):
+                                history_url = (
+                                    f"{url_clean}/messages/{quote(str(d_id).strip(), safe='')}.json"
+                                    "?orderBy=%22$key%22&limitToLast=10")
+                                count_result = await fetch_json_async(
+                                    session, history_url,
+                                    timeout=FIREBASE_MESSAGES_REQUEST_TIMEOUT,
+                                    retries=0, return_details=True,
+                                    source="scan.history_count")
+                                if count_result.get("success"):
+                                    count_data = count_result.get("data")
+                                    refreshed_node["message_count"] = (
+                                        len(count_data)
+                                        if isinstance(count_data, (dict, list)) else 0)
+                                else:
+                                    refreshed_node.pop("message_count", None)
                             return refreshed_node
                         if not isinstance(d_val, dict):
                             return {
@@ -12821,6 +13177,26 @@ async def _execute_full_cumulative_scan_unlocked(
                     else f"devices_http_{devices_status}" if devices_status is not None
                     else "snapshot_unavailable"
                 )
+            node_rows = [node for _phase, node in found_nodes_with_phase]
+            known_message_counts = []
+            known_batteries = []
+            message_count_complete = len(node_rows) == snapshot_devices
+            for node in node_rows:
+                reason_for_count = node.get("_scan_reason")
+                count = node.get("message_count")
+                if (reason_for_count in {"history_unavailable", "history_transient_failure"}
+                        or isinstance(count, bool) or not isinstance(count, (int, float))):
+                    message_count_complete = False
+                else:
+                    known_message_counts.append(max(0, int(count)))
+                battery_signature = firebase_battery_signature(node.get("battery"))
+                if battery_signature is not None:
+                    known_batteries.append(battery_signature)
+            fake_reasons = firebase_root_fake_reasons(
+                snapshot_devices, known_message_counts, known_batteries,
+                message_count_complete)
+            all_messages_under_10 = "all_devices_under_10_messages" in fake_reasons
+            all_batteries_same = "all_devices_same_battery" in fake_reasons
             return (
                 url_clean, found_nodes_with_phase, snapshot_ok, zero_online_status,
                 {"outcome": outcome, "reason": reason,
@@ -12829,13 +13205,20 @@ async def _execute_full_cumulative_scan_unlocked(
                  "snapshot_devices": snapshot_devices,
                  "snapshot_online": snapshot_online,
                  "snapshot_unknown": snapshot_unknown,
-                 "snapshot_source": snapshot_source},
+                 "snapshot_source": snapshot_source,
+                 "message_count_complete": message_count_complete,
+                 "devices_under_10_messages": sum(
+                     count < 10 for count in known_message_counts),
+                 "all_devices_under_10_messages": all_messages_under_10,
+                 "all_devices_same_battery": all_batteries_same,
+                 "fake_reasons": fake_reasons},
             )
 
     new_fresh_pool: Dict[str, List[Dict[str, Any]]] = {}
     successful_urls_by_server: Dict[str, set] = {}
     deactivated_firebase_report: List[Dict[str, Any]] = []
     deactivated_urls_by_server: Dict[str, set[str]] = {}
+    removal_candidates_by_server: Dict[str, Dict[str, Dict[str, Any]]] = {}
     processed_urls = 0
     processed_scan_nodes = 0
 
@@ -12910,9 +13293,12 @@ async def _execute_full_cumulative_scan_unlocked(
                 continue
             if (isinstance(res, tuple) and len(res) == 2 and res[0] is None
                     and isinstance(res[1], dict)):
-                scan_telemetry_status["database_scan_results"].append({
-                    "server": str(srv_name), **res[1]
-                })
+                failed_result = {"server": str(srv_name), **res[1]}
+                scan_telemetry_status["database_scan_results"].append(failed_result)
+                failed_url = normalize_firebase_database_url(failed_result.get("url")) or ""
+                if failed_url:
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        failed_url] = {**failed_result, "removal_reason": "failed_scan"}
                 continue
             scan_result_meta = None
             if isinstance(res, tuple) and len(res) == 3 and isinstance(res[2], dict):
@@ -12927,11 +13313,25 @@ async def _execute_full_cumulative_scan_unlocked(
                     "url", res[0] if isinstance(res, tuple) else "")
                 or ""
             ).strip().rstrip("/")
-            scan_telemetry_status["database_scan_results"].append({
+            result_url = normalize_firebase_database_url(result_url) or result_url
+            result_record = {
                 "server": str(srv_name),
                 "url": result_url or "unknown",
                 **scan_result_meta,
-            })
+            }
+            scan_telemetry_status["database_scan_results"].append(result_record)
+            if result_url:
+                outcome = str(scan_result_meta.get("outcome", "")).casefold()
+                if outcome in {"failed", "exception"}:
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        result_url] = {**result_record, "removal_reason": "failed_scan"}
+                elif scan_result_meta.get("fake_reasons"):
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        result_url] = {**result_record, "removal_reason": ", ".join(
+                            scan_result_meta["fake_reasons"])}
+                elif outcome == "deactivated":
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        result_url] = {**result_record, "removal_reason": "deactivated"}
             if isinstance(res, tuple):
                 url_clean, found_nodes, snapshot_ok, deactivated_status, _ = res
                 successful_urls = successful_urls_by_server[srv_name]
@@ -12942,9 +13342,20 @@ async def _execute_full_cumulative_scan_unlocked(
                         "url": url_clean,
                         **deactivated_status,
                     })
-                    if deactivated_status.get("reason") == "firebase_database_explicitly_deactivated":
-                        deactivated_urls_by_server.setdefault(str(srv_name), set()).add(
-                            str(url_clean).rstrip("/"))
+                    canonical_url = normalize_firebase_database_url(url_clean) or str(url_clean).rstrip("/")
+                    deactivated_urls_by_server.setdefault(str(srv_name), set()).add(
+                        canonical_url)
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        canonical_url] = {
+                            "server": str(srv_name), "url": canonical_url,
+                            **deactivated_status, "removal_reason": "deactivated"}
+                elif scan_result_meta.get("fake_reasons"):
+                    canonical_url = normalize_firebase_database_url(url_clean) or str(url_clean).rstrip("/")
+                    removal_candidates_by_server.setdefault(str(srv_name), {})[
+                        canonical_url] = {
+                            **scan_result_meta, "server": str(srv_name),
+                            "url": canonical_url,
+                            "removal_reason": ", ".join(scan_result_meta["fake_reasons"])}
                 if snapshot_ok:
                     successful_urls.add(url_clean)
                 for p_idx, node in found_nodes:
@@ -13076,10 +13487,9 @@ async def _execute_full_cumulative_scan_unlocked(
     # when a user requests a number.
 
     any_snapshot_succeeded = any(successful_urls_by_server.values())
-    # Empty/failed roots are retained; an explicit deactivation response is
-    # authoritative and removes only that root and its dependent devices.
-    update_pool = any_snapshot_succeeded or any(deactivated_urls_by_server.values())
+    update_pool = any_snapshot_succeeded or any(removal_candidates_by_server.values())
     cleanup_failed = False
+    removed_firebase_report: List[Dict[str, Any]] = []
 
     # A cancelled scan never reaches this commit block. Successful discovery
     # can add/update pool entries, but scan results never remove URL entries.
@@ -13108,31 +13518,36 @@ async def _execute_full_cumulative_scan_unlocked(
                 for server, pool in authoritative_pool.items()
                 if str(server) in configured_server_names
             }
-            # Explicit Firebase deactivation is authoritative: remove those
-            # roots and every cached device from them even if other scans fail.
-            for server, urls in deactivated_urls_by_server.items():
+            # Verified fake, failed, and deactivated roots are removed only from
+            # bot config/cache; the remote Firebase data is never modified.
+            for server, candidates in removal_candidates_by_server.items():
+                urls = set(candidates)
                 if server in updated_servers:
-                    updated_servers[server] = [
-                        raw_url for raw_url in updated_servers[server]
-                        if str(raw_url).strip().rstrip("/") not in urls
-                    ]
+                    kept_urls = []
+                    for raw_url in updated_servers[server]:
+                        normalized = normalize_firebase_database_url(raw_url)
+                        if normalized in urls:
+                            removed_firebase_report.append(candidates[normalized])
+                        else:
+                            kept_urls.append(raw_url)
+                    updated_servers[server] = kept_urls
                 updated_pool[server] = [
                     item for item in updated_pool.get(server, [])
                     if not isinstance(item, dict)
-                    or str(item.get("url", "")).strip().rstrip("/") not in urls
+                    or normalize_firebase_database_url(item.get("url")) not in urls
                 ]
             if update_pool:
                 for server in set(updated_pool) | set(new_fresh_pool):
                     if str(server) not in configured_server_names:
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
-                    deactivated_urls = deactivated_urls_by_server.get(str(server), set())
+                    removed_for_server = set(removal_candidates_by_server.get(str(server), {}))
                     by_identity = {}
                     for item in updated_pool.get(server, []):
                         if not isinstance(item, dict):
                             continue
                         item_url = str(item.get("url", "")).rstrip("/")
-                        if item_url in deactivated_urls:
+                        if item_url in removed_for_server:
                             continue
                         identity = (item_url, str(item.get("key", "")))
                         cached_latency = cached_ping_results.get(identity)
@@ -13162,8 +13577,9 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         if is_blocked_phone_number(item.get("sim")):
                             continue
-                        url = str(item.get("url", "")).rstrip("/")
-                        if url not in successful_urls or url in deactivated_urls:
+                        url = normalize_firebase_database_url(item.get("url")) or str(
+                            item.get("url", "")).rstrip("/")
+                        if url not in successful_urls or url in removed_for_server:
                             continue
                         # Freshness was checked when the database's node result
                         # was processed. Do not re-check against the end of a
@@ -13190,10 +13606,9 @@ async def _execute_full_cumulative_scan_unlocked(
                 servers_data.update(updated_servers)
                 cached_servers_pool.clear()
                 cached_servers_pool.update(updated_pool)
-                removed_urls = {
-                    url for urls in deactivated_urls_by_server.values()
-                    for url in urls
-                }
+                removed_urls = {normalize_firebase_database_url(item.get("url")) or
+                                str(item.get("url", "")).rstrip("/")
+                                for item in removed_firebase_report}
                 if removed_urls:
                     recent_pool_cache.clear()
                     for user_id in set(user_active_number) | set(user_multiple_numbers):
@@ -13202,14 +13617,16 @@ async def _execute_full_cumulative_scan_unlocked(
                         kept = [
                             item for item in multiple
                             if isinstance(item, dict)
-                            and str(item.get("url", "")).strip().rstrip("/") not in removed_urls
+                            and (normalize_firebase_database_url(item.get("url")) or
+                                 str(item.get("url", "")).strip().rstrip("/")) not in removed_urls
                         ]
                         if kept:
                             user_multiple_numbers[user_id] = kept
                         else:
                             user_multiple_numbers.pop(user_id, None)
                         if (isinstance(active, dict)
-                                and str(active.get("url", "")).strip().rstrip("/") in removed_urls):
+                                and (normalize_firebase_database_url(active.get("url")) or
+                                     str(active.get("url", "")).strip().rstrip("/")) in removed_urls):
                             if kept:
                                 user_active_number[user_id] = kept[0]
                                 user_active_server_name[user_id] = str(kept[0].get(
@@ -13224,8 +13641,9 @@ async def _execute_full_cumulative_scan_unlocked(
                     cached_device_pool_initialized = True
                     node_failure_counts.clear()
             else:
-                if deactivated_urls_by_server:
+                if removal_candidates_by_server:
                     cleanup_failed = True
+                    removed_firebase_report = []
                 if not application_stopping:
                     rollback_results = await asyncio.gather(
                         db_save_doc(col_servers, "servers_config", original_servers),
@@ -13242,6 +13660,7 @@ async def _execute_full_cumulative_scan_unlocked(
         for url in sorted(urls)
     ]
     scan_telemetry_status["deactivated_firebase_cleanup_failed"] = cleanup_failed
+    scan_telemetry_status["removed_firebase_urls"] = removed_firebase_report
 
     if any_snapshot_succeeded:
         final_pool_identities = {
@@ -13732,10 +14151,10 @@ def build_deactivated_firebase_report(
     detected: List[Dict[str, Any]],
 ) -> str:
     lines = [
-        "Firebase scan: detected empty/deactivated database URLs are retained",
+        "Firebase scan: empty/deactivated database URLs removed from bot config/cache",
         f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "Detection rule: a complete snapshot had zero online devices and zero unknown states, or both roots returned HTTP 404/410.",
-        "Scans do not remove configured URLs or their cached devices based on empty, failed, or deactivated results. Firebase data is untouched.",
+        "Only bot configuration and cached device entries are removed. Remote Firebase data is untouched.",
         "",
     ]
     if not detected:
@@ -13745,7 +14164,7 @@ def build_deactivated_firebase_report(
     for item in detected:
         url = str(item.get("url", ""))
         server = str(item.get("server", ""))
-        status = "DETECTED; RETAINED IN BOT CONFIG AND DEVICE CACHE"
+        status = "REMOVED FROM BOT CONFIG AND DEVICE CACHE"
         lines.extend([
             f"Status: {status}",
             f"Server: {server}",
@@ -13762,6 +14181,44 @@ def build_deactivated_firebase_report(
     return "\n".join(lines) + "\n"
 
 
+def build_removed_firebase_report(removed: List[Dict[str, Any]]) -> str:
+    lines = [
+        "Firebase URLs removed from Krishna-Bot configuration/cache",
+        f"Generated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "Only bot configuration and cached device entries were removed; remote Firebase data was not deleted.",
+        "Fake rule: every device had fewer than 10 messages, or every device had the same known battery value.",
+        "",
+    ]
+    for index, item in enumerate(removed, 1):
+        lines.extend([
+            f"{index}. Firebase URL: {item.get('url', 'unknown')}",
+            f"Server: {item.get('server', 'unknown')}",
+            f"Removal reason: {item.get('removal_reason', item.get('reason', 'unknown'))}",
+            f"Outcome: {item.get('outcome', 'n/a')}",
+            f"Devices: {item.get('snapshot_devices', item.get('devices_found', 'unknown'))}",
+            f"Devices under 10 messages: {item.get('devices_under_10_messages', 'n/a')}",
+            f"All devices under 10 messages: {item.get('all_devices_under_10_messages', 'n/a')}",
+            f"All devices same battery: {item.get('all_devices_same_battery', 'n/a')}",
+            "",
+        ])
+    if not removed:
+        lines.append("No Firebase URLs were removed in this scan.")
+    return "\n".join(lines) + "\n"
+
+
+async def send_removed_firebase_report(
+    bot: Any, chat_id: int, removed: List[Dict[str, Any]],
+) -> None:
+    if not removed:
+        return
+    report_bytes = BytesIO(build_removed_firebase_report(removed).encode("utf-8"))
+    filename = f"removed_firebase_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+    report_bytes.name = filename
+    await bot.send_document(
+        chat_id=chat_id, document=report_bytes, filename=filename,
+        caption=f"Firebase URLs removed from bot config: {len(removed)}. Remote data is untouched.")
+
+
 async def send_deactivated_firebase_report(
     bot: Any, chat_id: int, detected: List[Dict[str, Any]],
 ) -> None:
@@ -13769,8 +14226,8 @@ async def send_deactivated_firebase_report(
     filename = f"deactivated_firebase_urls_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     report_bytes.name = filename
     caption = (
-        f"Firebase scan TXT report: {len(detected)} empty/deactivated URL(s) detected; "
-        "all configured URLs and cached devices are retained."
+        f"Firebase scan TXT report: {len(detected)} empty/deactivated URL(s) removed; "
+        "remote Firebase data is untouched."
     )
     await bot.send_document(
         chat_id=chat_id, document=report_bytes, filename=filename, caption=caption)
@@ -13832,9 +14289,10 @@ async def run_manual_scan_and_report(
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
         scan_stats = scan_telemetry_status.get("deep_stats", {})
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
+        removed_firebase = scan_telemetry_status.get("removed_firebase_urls", [])
         cleanup_summary = (
-            f"🛡 Empty/deactivated URLs detected: <code>{len(detected)}</code>; "
-            "URLs and cached devices are retained. Failed scan URLs are retained too."
+            f"🛡 Removed fake/failed/deactivated Firebase URLs: "
+            f"<code>{len(removed_firebase)}</code>."
         )
         report = (
             f"✅ <b>{html.escape(report_label)} Firebase scan complete</b>\n\n"
@@ -13845,8 +14303,7 @@ async def run_manual_scan_and_report(
             f"total <code>{int(scan_stats.get('total_devices', 0) or 0)}</code>\n"
             f"📌 Before scan: <code>{before_count}</code>\n"
             f"{cleanup_summary}\n"
-            "The scan does not automatically remove URLs or cached devices based on empty, failed, "
-            "or deactivated results."
+            "Only bot config/cache were changed; remote Firebase data is untouched."
         )
     except Exception as exc:
         after_count = sum(len(pool) for pool in cached_servers_pool.values())
@@ -13859,7 +14316,7 @@ async def run_manual_scan_and_report(
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(btn_fancy(title_case("🔄 Scan Devices Now")), callback_data="admin_scan_devices")],
-        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (20 Workers)")), callback_data="admin_fast_scan_devices")],
+        [InlineKeyboardButton(btn_fancy(title_case("⚡ Fast Scan (35 Workers)")), callback_data="admin_fast_scan_devices")],
         [InlineKeyboardButton(btn_fancy(title_case("♻️ Full Replacement Scan (25 Workers)")), callback_data="admin_zero_pool_rescan")],
         [InlineKeyboardButton(btn_fancy(title_case("Admin Panel")), callback_data="admin_panel")],
     ])
@@ -13872,12 +14329,11 @@ async def run_manual_scan_and_report(
         logger.warning("Could not update the manual scan result message")
     if scan_completed:
         try:
-            await send_deactivated_firebase_report(
-                bot, chat_id,
-                scan_telemetry_status.get("deactivated_firebase_detected", []),
-            )
+            await send_removed_firebase_report(
+                bot, OWNER_ID,
+                scan_telemetry_status.get("removed_firebase_urls", []))
         except Exception as exc:
-            logger.warning("Could not send deactivated Firebase TXT report (%s)", type(exc).__name__)
+            logger.warning("Could not send removed Firebase TXT report (%s)", type(exc).__name__)
         try:
             await send_firebase_scan_audit_report(
                 bot, chat_id,
@@ -17454,6 +17910,8 @@ async def handle_incoming_text_or_file(
                 message.entities if message.text else message.caption_entities or [])],
             "source_fallback_rich_html": fallback_rich_html,
             "source_rich_html_supplied": rich_html_supplied,
+            "broadcast_mode": (
+                "rich_table" if context.user_data.get("rich_table_broadcast_mode") else "standard"),
             "created_at": time.time(),
         }
         is_rich_table = bool(
@@ -17485,6 +17943,26 @@ async def handle_incoming_text_or_file(
                 )
                 logger.warning("Rich Table admin preview failed (%s)", type(exc).__name__)
                 return
+        elif context.user_data.get("rich_table_broadcast_mode"):
+            try:
+                preview_markup = (
+                    message.reply_markup
+                    if message.reply_markup
+                    and getattr(message.reply_markup, "inline_keyboard", None)
+                    else None)
+                await telegram_copy_message_api(
+                    context.bot, chat_id=int(user_id),
+                    from_chat_id=int(message.chat_id),
+                    message_id=int(message.message_id),
+                    reply_markup=preview_markup)
+            except Exception as exc:
+                context.user_data.pop("pending_broadcast", None)
+                user_search_state[user_id] = "waiting_broadcast_msg"
+                await message.reply_text(
+                    "Original post ka preview copy nahi ho saka; broadcast confirm nahi hua. "
+                    "Post dobara forward karein.")
+                logger.warning("Direct Rich Table preview failed (%s)", type(exc).__name__)
+                return
         user_search_state[user_id] = "waiting_broadcast_confirmation"
         if message.text:
             kind = "Text"
@@ -17498,7 +17976,7 @@ async def handle_incoming_text_or_file(
             body_preview = html.escape((message.caption or "").strip()[:800])
         preview = (
             f"📢 <b>Broadcast preview</b>\n\n"
-            f"Type: <b>{kind}</b>\n"
+            f"Type: <b>{'Rich Table / Original Post' if context.user_data.get('rich_table_broadcast_mode') else kind}</b>\n"
             f"Recipients: <b>{sum(1 for uid in referral_data.get('users', {}) if str(uid).isdigit() and int(uid) not in blocked_user_ids)}</b>\n"
             + (f"\n<blockquote>{body_preview}</blockquote>" if body_preview else "")
             + "\n\n<b>Are you sure you want to send this message?</b>"
@@ -25804,6 +26282,7 @@ async def button_handler(
             await safe_query_answer(query, "Yeh preview purana hai; koi message send/cancel nahi hua.", show_alert=True)
             return
         context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("rich_table_broadcast_mode", None)
         if user_search_state.get(user_id) == "waiting_broadcast_confirmation":
             user_search_state[user_id] = None
         await safe_query_answer(query, "Broadcast cancelled.")
@@ -25823,6 +26302,7 @@ async def button_handler(
             return
         if time.time() - float(pending.get("created_at", 0)) > 15 * 60:
             context.user_data.pop("pending_broadcast", None)
+            context.user_data.pop("rich_table_broadcast_mode", None)
             user_search_state[user_id] = None
             await safe_query_answer(query, "Preview expired.", show_alert=True)
             await safe_edit_message_html(
@@ -25855,6 +26335,7 @@ async def button_handler(
         if not source_message_ids:
             source_message_ids = [source_message_id]
         context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("rich_table_broadcast_mode", None)
         user_search_state[user_id] = None
         all_users = [str(uid) for uid in referral_data.get("users", {})
                      if str(uid).isdigit() and int(uid) not in blocked_user_ids]
@@ -26268,13 +26749,17 @@ async def button_handler(
                     result = await col_users.update_one(
                         {"_id": "referral_data",
                          f"data.users.{u_str}": {"$exists": True}},
-                        {"$set": {f"data.users.{u_str}.balance": 0}},
+                        {"$set": {
+                            f"data.users.{u_str}.balance": 0,
+                            f"data.users.{u_str}.gift_credit_lots": [],
+                        }},
                     )
                     if (getattr(result, "acknowledged", True) is False
                             or getattr(result, "matched_count", 0) <= 0):
                         reset_failed = True
                     else:
                         referral_data["users"][u_str]["balance"] = 0
+                        referral_data["users"][u_str]["gift_credit_lots"] = []
                 except Exception as exc:
                     reset_failed = True
                     logger.exception("Admin balance reset failed for user %s (%s)",
@@ -26991,6 +27476,7 @@ async def button_handler(
     elif data == "admin_broadcast_menu":
         if not is_admin(user_id):
             return
+        context.user_data.pop("rich_table_broadcast_mode", None)
         user_search_state[user_id] = None
         keyboard = [
             [InlineKeyboardButton(btn_fancy(title_case("New Broadcast")), callback_data="admin_broadcast_new")],
@@ -27008,6 +27494,7 @@ async def button_handler(
     elif data == "admin_broadcast_new":
         if not is_admin(user_id):
             return
+        context.user_data.pop("rich_table_broadcast_mode", None)
         user_search_state[user_id] = "waiting_broadcast_msg"
         keyboard = [[InlineKeyboardButton("⬅ Broadcast Controls", callback_data="admin_broadcast_menu")]]
         await safe_edit_message_html(
@@ -27015,6 +27502,22 @@ async def button_handler(
             "Kripya text ya channel se forwarded post bhejein—formatted text, photo/album, video, audio, document ya sticker bhi supported hain. "
             "Bot us message ko preview karke confirm ke baad users ko copy karega:",
             InlineKeyboardMarkup(keyboard))
+
+    elif data == "admin_rich_table_broadcast":
+        if not is_admin(user_id):
+            return
+        context.user_data["rich_table_broadcast_mode"] = True
+        context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("broadcast_media_group", None)
+        user_search_state[user_id] = "waiting_broadcast_msg"
+        keyboard = [[InlineKeyboardButton(
+            "⬅ Admin Panel", callback_data="admin_panel")]]
+        await safe_edit_message_html(
+            query,
+            "📊 <b>Direct Rich Table Broadcast</b>\n\n"
+            "Ab bot ko Rich Table post bhejein ya forward karein. Original post pehle admin preview mein copy hoga; "
+            "phir Confirm &amp; Send ya Cancel choose karein.",
+            InlineKeyboardMarkup(keyboard), parse_mode="HTML")
 
     elif data in {"admin_add_access_time", "admin_reduce_access_time"}:
         if not is_admin(user_id):
@@ -27928,6 +28431,7 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         scan_telemetry_status["current_pass"] = (
             "Automatic discovery complete; cached devices health-checked separately")
         detected = scan_telemetry_status.get("deactivated_firebase_detected", [])
+        removed_firebase = scan_telemetry_status.get("removed_firebase_urls", [])
         added = after_devices - before_devices
         removed = before_devices - after_devices
         scan_telemetry_status["pass_progress"] = (
@@ -27935,7 +28439,7 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "next full cycle queued continuously")
         # Avoid sending an owner document for every no-op live cycle. Notify
         # only when the pool or Firebase configuration actually changed.
-        if added or removed or detected:
+        if added or removed or detected or removed_firebase:
             report = build_automatic_firebase_cycle_report(
                 cycle_number, targets, before_devices, after_devices,
                 cycle_started, scan_workers)
@@ -27953,9 +28457,15 @@ async def hourly_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     "Automatic Firebase scan owner notification failed (%s)",
                     type(notify_exc).__name__)
         if detected:
-            await send_deactivated_firebase_report(
-                context.bot, OWNER_ID, detected,
-            )
+            logger.info("Automatic scan detected and handled %s deactivated Firebase URL(s)",
+                        len(detected))
+        if removed_firebase:
+            try:
+                await send_removed_firebase_report(
+                    context.bot, OWNER_ID, removed_firebase)
+            except Exception as notify_exc:
+                logger.warning("Could not send removed Firebase TXT (%s)",
+                               type(notify_exc).__name__)
         logger.info("Automatic Firebase full scan cycle completed")
     except Exception as exc:
         logger.exception(
@@ -28239,6 +28749,14 @@ async def post_init(application: ApplicationBuilder) -> None:
         startup_bootstrap_job,
         when=0.0,
         name="startup_bootstrap",
+        job_kwargs={"max_instances": 1, "coalesce": True,
+                    "misfire_grace_time": 30},
+    )
+    job_queue.run_repeating(
+        gift_credit_expiry_job,
+        interval=30.0,
+        first=1.0,
+        name="gift_credit_expiry",
         job_kwargs={"max_instances": 1, "coalesce": True,
                     "misfire_grace_time": 30},
     )

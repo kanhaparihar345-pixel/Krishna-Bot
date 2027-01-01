@@ -103,7 +103,7 @@ class SplitUserStoragePersistenceTest(unittest.TestCase):
         protected = users.update[0]["$set"]["data.users.42"]["$mergeObjects"][2]
         for field in ("balance", "refs", "referred", "referrer_id",
                       "referral_rewarded", "referral_access_until",
-                      "balance_ledger"):
+                      "balance_ledger", "gift_credit_lots"):
             self.assertIn(field, protected)
 
 

@@ -13542,8 +13542,13 @@ async def _execute_full_cumulative_scan_unlocked(
                     if not isinstance(item, dict)
                     or normalize_firebase_database_url(item.get("url")) not in urls
                 ]
+            commit_fresh_total = 0
+            commit_url_gate_drops = 0
+            commit_text_filter_drops = 0
+            commit_blocked_drops = 0
             if update_pool:
                 for server in set(updated_pool) | set(new_fresh_pool):
+                    commit_fresh_total += len(new_fresh_pool.get(server, []))
                     if str(server) not in configured_server_names:
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
@@ -13583,11 +13588,13 @@ async def _execute_full_cumulative_scan_unlocked(
                         # between scan paths). Log the exact reason instead
                         # of dropping without a trace.
                         if device_matches_24h_text_filter(item):
+                            commit_text_filter_drops += 1
                             logger.warning(
                                 "Pool commit drop (text_filter): server=%s url=%s key=%s",
                                 server, item.get("url"), item.get("key"))
                             continue
                         if is_blocked_phone_number(item.get("sim")):
+                            commit_blocked_drops += 1
                             logger.warning(
                                 "Pool commit drop (blocked_number): server=%s url=%s key=%s sim=%s",
                                 server, item.get("url"), item.get("key"), item.get("sim"))
@@ -13598,6 +13605,7 @@ async def _execute_full_cumulative_scan_unlocked(
                         if ((url not in successful_urls and raw_url not in successful_urls)
                                 or url in removed_for_server
                                 or raw_url in removed_for_server):
+                            commit_url_gate_drops += 1
                             logger.warning(
                                 "Pool commit drop (url_gate): server=%s url=%s key=%s "
                                 "normalized=%s raw=%s successful=%s removed=%s",
@@ -13623,6 +13631,9 @@ async def _execute_full_cumulative_scan_unlocked(
                             and not is_blocked_phone_number(item.get("sim")))
                     ]
 
+            pool_before_commit = sum(
+                len(pool) for pool in updated_pool.values()
+                if isinstance(pool, list))
             config_saved = await db_save_doc(
                 col_servers, "servers_config", updated_servers)
             pool_saved = (
@@ -13668,6 +13679,16 @@ async def _execute_full_cumulative_scan_unlocked(
                 if update_pool:
                     cached_device_pool_initialized = True
                     node_failure_counts.clear()
+                logger.info(
+                    "Pool commit summary: update_pool=%s fresh=%s url_gate_drops=%s "
+                    "text_filter_drops=%s blocked_drops=%s pool_before=%s pool_after=%s "
+                    "config_saved=%s pool_saved=%s",
+                    update_pool, commit_fresh_total, commit_url_gate_drops,
+                    commit_text_filter_drops, commit_blocked_drops,
+                    pool_before_commit,
+                    sum(len(pool) for pool in updated_pool.values()
+                        if isinstance(pool, list)),
+                    config_saved, pool_saved)
             else:
                 if removal_candidates_by_server:
                     cleanup_failed = True

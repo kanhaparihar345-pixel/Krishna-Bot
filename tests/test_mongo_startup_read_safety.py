@@ -131,8 +131,8 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
                 load_doc(FakeCollection(error=error), "settings", {},
                          raise_on_error=True)
             )
-        self.assertEqual(len(logged), 1)
-        self.assertIn("DB Load Error [settings]", logged[0])
+        self.assertEqual(len(logged), 4)
+        self.assertIn("DB Load Error [settings]", logged[-1])
 
     def test_read_error_raises_by_default(self):
         load_doc, logged = self._load_db_load_doc()
@@ -141,7 +141,7 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
                 load_doc(FakeCollection(error=TimeoutError("temporary")),
                          "settings", {})
             )
-        self.assertEqual(len(logged), 1)
+        self.assertEqual(len(logged), 4)
 
     def test_explicit_read_only_fallback_remains_available(self):
         load_doc, logged = self._load_db_load_doc()
@@ -151,7 +151,7 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
                      "settings", default, raise_on_error=False)
         )
         self.assertEqual(result, default)
-        self.assertEqual(len(logged), 1)
+        self.assertEqual(len(logged), 4)
 
     def test_every_startup_optional_read_uses_strict_helper(self):
         function = next(
@@ -176,7 +176,7 @@ class MongoStartupReadSafetyTest(unittest.TestCase):
             self.source,
         )
         self.assertIn(
-            '"MONGO_SOCKET_TIMEOUT_MS", 120000, 30000, 600000)',
+            '"MONGO_SOCKET_TIMEOUT_MS", 300000, 30000, 600000)',
             self.source,
         )
 

@@ -1230,10 +1230,8 @@ async def db_load_doc(
             last_exc = e
             if attempt >= 3:
                 break
-            logger.warning(
-                "DB Load retry %s/3 [%s] (%s)",
-                attempt + 1, doc_id, type(e).__name__)
-            await asyncio.sleep(2 * (attempt + 1))
+            log_error_metric(
+                f"DB Load retry {attempt + 1}/3 [{doc_id}]: {type(e).__name__}")
     log_error_metric(f"DB Load Error [{doc_id}]: {last_exc}")
     if raise_on_error:
         raise last_exc

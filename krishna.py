@@ -1361,12 +1361,30 @@ async def persist_payment_request_cancellation(
 
 async def db_load_authoritative_doc(collection, doc_id: str,
                                     allow_missing: bool = False) -> Any:
-    """Read a durable document without silently falling back before a write."""
-    doc = await collection.find_one({"_id": doc_id})
+    """Read a durable document without silently falling back before a write.
+
+    Transient Mongo network timeouts are retried a few times: the pool
+    document is large and a single 120s read timeout must not fail an
+    entire multi-minute scan at commit time.
+    """
+    last_exc: Optional[BaseException] = None
+    doc = None
+    for attempt in range(4):
+        try:
+            doc = await collection.find_one({"_id": doc_id})
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= 3:
+                raise
+            logger.warning(
+                "Mongo read retry %s/3 for doc %s (%s)",
+                attempt + 1, doc_id, type(exc).__name__)
+            await asyncio.sleep(2 * (attempt + 1))
     if doc is None and allow_missing:
         return {}
     if not isinstance(doc, dict) or "data" not in doc:
-        raise RuntimeError(f"MongoDB document {doc_id!r} is missing")
+        raise RuntimeError(f"MongoDB document {doc_id!r} is missing") from last_exc
     return copy.deepcopy(doc["data"])
 
 
@@ -13592,11 +13610,21 @@ async def _execute_full_cumulative_scan_unlocked(
             # A server/Firebase import may have completed while this scan was
             # running. Never commit the scan's stale in-memory snapshot over
             # that newer MongoDB state; a failed authoritative read aborts the
-            # commit rather than risking data loss.
+            # commit rather than risking data loss. The pool read alone gets
+            # an in-memory fallback after retries: losing a whole scan to a
+            # transient Mongo timeout is worse than merging onto the snapshot
+            # taken at scan start (imports still win via servers_config).
             authoritative_servers = await db_load_authoritative_doc(
                 col_servers, "servers_config")
-            authoritative_pool = await db_load_authoritative_doc(
-                col_servers, "cached_device_pool", allow_missing=True)
+            try:
+                authoritative_pool = await db_load_authoritative_doc(
+                    col_servers, "cached_device_pool", allow_missing=True)
+            except Exception as pool_read_exc:
+                logger.warning(
+                    "Pool commit: authoritative pool read failed (%s); "
+                    "falling back to in-memory pool snapshot so the scan "
+                    "result is not lost", type(pool_read_exc).__name__)
+                authoritative_pool = copy.deepcopy(cached_servers_pool)
             if not isinstance(authoritative_servers, dict) or not isinstance(authoritative_pool, dict):
                 raise RuntimeError("MongoDB server state has invalid shape")
             original_servers = copy.deepcopy(authoritative_servers)

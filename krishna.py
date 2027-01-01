@@ -13398,9 +13398,15 @@ async def _execute_full_cumulative_scan_unlocked(
                     removal_candidates_by_server.setdefault(str(srv_name), {})[
                         result_url] = {**result_record, "removal_reason": "failed_scan"}
                 elif scan_result_meta.get("fake_reasons"):
-                    removal_candidates_by_server.setdefault(str(srv_name), {})[
-                        result_url] = {**result_record, "removal_reason": ", ".join(
-                            scan_result_meta["fake_reasons"])}
+                    _early_accepted = 0
+                    if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[1], list):
+                        _early_accepted = sum(
+                            1 for _phase, _node in res[1]
+                            if isinstance(_node, dict) and _node.get("_scan_eligible"))
+                    if _early_accepted == 0:
+                        removal_candidates_by_server.setdefault(str(srv_name), {})[
+                            result_url] = {**result_record, "removal_reason": ", ".join(
+                                scan_result_meta["fake_reasons"])}
                 elif outcome == "deactivated":
                     removal_candidates_by_server.setdefault(str(srv_name), {})[
                         result_url] = {**result_record, "removal_reason": "deactivated"}
@@ -13422,12 +13428,22 @@ async def _execute_full_cumulative_scan_unlocked(
                             "server": str(srv_name), "url": canonical_url,
                             **deactivated_status, "removal_reason": "deactivated"}
                 elif scan_result_meta.get("fake_reasons"):
+                    # A root that produced accepted, eligible nodes in this
+                    # scan is NOT a removal candidate. Marking it removed
+                    # while snapshot_ok also marks it successful made the
+                    # commit gate drop every accepted node from that root.
+                    # Only roots with zero accepted nodes from this scan are
+                    # removed as fake.
                     canonical_url = normalize_firebase_database_url(url_clean) or str(url_clean).rstrip("/")
-                    removal_candidates_by_server.setdefault(str(srv_name), {})[
-                        canonical_url] = {
-                            **scan_result_meta, "server": str(srv_name),
-                            "url": canonical_url,
-                            "removal_reason": ", ".join(scan_result_meta["fake_reasons"])}
+                    root_accepted_nodes = sum(
+                        1 for _phase, _node in found_nodes
+                        if _node.get("_scan_eligible"))
+                    if root_accepted_nodes == 0:
+                        removal_candidates_by_server.setdefault(str(srv_name), {})[
+                            canonical_url] = {
+                                **scan_result_meta, "server": str(srv_name),
+                                "url": canonical_url,
+                                "removal_reason": ", ".join(scan_result_meta["fake_reasons"])}
                 if snapshot_ok:
                     # Store the canonical https://host form so the pool-commit
                     # gate below (which normalizes every node URL) can match
@@ -13625,6 +13641,14 @@ async def _execute_full_cumulative_scan_unlocked(
                         continue
                     successful_urls = successful_urls_by_server.get(server, set())
                     removed_for_server = set(removal_candidates_by_server.get(str(server), {}))
+                    # Safety net: a URL that scanned successfully in this pass
+                    # must never be treated as removed, even if some other
+                    # branch marked it as a candidate. Successful wins.
+                    removed_for_server -= successful_urls
+                    removed_for_server -= {
+                        normalize_firebase_database_url(u) or u
+                        for u in list(successful_urls)
+                    }
                     by_identity = {}
                     for item in updated_pool.get(server, []):
                         if not isinstance(item, dict):
@@ -13682,11 +13706,13 @@ async def _execute_full_cumulative_scan_unlocked(
                             commit_url_gate_drops += 1
                             logger.warning(
                                 "Pool commit drop (url_gate): server=%s url=%s key=%s "
-                                "normalized=%s raw=%s successful=%s removed=%s",
+                                "normalized=%s raw=%s in_successful=%s in_removed=%s "
+                                "successful_count=%s removed_count=%s",
                                 server, item.get("url"), item.get("key"),
                                 url, raw_url,
-                                sorted(successful_urls)[:5],
-                                sorted(removed_for_server)[:5])
+                                (url in successful_urls or raw_url in successful_urls),
+                                (url in removed_for_server or raw_url in removed_for_server),
+                                len(successful_urls), len(removed_for_server))
                             continue
                         # Freshness was checked when the database's node result
                         # was processed. Do not re-check against the end of a

@@ -5699,6 +5699,31 @@ async def mark_otp_session_unmasked(session_key: str) -> None:
     )
 
 
+def custom_app_skip_unmask_enabled(app_name: Any) -> bool:
+    """True when admin enabled direct (unmasked) OTP for this custom app."""
+    if not app_name:
+        return False
+    info = custom_apps_data.get(str(app_name)) if isinstance(custom_apps_data, dict) else None
+    if isinstance(info, dict):
+        return bool(info.get("skip_unmask"))
+    return False
+
+
+async def set_custom_app_skip_unmask(app_name: str, enabled: bool) -> bool:
+    """Persist the per-app Skip Unmask flag in custom_apps_data."""
+    app_name = str(app_name)
+    info = custom_apps_data.get(app_name)
+    if isinstance(info, list):
+        info = {"name": app_name, "rules": info}
+        custom_apps_data[app_name] = info
+    elif not isinstance(info, dict):
+        info = {"name": app_name, "rules": []}
+        custom_apps_data[app_name] = info
+    info["skip_unmask"] = bool(enabled)
+    async with json_lock:
+        return await db_save_doc(col_custom_apps, "custom_apps", custom_apps_data)
+
+
 async def _send_otp_destination(
     bot: Any, chat_id: Any, text: str, reply_markup: Any = None,
     semaphore: Optional[asyncio.Semaphore] = None,
@@ -9950,9 +9975,13 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
             raw_rules = app_value.get("rules", [])
             rules_list = raw_rules if isinstance(raw_rules, list) else []
             desc_val = html.escape(str(app_value.get("description", "None")))
+            skip_unmask_state = (
+                "ON (direct OTP)" if app_value.get("skip_unmask")
+                else "OFF (unmask required)")
             app_text += (
                 f"🔹 <b>{app_title}</b> (Rules: {len(rules_list)})\n"
                 f"   📌 <i>Desc:</i> <code>{desc_val}</code>\n"
+                f"   🔓 <i>Skip Unmask:</i> <code>{skip_unmask_state}</code>\n"
             )
             if rules_list:
                 for rule_index, rule_item in enumerate(rules_list, 1):
@@ -9979,6 +10008,11 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
                 btn_fancy(f"🗑 Delete {app_key}"),
                 callback_data=f"del_app_{app_key}")
         ])
+        skip_on = bool(app_value.get("skip_unmask")) if isinstance(app_value, dict) else False
+        keyboard.append([InlineKeyboardButton(
+            btn_fancy(
+                f"{'🔓 Skip Unmask: ON' if skip_on else '🔒 Skip Unmask: OFF'}: {app_key}"),
+            callback_data=f"toggle_skip_unmask_{app_key}")])
         if user_id == OWNER_ID:
             official_label = (
                 "⭐ Unpin Official" if app_key in official_set
@@ -18901,9 +18935,20 @@ async def background_sms_checker(
                             f"otp-unmask-session:{claim_session_key}")
                         session_already_unmasked = await is_otp_session_unmasked(
                             claim_session_key)
+                        # Per-service Skip Unmask (admin toggle in Custom Apps):
+                        # only custom-app sessions whose app has the flag ON get
+                        # direct OTP. General-number sessions keep the permanent
+                        # unmask system exactly as before.
+                        skip_unmask_direct = bool(
+                            custom_app_name
+                            and custom_app_skip_unmask_enabled(custom_app_name)
+                            and not is_search_feature)
                         full_alert_text_priv = alert_text_priv.replace(masked_otp, html.escape(str(extracted_otp)), 1).replace(masked_otp_body, full_otp_body, 1)
-                        if session_already_unmasked:
+                        if session_already_unmasked or skip_unmask_direct:
                             alert_text_priv = full_alert_text_priv
+                            if skip_unmask_direct and not session_already_unmasked:
+                                await mark_otp_session_unmasked(claim_session_key)
+                                session_already_unmasked = True
                         # Private DM: only the owner can reveal the OTP.
                         btn_markup = None if session_already_unmasked else InlineKeyboardMarkup([[
                             InlineKeyboardButton(
@@ -24384,6 +24429,28 @@ async def button_handler(
         await render_apps_otp_menu(
             query, context, user_id,
             page_idx=context.user_data.get("apps_otp_page", 0))
+        return
+
+    elif data.startswith("toggle_skip_unmask_"):
+        if not is_admin(user_id):
+            await safe_query_answer(query, "Admin access required.", show_alert=True)
+            return
+        app_name = data.replace("toggle_skip_unmask_", "", 1)
+        if app_name not in custom_apps_data:
+            await safe_query_answer(query, "App not found!", show_alert=True)
+            return
+        current = custom_app_skip_unmask_enabled(app_name)
+        saved = await set_custom_app_skip_unmask(app_name, not current)
+        if not saved:
+            await safe_query_answer(query, "Skip Unmask setting save nahi hua. Dobara try karein.", show_alert=True)
+            return
+        await safe_query_answer(
+            query,
+            "Skip Unmask ON — is service par OTP direct dikhega"
+            if not current else
+            "Skip Unmask OFF — is service par permanent unmask system chalega",
+            show_alert=True)
+        await render_admin_custom_apps_menu(query, user_id)
         return
 
     elif data.startswith("toggle_official_pin_app_"):

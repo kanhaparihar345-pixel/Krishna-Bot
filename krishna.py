@@ -13357,7 +13357,13 @@ async def _execute_full_cumulative_scan_unlocked(
                             "url": canonical_url,
                             "removal_reason": ", ".join(scan_result_meta["fake_reasons"])}
                 if snapshot_ok:
-                    successful_urls.add(url_clean)
+                    # Store the canonical https://host form so the pool-commit
+                    # gate below (which normalizes every node URL) can match
+                    # even when servers_config stores an http:// spelling.
+                    successful_urls.add(
+                        normalize_firebase_database_url(url_clean)
+                        or str(url_clean).strip().rstrip("/"))
+                    successful_urls.add(str(url_clean).strip().rstrip("/"))
                 for p_idx, node in found_nodes:
                     processed_scan_nodes += 1
                     if processed_scan_nodes % 128 == 0:
@@ -13579,7 +13585,10 @@ async def _execute_full_cumulative_scan_unlocked(
                             continue
                         url = normalize_firebase_database_url(item.get("url")) or str(
                             item.get("url", "")).rstrip("/")
-                        if url not in successful_urls or url in removed_for_server:
+                        raw_url = str(item.get("url", "")).strip().rstrip("/")
+                        if ((url not in successful_urls and raw_url not in successful_urls)
+                                or url in removed_for_server
+                                or raw_url in removed_for_server):
                             continue
                         # Freshness was checked when the database's node result
                         # was processed. Do not re-check against the end of a
@@ -14282,6 +14291,12 @@ async def run_manual_scan_and_report(
     before_count = sum(len(pool) for pool in cached_servers_pool.values())
     scan_completed = False
     try:
+        # A manual scan must not silently no-op while a broadcast holds the
+        # discovery pause (the executor returns immediately when
+        # broadcast_active). Stop the broadcast with its checkpoint preserved,
+        # exactly like Fast Scan, so "Scan Devices Now" always runs.
+        if broadcast_active:
+            await stop_active_broadcast_for_fast_scan()
         await execute_full_cumulative_scan(
             bot, scan_concurrency=scan_concurrency,
             skip_existing_devices=skip_existing_devices)
@@ -28304,10 +28319,14 @@ async def startup_device_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as exc:
         log_error_metric(f"Startup device scan failed ({type(exc).__name__})")
     finally:
-        if not application_stopping and not cached_device_pool_initialized:
-            cached_device_pool_initialized = await db_save_doc(
-                col_servers, "cached_device_pool", cached_servers_pool
-            )
+        if not application_stopping:
+            # Always persist the post-scan pool. The scan commit only saves
+            # when it marks update_pool, and the initialized flag can already
+            # be True from a previous boot; either case previously left a
+            # successful startup scan unpersisted in MongoDB.
+            if await db_save_doc(
+                    col_servers, "cached_device_pool", cached_servers_pool):
+                cached_device_pool_initialized = True
         manual_scan_pending = False
 
 

@@ -53,7 +53,7 @@ def load_isolated(names, namespace=None, assignment_names=()):
 
 
 class ScanHotPathTests(unittest.TestCase):
-    def test_otp_dm_always_uses_rich_table_and_deduction_line_is_removed(self):
+    def test_otp_dm_and_group_alert_use_rich_table_and_deduction_line_is_removed(self):
         calls = []
 
         async def fake_send(bot, chat_id, text, reply_markup=None, semaphore=None,
@@ -77,7 +77,7 @@ class ScanHotPathTests(unittest.TestCase):
             "delivery-1"))
 
         self.assertTrue(delivered)
-        self.assertEqual(calls, [(17, True), ("alerts", False)])
+        self.assertEqual(calls, [(17, True), ("alerts", True)])
         self.assertNotIn("Deducted after Unmask OTP", SOURCE_TEXT)
 
         sender = next(

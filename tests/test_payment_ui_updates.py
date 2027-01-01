@@ -94,6 +94,16 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         poller = function_source("background_sms_checker")
         self.assertIn("search_feature=is_search_feature", poller)
         self.assertIn('f"search-otp-unmask-session:{claim_session_key}"', poller)
+        duplicate_claim_branch = poller.split(
+            "claim_allowed, new_number_claim = await claim_user_otp_number", 1)[1].split(
+                "# All OTPs in this session share one durable idempotency", 1)[0]
+        self.assertIn(
+            'if (not claim_allowed\n                                and not active_obj.get("search_feature")):',
+            duplicate_claim_branch)
+        self.assertIn("deliver_session_sms_notification", duplicate_claim_branch)
+        self.assertIn('btn_fancy("Unmask OTP")', poller)
+        self.assertIn('btn_fancy("Get OTP")', poller)
+        self.assertIn('mask_number(raw_sim)', poller)
 
         handler = function_source("button_handler")
         unmask = handler.split('if data.startswith("unmask_otp:"):', 1)[1].split(

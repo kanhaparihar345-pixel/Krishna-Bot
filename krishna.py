@@ -5750,7 +5750,8 @@ async def deliver_otp_notifications(
             try:
                 alert_result = await _send_otp_destination(
                     bot, alert_chat_id, group_text, alert_reply_markup,
-                    semaphore=otp_alert_send_semaphore)
+                    semaphore=otp_alert_send_semaphore,
+                    as_rich_message=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -18232,10 +18233,12 @@ async def background_sms_checker(
                             user_id, str(active_obj.get("sim", "")), claim_event_key,
                             str(latest_val.get("dateTime") or latest_val.get("date") or time.time()),
                             claim_session_key, cache_key)
-                        if not claim_allowed:
+                        if (not claim_allowed
+                                and not active_obj.get("search_feature")):
                             # Number reuse must not cause a new SMS to disappear.
-                            # Keep duplicate-number billing suppressed, but still
-                            # deliver the actual incoming SMS to this active session.
+                            # Non-Search sessions keep the generic duplicate SMS
+                            # fallback. Search sessions must continue into the
+                            # premium masked OTP/unmask notification flow.
                             notified = await deliver_session_sms_notification(
                                 context, user_id, active_obj, latest_key,
                                 latest_val, service_name=service_name)

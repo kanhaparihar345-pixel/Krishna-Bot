@@ -66,6 +66,18 @@ async def safe_query_answer(query: Any, text: str = "", **kwargs: Any) -> bool:
         raise
 
 
+def _is_edit_cancelled_error(exc: BaseException) -> bool:
+    """Telegram cancels a pending edit when a newer edit for the same
+    message arrives (fast double-taps). That is harmless: the newer edit
+    wins, so callers should treat it like 'message is not modified'."""
+    error_text = str(exc).casefold()
+    return (
+        "canceled by new edit message request" in error_text
+        or "cancelled by new edit message request" in error_text
+        or "message is not modified" in error_text
+    )
+
+
 def _consume_background_exception(task: asyncio.Task) -> None:
     """Consume errors from latency-sensitive best-effort background tasks."""
     try:
@@ -10042,7 +10054,7 @@ async def render_admin_custom_apps_menu(query: Any, user_id: int, page_idx: int 
         await query.edit_message_text(
             app_text, reply_markup=markup, parse_mode="HTML")
     except BadRequest as exc:
-        if "Message is not modified" in str(exc):
+        if _is_edit_cancelled_error(exc):
             return
         logger.warning("Custom Apps menu edit failed (%s); sending fallback message", type(exc).__name__)
         if query.message:
@@ -23745,7 +23757,7 @@ async def button_handler(
             try:
                 await query.edit_message_text(text=full_text, parse_mode="HTML")
             except BadRequest as exc:
-                if "message is not modified" not in str(exc).casefold():
+                if not _is_edit_cancelled_error(exc):
                     raise
             await safe_query_answer(query, "OTP already unmasked hai.")
             return
@@ -23810,7 +23822,7 @@ async def button_handler(
                                 chat_id=int(user_id), message_id=int(message_id),
                                 text=session_row.get("full_text", ""), parse_mode="HTML")
                     except BadRequest as exc:
-                        if "message is not modified" not in str(exc).casefold():
+                        if not _is_edit_cancelled_error(exc):
                             logger.warning("Could not auto-unmask OTP message %s (%s)",
                                            message_id, type(exc).__name__)
                     except RetryAfter as exc:
@@ -23840,7 +23852,7 @@ async def button_handler(
             await query.edit_message_text(
                 text=pending.get("full_text", ""), parse_mode="HTML")
         except BadRequest as exc:
-            if "message is not modified" not in str(exc).casefold():
+            if not _is_edit_cancelled_error(exc):
                 raise
         schedule_user_dashboard_refresh(context, user_id)
         await safe_query_answer(query, "OTP unmasked ho gaya.")

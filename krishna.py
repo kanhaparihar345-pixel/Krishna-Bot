@@ -19034,6 +19034,23 @@ async def background_sms_checker(
                                 user_id, str(num_key)[:32])
                             return
 
+                        # Skip Unmask service: OTP is already direct (no Unmask
+                        # button), so charge 3 points per OTP as soon as it is
+                        # delivered. Normal sessions are still charged only by
+                        # the Unmask OTP callback.
+                        if skip_unmask_direct:
+                            _skip_charged, _skip_balance, _skip_status = await deduct_otp_event_once_async(
+                                user_id,
+                                f"otp-skip-unmask:{delivery_key}",
+                                cost_override=3,
+                                charge_note="Skip Unmask OTP (direct)")
+                            if _skip_status not in {"charged", "already_charged", "exempt_free_mode", "exempt_time_access"}:
+                                logger.warning(
+                                    "Skip Unmask 3-point charge not applied for user %s (%s)",
+                                    user_id, _skip_status)
+                            else:
+                                schedule_user_dashboard_refresh(context, user_id)
+
                         # Points are charged only by the Unmask OTP callback.
                         otp_processed_message_keys.setdefault(cache_key, set()).add(
                                 f"{latest_key}:{otp_message_fingerprint(latest_val)}")
@@ -24446,7 +24463,7 @@ async def button_handler(
             return
         await safe_query_answer(
             query,
-            "Skip Unmask ON — is service par OTP direct dikhega"
+            "Skip Unmask ON — is service par OTP direct dikhega, har OTP par 3 points cut honge"
             if not current else
             "Skip Unmask OFF — is service par permanent unmask system chalega",
             show_alert=True)

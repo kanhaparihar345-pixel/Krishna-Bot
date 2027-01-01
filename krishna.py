@@ -8927,16 +8927,28 @@ async def track_channel_leave_handler(
     user_str = str(user_id)
     # MongoDB is authoritative. This also handles a referral completed shortly
     # before the leave event while this process still has an older cache.
+    # Read only this user's record (projection): the full referral_data
+    # document is near the 16 MiB limit and repeatedly times out on find_one.
     fresh_user_info: Dict[str, Any] = {}
     latest_data: Dict[str, Any] = referral_data if isinstance(referral_data, dict) else {}
     try:
-        latest_doc = await col_users.find_one({"_id": "referral_data"})
+        latest_doc = await col_users.find_one(
+            {"_id": "referral_data"},
+            {f"data.users.{user_str}": 1,
+             "data.referral_penalty_ledger": 1})
         latest_data = latest_doc.get("data", {}) if isinstance(latest_doc, dict) else {}
         if isinstance(latest_data, dict):
-            referral_data = latest_data
             candidate = latest_data.get("users", {}).get(user_str, {})
             if isinstance(candidate, dict):
                 fresh_user_info = candidate
+                _ensure_user_record(referral_data, user_id).update(candidate)
+            # Projected read may omit the penalty ledger; keep the cached
+            # ledger for the already-penalized check below.
+            if isinstance(referral_data, dict) and isinstance(
+                    referral_data.get("referral_penalty_ledger"), dict):
+                latest_data.setdefault(
+                    "referral_penalty_ledger",
+                    referral_data["referral_penalty_ledger"])
     except Exception as exc:
         logger.warning("Could not refresh referral state for leave event %s (%s)",
                        user_id, type(exc).__name__)

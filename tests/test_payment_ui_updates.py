@@ -68,17 +68,48 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         self.assertIn('fancy(referral_label)', prompt)
         self.assertIn('"Successful Referral" if successful_referral_count == 1', prompt)
 
-    def test_referral_menu_uses_photo_caption_and_back_returns_to_main_menu(self):
+    def test_referral_menu_has_no_photo_and_back_returns_to_main_menu(self):
         handler = function_source("button_handler")
         referral_branch = handler.split('elif data == "refer_menu":', 1)[1].split(
             'elif data == "server_menu":', 1)[0]
-        self.assertIn('photo="https://i.ibb.co/ndfFfSC/file-1831.jpg"', referral_branch)
+        self.assertNotIn("send_photo", referral_branch)
+        self.assertIn("await safe_edit_message_html(query, refer_msg, refer_markup)", referral_branch)
         self.assertIn('<!-- rich-compact -->', function_source("build_referral_choice_prompt"))
-        self.assertIn("caption=refer_msg", referral_branch)
-        self.assertIn("reply_markup=refer_markup", referral_branch)
-        self.assertIn("await query.message.delete()", referral_branch)
+        self.assertIn('InlineKeyboardButton(btn_fancy(title_case("Back")), callback_data="main_menu")',
+                      function_source("build_referral_choice_prompt"))
+        self.assertIn('callback_data="main_menu"',
+                      function_source("build_referral_choice_prompt"))
         self.assertIn('if getattr(query.message, "photo", None):', handler)
         self.assertIn("is_callback=False", handler)
+
+        main_menu = function_source("show_main_menu")
+        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"',
+                      main_menu)
+
+    def test_search_only_debits_eight_points_on_otp_unmask(self):
+        search_connect = function_source("search_and_connect_device")
+        self.assertNotIn("deduct_user_balance_async", search_connect)
+        self.assertIn('active_copy["search_feature"] = True', search_connect)
+
+        poller = function_source("background_sms_checker")
+        self.assertIn("search_feature=is_search_feature", poller)
+        self.assertIn('f"search-otp-unmask-session:{claim_session_key}"', poller)
+
+        handler = function_source("button_handler")
+        unmask = handler.split('if data.startswith("unmask_otp:"):', 1)[1].split(
+            'if data.startswith("direct_firebase_add:"):', 1)[0]
+        self.assertIn('is_search_feature = bool(pending.get("search_feature"))', unmask)
+        self.assertIn("cost_override=8 if is_search_feature else None", unmask)
+
+        charge_helper = function_source("deduct_otp_event_once_async")
+        self.assertIn("cost_override: Optional[int] = None", charge_helper)
+        self.assertIn("get_otp_cost()", charge_helper)
+        self.assertIn("user_id, otp_cost, require_sufficient_balance=True", charge_helper)
+
+        search_prompt = handler.split('elif data == "search_prompt":', 1)[1].split(
+            'elif data == "notifier_menu":', 1)[0]
+        self.assertIn("8 𝐏ᴏɪɴᴛꜱ", search_prompt)
+        self.assertIn("𝐎ɴʟʏ 𝐖ʜᴇɴ 𝐘ᴏᴜ 𝐔ɴᴍᴀsᴋ", search_prompt)
 
     def test_auto_payment_success_message_includes_verified_utr_reference(self):
         finish = function_source("_finish_deposit")
@@ -184,7 +215,7 @@ class PaymentAndUiFollowUpTests(unittest.TestCase):
         main_menu = function_source("show_main_menu")
         self.assertNotIn("fancy('Welcome:')", main_menu)
         self.assertNotIn("welcome_name", main_menu)
-        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;"', main_menu)
+        self.assertIn('menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"', main_menu)
         for builder_name in ("send_manual_deposit_prompt", "send_deposit_qr_prompt"):
             builder = function_source(builder_name)
             self.assertIn("𝐒ᴄᴀɴ 𝐐𝐑 𝐓ᴏ 𝐏ᴀʏ.", builder)

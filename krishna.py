@@ -5586,7 +5586,7 @@ def mask_otp_in_text(text: str, otp: Any) -> str:
 
 async def create_pending_otp_reveal(
     token: str, user_id: int, full_text: str, masked_text: str,
-    charge_event_key: str, session_key: str = "",
+    charge_event_key: str, session_key: str = "", search_feature: bool = False,
 ) -> bool:
     """Persist the OTP until the owner explicitly presses Unmask OTP."""
     try:
@@ -5598,6 +5598,7 @@ async def create_pending_otp_reveal(
                 "masked_text": masked_text,
                 "charge_event_key": charge_event_key,
                 "session_key": session_key,
+                "search_feature": bool(search_feature),
                 "status": "pending",
                 "created_at": time.time(),
             }},
@@ -8328,7 +8329,8 @@ def _apply_wallet_snapshot_to_cache(user_id: int, snapshot: Dict[str, Any]) -> i
 
 
 async def deduct_otp_event_once_async(
-    user_id: int, event_key: str) -> tuple[bool, int, str]:
+    user_id: int, event_key: str, cost_override: Optional[int] = None,
+    charge_note: Optional[str] = None) -> tuple[bool, int, str]:
     """Deduct the configured OTP cost once for an idempotency key.
 
     The per-event marker now lives in the `user_data` collection while the
@@ -8359,7 +8361,7 @@ async def deduct_otp_event_once_async(
             # session remain intentionally free.
             _record, latest_balance = await _latest_user_balance_async(user_id)
             return False, latest_balance, "already_charged"
-        otp_cost = get_otp_cost()
+        otp_cost = int(cost_override if cost_override is not None else get_otp_cost())
         min_required_balance = max(otp_cost, MINIMUM_PAID_BALANCE)
         balance_path = f"$data.users.{user_key}.balance"
         current_expr = {"$convert": {
@@ -8375,7 +8377,7 @@ async def deduct_otp_event_once_async(
             "balance_after": copy.deepcopy(new_balance_expr),
             "actor_id": None,
             "event_key": charge_key,
-            "note": "First OTP in session",
+            "note": charge_note or "First OTP in session",
             "at": time.time(),
         }
         # Use a numeric aggregation expression in the filter as well as in
@@ -8419,14 +8421,14 @@ async def deduct_otp_event_once_async(
                          user_id, latest_balance)
             # The marker is already claimed, so the fallback must not take one.
             fallback_charged = await deduct_user_balance_async(
-                user_id, get_otp_cost(), require_sufficient_balance=True,
+                user_id, otp_cost, require_sufficient_balance=True,
                 charge_event_key=None,
                 allow_paused_active_session=True,
                 minimum_balance=min_required_balance)
             if fallback_charged:
                 refreshed_balance = await _refresh_one_user_balance_cache(user_id)
                 return True, (refreshed_balance if refreshed_balance is not None
-                              else max(0, latest_balance - get_otp_cost())), "charged"
+                              else max(0, latest_balance - otp_cost)), "charged"
             return False, latest_balance, "balance_update_conflict"
 
         await user_data_inc(user_id, "otp_charged_number_count", 1)
@@ -9715,7 +9717,7 @@ async def show_main_menu(update_or_query: Any, context: ContextTypes.DEFAULT_TYP
     keyboard.append([main_menu_button(btn_fancy(title_case("Updates")), "5267442591548320083", url="https://t.me/krishnaXotp")])
 
     reply_markup = InlineKeyboardMarkup(keyboard)
-    menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;"
+    menu_cell_padding = "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"
 
     text_content = (
         "┌──────────────────────┐\n"
@@ -10332,7 +10334,7 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         f"🌐 <b>{fancy('Active Servers:')}</b> <code>{total_servers}</code>\n"
         f"📱 <b>{fancy('Live Nodes Pool:')}</b> <code>{total_live_numbers}</code>\n"
         f"🎁 <b>{fancy('Bot Free Mode:')}</b> <code>{free_mode_status}</code>\n"
-        f"🔎 <b>{fancy('Search Cost:')}</b> <code>{get_search_cost()} points</code>\n"
+        f"🔎 <b>{fancy('Search OTP Unmask Cost:')}</b> <code>8 points (fixed)</code>\n"
         f"💰 <b>{fancy('Automatic Point Deductions:')}</b> <code>-{get_otp_cost()} points on first OTP/session</code>\n"
         f"⏭️ <b>{fancy('Old Users Skip:')}</b> <code>{old_users_skip_status}</code>\n"
         f"🛡️ <b>{fancy('Verification Exempt IDs:')}</b> <code>{verification_exempt_count}</code>\n"
@@ -10368,10 +10370,6 @@ async def render_admin_panel_ui(query: Any, user_id: int) -> None:
         [InlineKeyboardButton(btn_fancy(title_case("Set Deposit + Time Buttons")), callback_data="admin_set_deposit_presets")],
         [InlineKeyboardButton(btn_fancy(title_case("Toggle Bot Free Mode")), callback_data="admin_toggle_free_mode")],
         [InlineKeyboardButton(btn_fancy(title_case("Set OTP Cost")), callback_data="admin_set_otp_cost")],
-        *([[InlineKeyboardButton(
-            btn_fancy(title_case("Set Search Cost")),
-            callback_data="admin_set_search_cost")]]
-          if user_id == OWNER_ID else []),
         [InlineKeyboardButton(
             btn_fancy(title_case(
                 f"Old Users Skip: {'ON' if old_users_skip_enabled else 'OFF'}")),
@@ -16673,24 +16671,9 @@ async def handle_incoming_text_or_file(
                         f"❌ 0 se {MAX_OTP_COST} ke beech whole number bhejein.")
                 return
             elif state == "waiting_set_search_cost":
-                try:
-                    new_cost = int(update.message.text.strip())
-                    if not 0 <= new_cost <= MAX_SEARCH_COST:
-                        raise ValueError
-                    previous_cost = bot_settings.get("search_cost", DEFAULT_SEARCH_COST)
-                    bot_settings["search_cost"] = new_cost
-                    async with json_lock:
-                        saved = await db_save_doc(col_settings, "bot_settings", bot_settings)
-                    if not saved:
-                        bot_settings["search_cost"] = previous_cost
-                        raise RuntimeError("save failed")
-                    user_search_state[user_id] = None
-                    await update.message.reply_text(
-                        f"✅ Search cost saved: <code>{new_cost} points</code>",
-                        parse_mode="HTML")
-                except (ValueError, RuntimeError):
-                    await update.message.reply_text(
-                        f"❌ 0 se {MAX_SEARCH_COST} ke beech whole number bhejein.")
+                user_search_state[user_id] = None
+                await update.message.reply_text(
+                    "Search OTP unmask cost is fixed at 8 points.")
                 return
             elif state and state.startswith("waiting_edit_ch_name_"):
                 chat_id = state.replace("waiting_edit_ch_name_", "")
@@ -17779,20 +17762,8 @@ async def search_and_connect_device(
                 "IST ka agla din shuru hone ya warning ko 24 ghante hone ke baad dobara scan karein."
             )
             return
-        search_cost = get_search_cost()
-        if search_cost > 0 and not (is_free_mode_active() or has_referral_time_access(user_id)):
-            if not await deduct_user_balance_async(
-                    user_id, search_cost, require_sufficient_balance=True):
-                authoritative_balance = await _refresh_one_user_balance_cache(user_id)
-                if authoritative_balance is not None and authoritative_balance < search_cost:
-                    await reply_target.reply_text(
-                        f"❌ Is search ke liye kam se kam {search_cost} points chahiye.")
-                else:
-                    await reply_target.reply_text(
-                        "❌ Search cost deduct nahi ho saka. Dobara try karein.")
-                return
-            await _refresh_one_user_balance_cache(user_id)
         active_copy = dict(found_item)
+        active_copy["search_feature"] = True
         active_copy["daily_sms_limit_exceeded_today"] = limit_exceeded_today
         active_copy["daily_sms_limit_date"] = today_ist if limit_exceeded_today else None
         active_copy["daily_sms_limit_message_ms"] = limit_message_ms
@@ -18387,7 +18358,10 @@ async def background_sms_checker(
                         reveal_token = uuid.uuid4().hex
                         # One charge per number/session: all OTP reveals from
                         # this same session reuse one durable charge key.
+                        is_search_feature = bool(active_obj.get("search_feature"))
                         session_charge_event_key = (
+                            f"search-otp-unmask-session:{claim_session_key}"
+                            if is_search_feature else
                             f"otp-unmask-session:{claim_session_key}")
                         session_already_unmasked = await is_otp_session_unmasked(
                             claim_session_key)
@@ -18408,7 +18382,8 @@ async def background_sms_checker(
                         ]])
                         if not await create_pending_otp_reveal(
                                 reveal_token, user_id, full_alert_text_priv, alert_text_priv,
-                                session_charge_event_key, claim_session_key):
+                                session_charge_event_key, claim_session_key,
+                                search_feature=is_search_feature):
                             logger.warning("OTP reveal state unavailable; holding delivery for user %s", user_id)
                             return
 
@@ -23176,8 +23151,11 @@ async def button_handler(
                     raise
             await safe_query_answer(query, "OTP already unmasked hai.")
             return
+        is_search_feature = bool(pending.get("search_feature"))
         charged, _, charge_status = await deduct_otp_event_once_async(
-            user_id, str(pending.get("charge_event_key") or f"otp-unmask:{token}"))
+            user_id, str(pending.get("charge_event_key") or f"otp-unmask:{token}"),
+            cost_override=8 if is_search_feature else None,
+            charge_note="Search OTP unmask" if is_search_feature else None)
         if charge_status not in {"charged", "already_charged", "exempt_free_mode", "exempt_time_access"}:
             await safe_query_answer(query, "Balance kam hai, OTP unmask nahi kiya gaya.", show_alert=True)
             return
@@ -25927,16 +25905,8 @@ async def button_handler(
     elif data == "admin_set_search_cost":
         if user_id != OWNER_ID:
             return
-        user_search_state[user_id] = "waiting_set_search_cost"
-        await safe_edit_message_html(
-            query,
-            "🔎 <b>Set Search Number Cost</b>\n\n"
-            f"Current cost: <code>{get_search_cost()} points</code>\n"
-            f"0–{MAX_SEARCH_COST} points bhejein.",
-            InlineKeyboardMarkup([[
-                InlineKeyboardButton(btn_fancy(title_case("Cancel")), callback_data="admin_cancel_search_cost")
-            ]]),
-            parse_mode="HTML")
+        await safe_query_answer(
+            query, "Search OTP unmask cost is fixed at 8 points.", show_alert=True)
         return
 
     elif data == "admin_cancel_search_cost":
@@ -27244,13 +27214,12 @@ async def button_handler(
 
         user_search_state[user_id] = "waiting_query"
         keyboard = [[InlineKeyboardButton(btn_fancy(title_case("Main Menu")), callback_data="main_menu")]]
-        search_cost = get_search_cost()
         search_prompt = (
             '<b>╭━━━「 𝐒ᴇᴀʀᴄʜ '
             '<tg-emoji emoji-id="6219888036528791169">🛡</tg-emoji> '
             '𝐑ᴇǫᴜᴇꜱᴛ 」━━━╮</b>\n\n'
             '✦ 𝐏ʟᴇᴀꜱᴇ 𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐄xᴀᴄᴛ 𝐍ᴜᴍʙᴇʀ ᴏʀ 𝐃ᴇᴠɪᴄᴇ 𝐈ᴅ 𝐓ᴏ 𝐒ᴇᴀʀᴄʜ.\n\n'
-            f'➤ {search_cost} 𝐏ᴏɪɴᴛꜱ 𝐖ɪʟʟ 𝐁ᴇ 𝐃ᴇᴅᴜᴄᴛᴇᴅ 𝐎ɴʟʏ 𝐀ꜰᴛᴇʀ 𝐀 𝐒ᴜᴄᴄᴇꜱꜱꜰᴜʟ 𝐎ɴʟɪɴᴇ 𝐌ᴀᴛᴄʜ.\n\n'
+            '➤ 8 𝐏ᴏɪɴᴛꜱ 𝐖ɪʟʟ 𝐁ᴇ 𝐃ᴇᴅᴜᴄᴛᴇᴅ 𝐎ɴʟʏ 𝐖ʜᴇɴ 𝐘ᴏᴜ 𝐔ɴᴍᴀsᴋ 𝐓ʜᴇ 𝐅ɪʀsᴛ 𝐎ᴛᴘ 𝐈ɴ 𝐓ʜɪs 𝐒ᴇᴀʀᴄʜ 𝐒ᴇssɪᴏɴ.\n\n'
             '╰━━━━━━━━━━━━━━━━━━━━╯\n\n'
             '<tg-emoji emoji-id="6219916245873991054">🔔</tg-emoji> '
             '𝐄ɴᴛᴇʀ 𝐘ᴏᴜʀ 𝐃ᴇᴛᴀɪʟꜱ 𝐁ᴇʟᴏᴡ '
@@ -27336,22 +27305,7 @@ async def button_handler(
         user_current_screen[user_id] = "other"
         refer_msg, refer_markup = build_referral_choice_prompt(user_id)
         await safe_query_answer(query)
-        try:
-            await context.bot.send_photo(
-                chat_id=user_id,
-                photo="https://i.ibb.co/ndfFfSC/file-1831.jpg",
-                caption=refer_msg,
-                parse_mode="HTML",
-                reply_markup=refer_markup,
-            )
-        except Exception as exc:
-            logger.warning("Referral photo menu failed (%s)", type(exc).__name__)
-            await safe_edit_message_html(query, refer_msg, refer_markup)
-            return
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
+        await safe_edit_message_html(query, refer_msg, refer_markup)
 
     elif data == "server_menu":
         current_bal = get_user_balance(user_id)

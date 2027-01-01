@@ -603,7 +603,7 @@ MONGO_MIN_POOL_SIZE = _bounded_env_int(
 MONGO_SERVER_SELECTION_TIMEOUT_MS = _bounded_env_int(
     "MONGO_SERVER_SELECTION_TIMEOUT_MS", 30000, 5000, 120000)
 MONGO_SOCKET_TIMEOUT_MS = _bounded_env_int(
-    "MONGO_SOCKET_TIMEOUT_MS", 120000, 30000, 600000)
+    "MONGO_SOCKET_TIMEOUT_MS", 300000, 30000, 600000)
 TELEGRAM_BOOTSTRAP_RETRIES = _bounded_env_int(
     "TELEGRAM_BOOTSTRAP_RETRIES", 3, 1, 10)
 TELEGRAM_HTTP_POOL_SIZE = _bounded_env_int(
@@ -1219,14 +1219,24 @@ async def db_load_doc(
     reserved for callers that are strictly read-only and intentionally accept
     an in-memory fallback.
     """
-    try:
-        doc = await collection.find_one({"_id": doc_id})
-        if doc and "data" in doc:
-            return doc["data"]
-    except Exception as e:
-        log_error_metric(f"DB Load Error [{doc_id}]: {e}")
-        if raise_on_error:
-            raise
+    last_exc: Optional[BaseException] = None
+    for attempt in range(4):
+        try:
+            doc = await collection.find_one({"_id": doc_id})
+            if doc and "data" in doc:
+                return doc["data"]
+            return default_val
+        except Exception as e:
+            last_exc = e
+            if attempt >= 3:
+                break
+            logger.warning(
+                "DB Load retry %s/3 [%s] (%s)",
+                attempt + 1, doc_id, type(e).__name__)
+            await asyncio.sleep(2 * (attempt + 1))
+    log_error_metric(f"DB Load Error [{doc_id}]: {last_exc}")
+    if raise_on_error:
+        raise last_exc
     return default_val
 
 
@@ -1322,16 +1332,23 @@ async def db_load_required_user_state() -> Any:
 async def db_save_doc(collection, doc_id: str, data: Any) -> bool:
     if application_stopping:
         return False
-    try:
-        await collection.update_one(
-            {"_id": doc_id},
-            {"$set": {"data": data}},
-            upsert=True
-        )
-        return True
-    except Exception as e:
-        log_error_metric(f"DB Save Error [{doc_id}]: {e}")
-        return False
+    for attempt in range(3):
+        try:
+            await collection.update_one(
+                {"_id": doc_id},
+                {"$set": {"data": data}},
+                upsert=True
+            )
+            return True
+        except Exception as e:
+            if attempt >= 2:
+                log_error_metric(f"DB Save Error [{doc_id}]: {e}")
+                return False
+            logger.warning(
+                "DB Save retry %s/2 [%s] (%s)",
+                attempt + 1, doc_id, type(e).__name__)
+            await asyncio.sleep(2 * (attempt + 1))
+    return False
 
 
 async def persist_payment_request_cancellation(

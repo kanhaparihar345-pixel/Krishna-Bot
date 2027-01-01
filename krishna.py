@@ -13791,11 +13791,22 @@ async def _execute_full_cumulative_scan_unlocked(
                 if isinstance(pool, list))
             config_saved = await db_save_doc(
                 col_servers, "servers_config", updated_servers)
-            pool_saved = (
-                await db_save_doc(col_servers, "cached_device_pool", updated_pool)
-                if config_saved and update_pool else config_saved
-            )
-            if config_saved and pool_saved:
+            # Pool save is attempted independently of the config save: a
+            # config-save hiccup must not lose the whole scan's new devices.
+            pool_saved = False
+            if update_pool:
+                for _pool_save_attempt in range(3):
+                    pool_saved = await db_save_doc(
+                        col_servers, "cached_device_pool", updated_pool)
+                    if pool_saved:
+                        break
+                    logger.warning(
+                        "Pool commit: pool save attempt %s/3 failed",
+                        _pool_save_attempt + 1)
+                    await asyncio.sleep(2 * (_pool_save_attempt + 1))
+            else:
+                pool_saved = config_saved
+            if pool_saved:
                 servers_data.clear()
                 servers_data.update(updated_servers)
                 cached_servers_pool.clear()
@@ -13845,16 +13856,36 @@ async def _execute_full_cumulative_scan_unlocked(
                         if isinstance(pool, list)),
                     config_saved, pool_saved)
             else:
+                logger.error(
+                    "Pool commit summary (SAVE FAILED): update_pool=%s fresh=%s "
+                    "url_gate_drops=%s text_filter_drops=%s blocked_drops=%s "
+                    "pool_before=%s pool_after=%s config_saved=%s pool_saved=%s",
+                    update_pool, commit_fresh_total, commit_url_gate_drops,
+                    commit_text_filter_drops, commit_blocked_drops,
+                    pool_before_commit,
+                    sum(len(pool) for pool in updated_pool.values()
+                        if isinstance(pool, list)),
+                    config_saved, pool_saved)
+                if update_pool and pool_before_commit < sum(
+                        len(pool) for pool in updated_pool.values()
+                        if isinstance(pool, list)):
+                    # Keep the merged pool in memory so accepted devices are
+                    # usable now; the next successful save persists them.
+                    # Never overwrite Mongo with the older snapshot here.
+                    cached_servers_pool.clear()
+                    cached_servers_pool.update(updated_pool)
+                    logger.warning(
+                        "Pool commit: merged pool kept in memory despite save "
+                        "failure; it will persist on the next successful save")
                 if removal_candidates_by_server:
                     cleanup_failed = True
                     removed_firebase_report = []
                 if not application_stopping:
                     rollback_results = await asyncio.gather(
                         db_save_doc(col_servers, "servers_config", original_servers),
-                        db_save_doc(col_servers, "cached_device_pool", original_pool),
                         return_exceptions=True,
                     )
-                    if not all(result is True for result in rollback_results):
+                    if rollback_results[0] is not True:
                         logger.error("Firebase scan cleanup persistence rollback failed")
 
     scan_telemetry_status["deactivated_firebase_detected"] = deactivated_firebase_report

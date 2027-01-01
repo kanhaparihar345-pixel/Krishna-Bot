@@ -13575,13 +13575,22 @@ async def _execute_full_cumulative_scan_unlocked(
                             item = refreshed_item
                         by_identity[identity] = item
                     for item in new_fresh_pool.get(server, []):
+                        # Acceptance already applied every eligibility filter
+                        # when this node was inspected. Re-running the same
+                        # filters here at commit time silently dropped
+                        # accepted numbers (e.g. last_otp_is_over_48_hours
+                        # rejects when last_otp_ms is missing, which differs
+                        # between scan paths). Log the exact reason instead
+                        # of dropping without a trace.
                         if device_matches_24h_text_filter(item):
-                            continue
-                        if last_otp_is_over_48_hours(item):
-                            continue
-                        if not forwarding_message_allows_number(item.get("source_message")):
+                            logger.warning(
+                                "Pool commit drop (text_filter): server=%s url=%s key=%s",
+                                server, item.get("url"), item.get("key"))
                             continue
                         if is_blocked_phone_number(item.get("sim")):
+                            logger.warning(
+                                "Pool commit drop (blocked_number): server=%s url=%s key=%s sim=%s",
+                                server, item.get("url"), item.get("key"), item.get("sim"))
                             continue
                         url = normalize_firebase_database_url(item.get("url")) or str(
                             item.get("url", "")).rstrip("/")
@@ -13589,6 +13598,13 @@ async def _execute_full_cumulative_scan_unlocked(
                         if ((url not in successful_urls and raw_url not in successful_urls)
                                 or url in removed_for_server
                                 or raw_url in removed_for_server):
+                            logger.warning(
+                                "Pool commit drop (url_gate): server=%s url=%s key=%s "
+                                "normalized=%s raw=%s successful=%s removed=%s",
+                                server, item.get("url"), item.get("key"),
+                                url, raw_url,
+                                sorted(successful_urls)[:5],
+                                sorted(removed_for_server)[:5])
                             continue
                         # Freshness was checked when the database's node result
                         # was processed. Do not re-check against the end of a
@@ -13596,11 +13612,14 @@ async def _execute_full_cumulative_scan_unlocked(
                         # expire only because later databases took time to scan.
                         identity = (url, str(item.get("key", "")))
                         by_identity[identity] = item
+                    # Only the admin text filter and the explicit blocklist
+                    # are re-applied to the merged pool. The 48h-OTP and
+                    # forwarding checks already ran at inspection time;
+                    # re-running them here dropped accepted nodes whose
+                    # last_otp_ms was unset on some scan paths.
                     updated_pool[server] = [
                         item for item in by_identity.values()
                         if (not device_matches_24h_text_filter(item)
-                            and not last_otp_is_over_48_hours(item)
-                            and forwarding_message_allows_number(item.get("source_message"))
                             and not is_blocked_phone_number(item.get("sim")))
                     ]
 

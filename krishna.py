@@ -3621,6 +3621,12 @@ PREMIUM_MULTIPLE_NUMBER_MODE_LIMIT = 10
 user_session_expiry: Dict[int, float] = {}
 zero_balance_notified_users: set = set()
 user_sent_msg_ids: Dict[int, List[int]] = {}
+# OTP DM message ids that must never be auto-deleted by cleanup flows.
+# When a user's last 3 points are spent on an OTP, the access-lock cleanup
+# used to delete the just-delivered (and just-unmasked) OTP message before
+# the user could even read it. Tracked OTP messages stay visible until the
+# user starts a fresh screen (new number / menu), which clears this set.
+protected_otp_msg_ids: Dict[int, set] = {}
 user_full_names: Dict[int, str] = {}
 user_active_dashboard_msg: Dict[int, int] = {}
 dashboard_edit_retry_after_until: Dict[int, float] = {}
@@ -5911,6 +5917,12 @@ async def deliver_otp_notifications(
             delivery_metadata["dm_message_id"] = result
         if isinstance(result, int):
             user_sent_msg_ids.setdefault(user_id, []).append(result)
+            # OTP DMs are protected from cleanup deletes (e.g. the access
+            # lock that fires right after the last 3 points are spent).
+            try:
+                protected_otp_msg_ids.setdefault(user_id, set()).add(result)
+            except NameError:
+                pass
 
     if not state.get("alert", False):
         # Keep the poll cursor pending until the alert channel confirms delivery.
@@ -6689,10 +6701,25 @@ async def safe_edit_message_html(query_or_message: Any, text: str,
 
 
 async def clear_user_previous_messages(
-    context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    context: ContextTypes.DEFAULT_TYPE, user_id: int,
+    *, keep_protected_otp: bool = True) -> None:
     if user_id in user_sent_msg_ids:
-        msg_ids = list(user_sent_msg_ids[user_id])
-        user_sent_msg_ids[user_id] = []
+        protected_ids = (
+            set(protected_otp_msg_ids.get(user_id) or ())
+            if keep_protected_otp else set())
+        msg_ids = [
+            mid for mid in list(user_sent_msg_ids[user_id])
+            if mid not in protected_ids
+        ]
+        # Protected OTP messages stay tracked (but are never deleted by the
+        # access-lock cleanup); they are dropped from tracking only when a
+        # fresh screen explicitly clears protection below.
+        user_sent_msg_ids[user_id] = [
+            mid for mid in list(user_sent_msg_ids[user_id])
+            if mid in protected_ids
+        ]
+        if not keep_protected_otp:
+            protected_otp_msg_ids.pop(user_id, None)
 
         async def delete_one(message_id: int) -> None:
             async with message_cleanup_semaphore:
@@ -18495,7 +18522,9 @@ async def search_and_connect_device(
         otp_session_initial_fingerprints[otp_cache_key] = {}
         otp_session_baseline_pending.add(otp_cache_key)
         last_seen_msg_id[otp_cache_key] = ""
-        await clear_user_previous_messages(context, user_id)
+        # Fresh number search screen: old OTP messages may be cleaned up now.
+        await clear_user_previous_messages(
+            context, user_id, keep_protected_otp=False)
         today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
         limit_message_ms = (
             _parse_sms_timestamp_ms(found_item.get("last_message_timestamp_ms") or found_item.get("last_seen"))
@@ -25771,7 +25800,10 @@ async def button_handler(
     elif data in ["next_dev", "refresh", "multiple_next"] or data.startswith("grid_page_") or data.startswith("select_srv_"):
         cancel_number_search_request(user_id)
         await stop_number_search_animation(user_id)
-        await clear_user_previous_messages(context, user_id)
+        # User explicitly picked a new number/screen: old OTP messages may
+        # be cleaned up now (protection only blocks the access-lock delete).
+        await clear_user_previous_messages(
+            context, user_id, keep_protected_otp=False)
         user_active_number.pop(user_id, None)
         user_multiple_numbers.pop(user_id, None)
 
@@ -28628,7 +28660,9 @@ async def button_handler(
         else:
             await show_main_menu(query, context, user_id, user_first_name, is_callback=True)
         # Keep OTP/dashboard message deletion off the menu's response path.
-        asyncio.create_task(clear_user_previous_messages(context, user_id))
+        # Main Menu = fresh screen, so old OTP messages may be cleaned up.
+        asyncio.create_task(clear_user_previous_messages(
+            context, user_id, keep_protected_otp=False))
     else:
         await safe_query_answer(
             query, "Yeh button expire ho gaya hai. Main Menu se dobara kholen.",

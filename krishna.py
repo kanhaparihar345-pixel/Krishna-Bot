@@ -1332,14 +1332,48 @@ async def db_load_required_user_state() -> Any:
     return data
 
 
+POOL_NODE_TEXT_FIELDS = ("source_message", "last_message")
+POOL_NODE_TEXT_LIMIT = 200
+
+
+def _trim_pool_node_text(data: Any, limit: int) -> Any:
+    """Trim long SMS body fields in pool nodes to keep the single
+    cached_device_pool document well under MongoDB's 16 MiB limit.
+
+    Pool nodes store full SMS texts (source_message/last_message) which
+    bloat the document; the bot only needs short previews at runtime.
+    Mutates a deep copy and returns it.
+    """
+    trimmed = copy.deepcopy(data)
+    if not isinstance(trimmed, dict):
+        return trimmed
+    for pool in trimmed.values():
+        if not isinstance(pool, list):
+            continue
+        for item in pool:
+            if not isinstance(item, dict):
+                continue
+            for field in POOL_NODE_TEXT_FIELDS:
+                value = item.get(field)
+                if isinstance(value, str) and len(value) > limit:
+                    item[field] = value[:limit]
+    return trimmed
+
+
 async def db_save_doc(collection, doc_id: str, data: Any) -> bool:
     if application_stopping:
         return False
+    save_data = data
+    if doc_id == "cached_device_pool":
+        # Keep the pool document safely below the 16 MiB limit: SMS body
+        # fields are the bulk of its size and only previews are needed.
+        save_data = _trim_pool_node_text(data, POOL_NODE_TEXT_LIMIT)
+    text_limits = [POOL_NODE_TEXT_LIMIT, 80, 0]
     for attempt in range(3):
         try:
             await collection.update_one(
                 {"_id": doc_id},
-                {"$set": {"data": data}},
+                {"$set": {"data": save_data}},
                 upsert=True
             )
             return True
@@ -1350,6 +1384,9 @@ async def db_save_doc(collection, doc_id: str, data: Any) -> bool:
             logger.warning(
                 "DB Save retry %s/2 [%s] (%s)",
                 attempt + 1, doc_id, type(e).__name__)
+            if doc_id == "cached_device_pool" and "WriteError" in type(e).__name__:
+                # Document too large: shrink SMS text fields further and retry.
+                save_data = _trim_pool_node_text(data, text_limits[attempt + 1])
             await asyncio.sleep(2 * (attempt + 1))
     return False
 
